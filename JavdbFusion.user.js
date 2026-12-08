@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.421-appletv-pro
+// @version      7.430-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -64,11 +64,14 @@
 // @connect      www.javbus.com
 // @connect      av-wiki.net
 // @connect      www.javlibrary.com
+// @connect      dmm.co.jp
+// @connect      dmm.com
 // @connect      www.dmm.co.jp
 // @connect      p.dmm.co.jp
 // @connect      api.dmm.com
 // @connect      cc3001.dmm.com
 // @connect      cc3001.dmm.co.jp
+// @connect      tencc3001.dmm.co.jp
 // @connect      javtxt.com
 // @connect      javfree.me
 // @connect      javstore.net
@@ -29076,10 +29079,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       TrailerDiag.reset();
       const sources = [];
       const seen = new Set();
-      const push = function (url, label, quality, source) {
+      const push = function (url, label, quality, source, alt) {
         if (!url || seen.has(url)) return;
         seen.add(url);
-        sources.push({ url: url, label: label, quality: quality || '', source: source });
+        const autoAlt = alt || (/:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i.test(url)
+          ? url.replace(/:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i, '://cc3001.dmm.co.jp/')
+          : '');
+        sources.push({ url: url, alt: autoAlt, label: label, quality: quality || '', source: source });
       };
       if (TrConf.useDmm && /^[A-Z]{2,10}-\d{2,6}$/i.test(code) && !/^FC2-/i.test(code) && code.indexOf('VR-') < 0) {
         try {
@@ -29185,7 +29191,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
      * 对候选线路做 1 字节 Range 探测：不真正播放，就能知道哪条线路可用。
      * 「多路」不是把 7 个 URL 丢给用户盲试，而是后台先验一遍，界面上直接标可用/失效。
      */
-    function probeTrailerUrl(url) {
+    function probeTrailerUrl(url, attempt) {
+      const tries = attempt || 0;
+      const shouldRetryOnReset = tries < 1 && /:\/\/(?:ten)?cc3001\.dmm\.(?:co\.jp|com)\//i.test(url || '');
       return new Promise(function (resolve) {
         let done = false, req = null, timer = 0;
         const abortRaw = function () {
@@ -29195,6 +29203,18 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           if (done) return; done = true;
           clearTimeout(timer);
           resolve(ok);
+        };
+        const failOrRetry = function () {
+          if (done) return;
+          if (shouldRetryOnReset) {
+            done = true;
+            clearTimeout(timer);
+            setTimeout(function () {
+              probeTrailerUrl(url, tries + 1).then(resolve);
+            }, 260);
+            return;
+          }
+          finish(false);
         };
         timer = setTimeout(function () { finish(null); abortRaw(); }, 6000);
         try {
@@ -29222,8 +29242,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
               }
             },
             onload: function (r) { finish(r.status === 200 || r.status === 206); },
-            onerror: function () { finish(false); },
-            ontimeout: function () { finish(false); },
+            onerror: failOrRetry,
+            ontimeout: failOrRetry,
             onabort: function () { finish(null); }
           });
         } catch (e) { finish(false); }
@@ -29441,6 +29461,25 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const onSourceError = function () {
         if (closed) return;
         const cur = sources[idx];
+        // tencc3001.dmm.co.jp 在 Tailscale/OpenWrt 出口下偶发 ECONNRESET：先自动重试 1 次，再无缝切到 cc3001.dmm.co.jp 备用节点
+        if (cur && /:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i.test(cur.url || '') && !cur._netRetried) {
+          cur._netRetried = true;
+          hintEl.textContent = '主节点连接重置，正在自动重试…';
+          setTimeout(function () {
+            if (closed || sources[idx] !== cur) return;
+            video.dataset.jfSrc = '';
+            selectSource(idx, { play: started || TrConf.autoplay });
+          }, 300);
+          return;
+        }
+        if (cur && cur.alt && !cur._altTried) {
+          cur._altTried = true;
+          cur.url = cur.alt;
+          hintEl.textContent = '已自动切换至 DMM 备用 CDN（cc3001）…';
+          video.dataset.jfSrc = '';
+          selectSource(idx, { play: started || TrConf.autoplay });
+          return;
+        }
         if (cur) { cur._dead = true; renderRoutes(); }
         failCount++;
         if (failCount > sources.length + 1) {
@@ -29505,7 +29544,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           const s = queue.shift();
           const i = sources.indexOf(s);
           running++;
-          probeTrailerUrl(s.url).then(function (ok) {
+          probeTrailerUrl(s.url).then(async function (ok) {
+            if (ok === false && s.alt && !s._altTried && !closed && token === probeToken) {
+              const altOk = await probeTrailerUrl(s.alt);
+              if (altOk === true) {
+                s._altTried = true;
+                s.url = s.alt;
+                ok = true;
+              }
+            }
             running--;
             if (closed || token !== probeToken) return;
             s._probe = ok === null ? undefined : ok;
