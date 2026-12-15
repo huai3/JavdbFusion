@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.431-appletv-pro
+// @version      7.432-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -10040,12 +10040,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return rows;
     }
 
-    async function fetchReviewsFromWeb(slug, opts) {
-      const o = opts || {};
-      const page = Math.max(1, parseInt(o.page, 10) || 1);
-      const sortBy = o.sortBy === 'hotly' ? 'hotly' : 'recently';
-      const pathSeg = sortBy === 'hotly' ? '/reviews' : '/reviews/lastest';
-      const url = location.origin + '/v/' + encodeURIComponent(String(slug || '')) + pathSeg + (page > 1 ? ('?page=' + page) : '');
+    async function fetchWebReviewPage(baseUrl, page) {
+      const sep = baseUrl.indexOf('?') >= 0 ? '&' : '?';
+      const url = page > 1 ? (baseUrl + sep + 'page=' + page) : baseUrl;
       const resp = await fetch(url, {
         method: 'GET',
         credentials: 'include',
@@ -10064,8 +10061,30 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const rows = parseReviewsFromDoc(doc);
-      // 某些镜像站首页分页没有 .pagination-next 时，按条数兜底判断是否有下一页
       if (!rows._hasMore && rows.length >= 20) rows._hasMore = true;
+      return rows;
+    }
+
+    async function fetchReviewsFromWeb(slug, opts) {
+      const o = opts || {};
+      const page = Math.max(1, parseInt(o.page, 10) || 1);
+      const sortBy = o.sortBy === 'hotly' ? 'hotly' : 'recently';
+      // 优先读取页面原生 .review-tab[data-url]（实测 JAVDB 网页端仅提供 /v/{slug}/reviews/lastest，/reviews 会 404）
+      const tabLink = document.querySelector('a.review-tab[data-url]');
+      const dataUrl = tabLink ? String(tabLink.getAttribute('data-url') || '').trim() : '';
+      const basePath = (dataUrl && dataUrl.indexOf('/reviews') >= 0)
+        ? dataUrl
+        : ('/v/' + encodeURIComponent(String(slug || '')) + '/reviews/lastest');
+      const baseUrl = /^https?:\/\//i.test(basePath) ? basePath : (location.origin + basePath);
+
+      const rows = await fetchWebReviewPage(baseUrl, page);
+      if (sortBy === 'hotly') {
+        rows.sort(function (a, b) {
+          const diff = (Number(b.likes_count) || 0) - (Number(a.likes_count) || 0);
+          if (diff !== 0) return diff;
+          return (Number(b.score) || 0) - (Number(a.score) || 0);
+        });
+      }
       return rows;
     }
 
