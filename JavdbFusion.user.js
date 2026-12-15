@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.430-appletv-pro
+// @version      7.431-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -9739,34 +9739,29 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         node.style.opacity = '.7';
 
         try {
-          const url = API_BASE + '/v1/movies/' + slug + '/reviews?page=' + currentPage + '&sort_by=hotly&limit=' + PAGE_SIZE;
-          const res = await fetchData(url);
+          const allReviews = await fetchReviews(slug, { page: currentPage, limit: PAGE_SIZE, sortBy: 'hotly' });
+          let reviews = allReviews.slice();
+          if (!hasSkippedNative) {
+            const nativeCount = node.parentElement.querySelectorAll('.review-item:not(.more)').length;
+            if (nativeCount > 0 && currentPage === 1) reviews = reviews.slice(nativeCount);
+            node.dataset.hasSkipped = 'true';
+          }
+          if (reviews.length > 0) renderReviews(reviews, node);
 
-          if (res.success === 1 && res.data && res.data.reviews) {
-            let reviews = res.data.reviews;
-            if (!hasSkippedNative) {
-              const nativeCount = node.parentElement.querySelectorAll('dt.review-item:not(.more)').length;
-              if (nativeCount > 0) reviews = reviews.slice(nativeCount);
-              node.dataset.hasSkipped = 'true';
-            }
-            if (reviews.length > 0) renderReviews(reviews, node);
+          currentPage++;
+          node.dataset.page = String(currentPage);
 
-            currentPage++;
-            node.dataset.page = String(currentPage);
-
-            if (res.data.reviews.length < PAGE_SIZE) {
-              node.innerHTML = '√ 已加载所有评论';
-              node.style.color = '#4CAF50';
-              node.style.cursor = 'default';
-              node.style.opacity = '1';
-              node.onclick = null;
-            } else {
-              node.innerHTML = '▶ 继续加载 (第 ' + currentPage + ' 页)';
-              node.style.color = '#f5c518';
-              node.style.opacity = '1';
-            }
+          const hasMore = allReviews._hasMore !== undefined ? allReviews._hasMore : (allReviews.length >= PAGE_SIZE);
+          if (!hasMore || !allReviews.length) {
+            node.innerHTML = '√ 已加载所有评论';
+            node.style.color = '#4CAF50';
+            node.style.cursor = 'default';
+            node.style.opacity = '1';
+            node.onclick = null;
           } else {
-            throw new Error((res && res.message) || '无数据');
+            node.innerHTML = '▶ 继续加载 (第 ' + currentPage + ' 页)';
+            node.style.color = '#f5c518';
+            node.style.opacity = '1';
           }
         } catch (err) {
           node.innerHTML = '╳ 加载失败: ' + escapeHtml(err.message || '未知错误') + ' (点击重试)';
@@ -9973,18 +9968,130 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       interceptListTab();
     }
 
-    // 短评 API（与竞品一致的 /v1/movies/:id/reviews）：sort_by=hotly|recently
-    // 复用本模块的 fetchData（自带 jdSignature），供「最新 / 最热」排序与 ed2k 提取使用。
+    // 从当前同源 JAVDB 网页端 HTML 解析短评列表（绕过 jdforrepam.com 旧版 App 签名 UpgradeRequired 限制）
+    function parseReviewsFromDoc(doc) {
+      const items = doc ? doc.querySelectorAll('.review-items .review-item:not(.more), .review-item:not(.more)') : [];
+      const rows = [];
+      const seenIds = new Set();
+      items.forEach(function (el, idx) {
+        const rawId = el.getAttribute('id') || el.getAttribute('data-id') || '';
+        const idMatch = rawId.match(/(\d+)/);
+        const id = idMatch ? idMatch[1] : ('web_' + idx + '_' + ((el.textContent || '').slice(0, 24).length));
+        if (seenIds.has(id)) return;
+        seenIds.add(id);
+
+        const titleEl = el.querySelector('.review-title');
+        let username = '用户';
+        let createdAt = '';
+        let score = 0;
+        if (titleEl) {
+          const timeEl = titleEl.querySelector('.time');
+          if (timeEl) createdAt = (timeEl.textContent || '').trim();
+          const starsWrap = titleEl.querySelector('.score-stars');
+          if (starsWrap) {
+            score = starsWrap.querySelectorAll('i.icon-star:not(.gray), .icon-star:not(.gray)').length;
+          } else {
+            score = titleEl.querySelectorAll('i.icon-star:not(.gray)').length;
+          }
+          // 提取用户名：跳过时间/星级/按钮节点，取首个有效文本或链接
+          const clone = titleEl.cloneNode(true);
+          clone.querySelectorAll('.time, .score-stars, .likes-count, .button, button, i').forEach(function (n) { n.remove(); });
+          const uTxt = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+          if (uTxt) username = uTxt.slice(0, 40);
+        }
+
+        let likesCount = 0;
+        const likeEl = el.querySelector('.likes-count, .like-count, [data-review-like-target="count"]');
+        if (likeEl) {
+          likesCount = parseInt((likeEl.textContent || '').replace(/[^\d]/g, ''), 10) || 0;
+        } else {
+          const likeBtn = el.querySelector('a[href*="/like"], button[data-action*="like"], .review-likes');
+          if (likeBtn) {
+            const lm = (likeBtn.textContent || '').match(/\d+/);
+            if (lm) likesCount = parseInt(lm[0], 10) || 0;
+          }
+        }
+
+        const contentEl = el.querySelector('.content');
+        let content = '';
+        if (contentEl) {
+          const ps = contentEl.querySelectorAll('p');
+          if (ps.length) {
+            content = Array.prototype.map.call(ps, function (p) { return (p.textContent || '').trim(); }).filter(Boolean).join('\n');
+          } else {
+            const cClone = contentEl.cloneNode(true);
+            cClone.querySelectorAll('.jf-review-ed2k-row').forEach(function (n) { n.remove(); });
+            content = (cClone.textContent || '').trim();
+          }
+        }
+        if (!content) return;
+        rows.push({
+          id: id,
+          username: username,
+          user_name: username,
+          score: score,
+          created_at: createdAt,
+          likes_count: likesCount,
+          content: content
+        });
+      });
+      const hasNextLink = !!(doc && doc.querySelector('.pagination-next:not([disabled]), a.pagination-next[href], .review-item.more a[href]'));
+      rows._hasMore = hasNextLink;
+      return rows;
+    }
+
+    async function fetchReviewsFromWeb(slug, opts) {
+      const o = opts || {};
+      const page = Math.max(1, parseInt(o.page, 10) || 1);
+      const sortBy = o.sortBy === 'hotly' ? 'hotly' : 'recently';
+      const pathSeg = sortBy === 'hotly' ? '/reviews' : '/reviews/lastest';
+      const url = location.origin + '/v/' + encodeURIComponent(String(slug || '')) + pathSeg + (page > 1 ? ('?page=' + page) : '');
+      const resp = await fetch(url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { 'Accept': 'text/html,application/xhtml+xml,*/*', 'X-Requested-With': 'XMLHttpRequest' }
+      });
+      const finalUrl = String(resp.url || '');
+      if (/\/login(?:\?|$)/i.test(finalUrl)) {
+        throw new Error('请先登录当前 JAVDB 站点后查看短评');
+      }
+      if (!resp.ok) {
+        throw new Error('网页短评接口返回 HTTP ' + resp.status);
+      }
+      const html = await resp.text();
+      if (/短評請[\s\S]{0,40}登入[\s\S]{0,20}後查看|href="\/login"[^>]*>登入/.test(html) && !/class="review-item/i.test(html)) {
+        throw new Error('请先登录当前 JAVDB 站点后查看短评');
+      }
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const rows = parseReviewsFromDoc(doc);
+      // 某些镜像站首页分页没有 .pagination-next 时，按条数兜底判断是否有下一页
+      if (!rows._hasMore && rows.length >= 20) rows._hasMore = true;
+      return rows;
+    }
+
+    // 短评获取：优先走当前站点同源网页短评接口（兼容 VIP 登录态，免疫 App 端 UpgradeRequired 强制升级），
+    // 仅在非登录/异常时尝试原 App API 或直接给出清晰提示。
     async function fetchReviews(slug, opts) {
       const o = opts || {};
       const page = Math.max(1, parseInt(o.page, 10) || 1);
       const limit = Math.min(50, Math.max(1, parseInt(o.limit, 10) || 20));
       const sortBy = o.sortBy === 'hotly' ? 'hotly' : 'recently';
-      const url = API_BASE + '/v1/movies/' + encodeURIComponent(String(slug || '')) +
-        '/reviews?page=' + page + '&limit=' + limit + '&sort_by=' + sortBy;
-      const res = await fetchData(url);
-      if (!res || res.success !== 1) throw new Error((res && res.message) || '短评接口返回失败');
-      return (res.data && Array.isArray(res.data.reviews)) ? res.data.reviews : [];
+      try {
+        return await fetchReviewsFromWeb(slug, o);
+      } catch (webErr) {
+        // 若同源网页接口失败（例如未登录），尝试 App API；若 App API 报 UpgradeRequired，优先返回清晰网页提示
+        try {
+          const url = API_BASE + '/v1/movies/' + encodeURIComponent(String(slug || '')) +
+            '/reviews?page=' + page + '&limit=' + limit + '&sort_by=' + sortBy;
+          const res = await fetchData(url);
+          if (res && res.success === 1 && res.data && Array.isArray(res.data.reviews)) {
+            const arr = res.data.reviews;
+            arr._hasMore = arr.length >= limit;
+            return arr;
+          }
+        } catch (apiErr) {}
+        throw webErr;
+      }
     }
     return {
       init: init,
@@ -26451,7 +26558,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           page++;
         }
         loaded = true;
-        ended = rows.length < 20;
+        ended = rows._hasMore !== undefined ? !rows._hasMore : (rows.length < 20);
         moreBtn.hidden = ended;
         if (!ended) moreBtn.textContent = '加载更多短评';
         syncBatch();
