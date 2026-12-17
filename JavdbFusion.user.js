@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.432-appletv-pro
+// @version      7.440-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -200,7 +200,7 @@
   }
   ensureImageNoReferrer();
   try { setupImgFallbackDelegation(); } catch (e) {}
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.421-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.440-appletv-pro';
   // 记录启动时的 hash 深链接：JAVDB 自己的脚本/跳转可能在 DOMContentLoaded 前就把 # 清掉
   var JF_BOOT_HASH = (location.hash || '').replace('#emby-dtab-', '');
   var tabHome = null, tabFav = null, favPanel = null;
@@ -9969,6 +9969,43 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
 
     // 从当前同源 JAVDB 网页端 HTML 解析短评列表（绕过 jdforrepam.com 旧版 App 签名 UpgradeRequired 限制）
+    function parseReviewTimestamp(dateStr) {
+      const s = String(dateStr || '').trim();
+      if (!s) return 0;
+      const m = s.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[\sT]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+      if (m) {
+        return Date.UTC(
+          parseInt(m[1], 10),
+          parseInt(m[2], 10) - 1,
+          parseInt(m[3], 10),
+          parseInt(m[4] || '0', 10),
+          parseInt(m[5] || '0', 10),
+          parseInt(m[6] || '0', 10)
+        );
+      }
+      const parsed = Date.parse(s);
+      return isNaN(parsed) ? 0 : parsed;
+    }
+
+    function compareReviewsByTime(a, b) {
+      const ta = Number(a.created_ts) || parseReviewTimestamp(a.created_at);
+      const tb = Number(b.created_ts) || parseReviewTimestamp(b.created_at);
+      if (tb !== ta) return tb - ta;
+      const sa = String(a.created_at || '');
+      const sb = String(b.created_at || '');
+      if (sb !== sa) return sb.localeCompare(sa);
+      const na = Number(a.num_id) || parseInt(String(a.id || '').replace(/\D/g, ''), 10) || 0;
+      const nb = Number(b.num_id) || parseInt(String(b.id || '').replace(/\D/g, ''), 10) || 0;
+      if (nb !== na) return nb - na;
+      return (Number(b.likes_count) || 0) - (Number(a.likes_count) || 0);
+    }
+
+    function compareReviewsByHot(a, b) {
+      const diff = (Number(b.likes_count) || 0) - (Number(a.likes_count) || 0);
+      if (diff !== 0) return diff;
+      return compareReviewsByTime(a, b);
+    }
+
     function parseReviewsFromDoc(doc) {
       const items = doc ? doc.querySelectorAll('.review-items .review-item:not(.more), .review-item:not(.more)') : [];
       const rows = [];
@@ -9995,7 +10032,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           }
           // 提取用户名：跳过时间/星级/按钮节点，取首个有效文本或链接
           const clone = titleEl.cloneNode(true);
-          clone.querySelectorAll('.time, .score-stars, .likes-count, .button, button, i').forEach(function (n) { n.remove(); });
+          clone.querySelectorAll('.time, .score-stars, .likes-count, .button, button, i, .report, .likes').forEach(function (n) { n.remove(); });
           const uTxt = (clone.textContent || '').replace(/\s+/g, ' ').trim();
           if (uTxt) username = uTxt.slice(0, 40);
         }
@@ -10027,10 +10064,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (!content) return;
         rows.push({
           id: id,
+          num_id: idMatch ? (parseInt(idMatch[1], 10) || 0) : 0,
           username: username,
           user_name: username,
           score: score,
           created_at: createdAt,
+          created_ts: parseReviewTimestamp(createdAt),
           likes_count: likesCount,
           content: content
         });
@@ -10038,6 +10077,50 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const hasNextLink = !!(doc && doc.querySelector('.pagination-next:not([disabled]), a.pagination-next[href], .review-item.more a[href]'));
       rows._hasMore = hasNextLink;
       return rows;
+    }
+
+    const WEB_REVIEW_CACHE_TTL = 5 * 60 * 1000;
+    const __webReviewCache = new Map();
+    const __webReviewInflight = new Map();
+
+    function getReviewBaseUrl(slug) {
+      const tabLink = document.querySelector('a.review-tab[data-url]');
+      const dataUrl = tabLink ? String(tabLink.getAttribute('data-url') || '').trim() : '';
+      const basePath = (dataUrl && dataUrl.indexOf('/reviews') >= 0)
+        ? dataUrl
+        : ('/v/' + encodeURIComponent(String(slug || '')) + '/reviews/lastest');
+      return /^https?:\/\//i.test(basePath) ? basePath : (location.origin + basePath);
+    }
+
+    function getCachedReviewBucket(slug) {
+      const key = String(slug || '');
+      const bucket = __webReviewCache.get(key);
+      if (bucket && (Date.now() - bucket.ts) < WEB_REVIEW_CACHE_TTL) return bucket;
+      if (bucket) __webReviewCache.delete(key);
+      return null;
+    }
+
+    function ensureReviewBucket(slug, force) {
+      const key = String(slug || '');
+      if (!force) {
+        const hit = getCachedReviewBucket(key);
+        if (hit) return hit;
+      }
+      if (__webReviewCache.size >= 20) {
+        const firstKey = __webReviewCache.keys().next().value;
+        if (firstKey !== undefined) __webReviewCache.delete(firstKey);
+      }
+      const bucket = {
+        ts: Date.now(),
+        slug: key,
+        baseUrl: getReviewBaseUrl(key),
+        pagesFetched: 0,
+        hasMore: true,
+        items: [],
+        idSet: new Set()
+      };
+      __webReviewCache.set(key, bucket);
+      return bucket;
     }
 
     async function fetchWebReviewPage(baseUrl, page) {
@@ -10061,30 +10144,164 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const rows = parseReviewsFromDoc(doc);
-      if (!rows._hasMore && rows.length >= 20) rows._hasMore = true;
       return rows;
+    }
+
+    function appendBucketRows(bucket, rows) {
+      let added = 0;
+      (rows || []).forEach(function (r) {
+        const k = String(r.id || '');
+        if (!k || bucket.idSet.has(k)) return;
+        bucket.idSet.add(k);
+        bucket.items.push(r);
+        added++;
+      });
+      bucket.ts = Date.now();
+      return added;
+    }
+
+    // 并发拉取网页短评至目标页数（用于真·按最新时间排序 & 短评内 LTX 磁力雷达）
+    async function fetchAllWebReviews(slug, opts) {
+      const o = opts || {};
+      const maxPages = Math.max(1, Math.min(40, parseInt(o.maxPages, 10) || 15));
+      const concurrency = Math.max(1, Math.min(5, parseInt(o.concurrency, 10) || 4));
+      const force = !!o.forceRefresh;
+      const onProgress = typeof o.onProgress === 'function' ? o.onProgress : null;
+      const key = String(slug || '');
+      if (!key) return [];
+
+      const inflightKey = key + ':' + maxPages + (force ? ':f' : '');
+      if (!onProgress && __webReviewInflight.has(inflightKey)) {
+        return __webReviewInflight.get(inflightKey);
+      }
+
+      const task = (async function () {
+        const bucket = ensureReviewBucket(key, force);
+        if (!bucket.hasMore || bucket.pagesFetched >= maxPages) {
+          const doneArr = bucket.items.slice();
+          doneArr._hasMore = bucket.hasMore;
+          doneArr._pagesFetched = bucket.pagesFetched;
+          doneArr._totalFetched = bucket.items.length;
+          return doneArr;
+        }
+
+        // 第 1 页优先探测，若无下一页直接结束，不产生多余并发请求
+        if (bucket.pagesFetched === 0) {
+          const p1 = await fetchWebReviewPage(bucket.baseUrl, 1);
+          bucket.pagesFetched = 1;
+          appendBucketRows(bucket, p1);
+          bucket.hasMore = !!p1._hasMore && p1.length > 0;
+          if (onProgress) { try { onProgress(bucket.pagesFetched, bucket.items.length, bucket.hasMore); } catch (e) {} }
+        }
+
+        while (bucket.hasMore && bucket.pagesFetched < maxPages) {
+          const startPage = bucket.pagesFetched + 1;
+          const endPage = Math.min(maxPages, startPage + concurrency - 1);
+          const pageNums = [];
+          for (let p = startPage; p <= endPage; p++) pageNums.push(p);
+
+          const batchResults = await Promise.all(pageNums.map(function (p) {
+            return fetchWebReviewPage(bucket.baseUrl, p)
+              .then(function (rows) { return { page: p, rows: rows, err: null }; })
+              .catch(function (err) { return { page: p, rows: [], err: err }; });
+          }));
+
+          let stopAfterBatch = false;
+          for (let i = 0; i < batchResults.length; i++) {
+            const res = batchResults[i];
+            if (res.err) {
+              // 若后续页偶发失败，保留前面已拉到的数据，允许稍后重试
+              stopAfterBatch = true;
+              break;
+            }
+            bucket.pagesFetched = res.page;
+            const added = appendBucketRows(bucket, res.rows);
+            if (!res.rows.length || !res.rows._hasMore || added === 0) {
+              bucket.hasMore = false;
+              stopAfterBatch = true;
+              break;
+            }
+          }
+          if (onProgress) { try { onProgress(bucket.pagesFetched, bucket.items.length, bucket.hasMore); } catch (e) {} }
+          if (stopAfterBatch) break;
+        }
+
+        const out = bucket.items.slice();
+        out._hasMore = bucket.hasMore;
+        out._pagesFetched = bucket.pagesFetched;
+        out._totalFetched = bucket.items.length;
+        return out;
+      })();
+
+      if (!onProgress) {
+        __webReviewInflight.set(inflightKey, task);
+        task.finally(function () { __webReviewInflight.delete(inflightKey); });
+      }
+      return task;
     }
 
     async function fetchReviewsFromWeb(slug, opts) {
       const o = opts || {};
       const page = Math.max(1, parseInt(o.page, 10) || 1);
+      const limit = Math.min(50, Math.max(1, parseInt(o.limit, 10) || 20));
       const sortBy = o.sortBy === 'hotly' ? 'hotly' : 'recently';
-      // 优先读取页面原生 .review-tab[data-url]（实测 JAVDB 网页端仅提供 /v/{slug}/reviews/lastest，/reviews 会 404）
-      const tabLink = document.querySelector('a.review-tab[data-url]');
-      const dataUrl = tabLink ? String(tabLink.getAttribute('data-url') || '').trim() : '';
-      const basePath = (dataUrl && dataUrl.indexOf('/reviews') >= 0)
-        ? dataUrl
-        : ('/v/' + encodeURIComponent(String(slug || '')) + '/reviews/lastest');
-      const baseUrl = /^https?:\/\//i.test(basePath) ? basePath : (location.origin + basePath);
+      const key = String(slug || '');
 
-      const rows = await fetchWebReviewPage(baseUrl, page);
-      if (sortBy === 'hotly') {
-        rows.sort(function (a, b) {
-          const diff = (Number(b.likes_count) || 0) - (Number(a.likes_count) || 0);
-          if (diff !== 0) return diff;
-          return (Number(b.score) || 0) - (Number(a.score) || 0);
+      // JAVDB 网页端 /v/{slug}/reviews/lastest 服务端固定按「点赞降序 → 时间降序」分页，
+      // 忽略所有 sort_by/sort 参数。
+      // 因此「最新」模式并发拉取多页短评后，在前端严格按日期 + reviewId 降序排列并分页返回；
+      // 同一番号缓存 5 分钟，切回「最热」或二次查看 0 请求秒出。
+      if (sortBy === 'recently') {
+        const existing = getCachedReviewBucket(key);
+        let targetMaxPages = 15;
+        if (existing && page > 1) {
+          const needed = page * limit;
+          if (needed > existing.items.length && existing.hasMore) {
+            targetMaxPages = Math.min(40, existing.pagesFetched + 10);
+          } else {
+            targetMaxPages = Math.max(15, existing.pagesFetched);
+          }
+        }
+        const all = await fetchAllWebReviews(key, {
+          maxPages: targetMaxPages,
+          forceRefresh: !!o.forceRefresh,
+          onProgress: o.onProgress
         });
+        const sorted = all.slice().sort(compareReviewsByTime);
+        const start = (page - 1) * limit;
+        const slice = sorted.slice(start, start + limit);
+        slice._hasMore = (start + limit) < sorted.length || !!all._hasMore;
+        slice._totalFetched = sorted.length;
+        slice._pagesFetched = all._pagesFetched || 1;
+        slice._partial = !!all._hasMore;
+        return slice;
       }
+
+      // 「最热」模式：若缓存已拉完全量，直接内存中按点赞降序切片，0 请求秒切
+      const cached = !o.forceRefresh ? getCachedReviewBucket(key) : null;
+      if (cached && !cached.hasMore && cached.items.length) {
+        const sortedHot = cached.items.slice().sort(compareReviewsByHot);
+        const start = (page - 1) * limit;
+        const slice = sortedHot.slice(start, start + limit);
+        slice._hasMore = (start + limit) < sortedHot.length;
+        slice._totalFetched = sortedHot.length;
+        slice._pagesFetched = cached.pagesFetched || 1;
+        slice._partial = false;
+        return slice;
+      }
+
+      // 否则按原站点赞顺序直接逐页抓取（每页 10 条）
+      const bucket = ensureReviewBucket(key, !!o.forceRefresh);
+      const rows = await fetchWebReviewPage(bucket.baseUrl, page);
+      if (page === bucket.pagesFetched + 1) {
+        bucket.pagesFetched = page;
+        appendBucketRows(bucket, rows);
+        bucket.hasMore = !!rows._hasMore && rows.length > 0;
+      }
+      rows.sort(compareReviewsByHot);
+      rows._totalFetched = bucket.items.length;
+      rows._pagesFetched = Math.max(bucket.pagesFetched, page);
+      rows._partial = !!rows._hasMore;
       return rows;
     }
 
@@ -10112,13 +10329,21 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         throw webErr;
       }
     }
+    function clearReviewCache(slug) {
+      if (slug) __webReviewCache.delete(String(slug));
+      else __webReviewCache.clear();
+    }
     return {
       init: init,
       checkReviewButton: checkReviewButton,
       interceptListTab: interceptListTab,
       getSignature: getSignature,
       fetchData: fetchData,
-      fetchReviews: fetchReviews
+      fetchReviews: fetchReviews,
+      fetchAllReviews: fetchAllWebReviews,
+      clearReviewCache: clearReviewCache,
+      compareReviewsByTime: compareReviewsByTime,
+      compareReviewsByHot: compareReviewsByHot
     };
   })();
 
@@ -24709,6 +24934,24 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
       var cp = t && t.closest ? t.closest('.em-copy') : null;
       if (cp) { handleCopyClick(cp); }
+      // 短评 / LTX 汇总里的磁力与 ed2k → 一键复制
+      var rCopy = t && t.closest ? t.closest('.jf-review-copy') : null;
+      if (rCopy) {
+        e.preventDefault(); e.stopPropagation();
+        var copyLink = (rCopy.getAttribute('data-link') || '').trim();
+        if (copyLink) {
+          try {
+            if (typeof GM_setClipboard === 'function') GM_setClipboard(copyLink, 'text');
+            else if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(copyLink);
+          } catch (err) {}
+          var oldCpTxt = rCopy.dataset.origLabel || (rCopy.dataset.origLabel = (rCopy.textContent || '复制'));
+          rCopy.textContent = '已复制';
+          rCopy.classList.add('is-ok');
+          try { showToast('📋 链接已复制'); } catch (err) {}
+          setTimeout(function () { if (rCopy.isConnected) { rCopy.textContent = oldCpTxt; rCopy.classList.remove('is-ok'); } }, 2000);
+        }
+        return;
+      }
       // 短评里的 ed2k / magnet → 一键推送 115
       var r115 = t && t.closest ? t.closest('.jf-review-115') : null;
       if (r115) {
@@ -25916,7 +26159,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       'html.emby-skin .emby-dpane-native{min-height:120px;background:rgba(17,20,26,.88);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:16px 20px;box-shadow:0 10px 30px rgba(0,0,0,.32);}',
       'html.emby-skin .emby-dpane-native > .columns,html.emby-skin .emby-dpane-native .message,html.emby-skin .emby-dpane-native .message-body{background:transparent!important;}',
       'html.emby-skin .emby-dpane-native .message-body{color:rgba(255,255,255,.9);font-size:15px;line-height:1.75;}',
-      'html.emby-skin .emby-dpane-native .message-body a{color:#8ed6ff!important;font-weight:600;}',
+      'html.emby-skin .emby-dpane-native .message-body a:not(.button){color:#8ed6ff!important;font-weight:600;}',
+      'html.emby-skin .emby-dpane-native .message-body a.button.is-info:not(.is-outlined),html.emby-skin .emby-dpane-native .message-body button.button.is-info:not(.is-outlined){color:#fff!important;}',
       'html.emby-skin .emby-dpane-native > #jf-magnet-panel{margin-top:0;}',
       /* 短评：正文 15px / 1.75 行高，标题与时间提高对比 */
       'html.emby-skin .review-items .review-title{display:flex;flex-wrap:wrap;align-items:center;color:rgba(255,255,255,.9)!important;font-size:14px!important;gap:.55em;}',
@@ -25925,13 +26169,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       'html.emby-skin .review-items .content{color:rgba(255,255,255,.86)!important;}',
       'html.emby-skin .review-items .content p{color:rgba(255,255,255,.86)!important;font-size:14.5px!important;line-height:1.78!important;letter-spacing:.01em;}',
       'html.emby-skin .review-items .review-item{padding:14px 2px!important;border-bottom:1px solid rgba(255,255,255,.06);}',
+      'html.emby-skin .review-items .review-item.jf-native-ltx{border-left:3px solid #f43f5e!important;padding-left:12px!important;background:rgba(244,63,94,.07)!important;border-radius:8px;}',
       'html.emby-skin .review-item.more,html.emby-skin .review-item.list-more{background:rgba(0,164,220,.12)!important;color:#9fdcf5!important;border:1px solid rgba(0,164,220,.3);}',
       'html.emby-skin .review-item.more:hover,html.emby-skin .review-item.list-more:hover{background:rgba(0,164,220,.22)!important;color:#fff!important;}',
       /* 原生磁力行：标题可读（原来是深蓝压在深色卡上） */
       'html.emby-skin .columns[data-controller="movie-tab"] .magnet-name a{color:#9ecbff!important;font-size:13.5px!important;line-height:1.5!important;}',
       'html.emby-skin .columns[data-controller="movie-tab"] .magnet-name .name{font-weight:650!important;}',
       'html.emby-skin .columns[data-controller="movie-tab"] .magnet-name .meta{color:rgba(255,255,255,.66)!important;font-size:12px!important;}',
-      'html.emby-skin .columns[data-controller="movie-tab"] .magnet-links .item{background:rgba(255,255,255,.055)!important;border:1px solid rgba(255,255,255,.09)!important;}',
+      'html.emby-skin .columns[data-controller="movie-tab"] .magnet-links .item{background:rgba(255,255,255,.055)!important;border:1px solid rgba(255,255,255,.09)!important;border-radius:10px;margin-bottom:8px;padding:10px 12px;}',
+      'html.emby-skin .columns[data-controller="movie-tab"] .magnet-links .item.jf-mag-ltx-row,html.emby-skin #jf-inline-magnet .magnet-links .item.jf-mag-ltx-row{border-color:rgba(244,63,94,.52)!important;border-left:3px solid #f43f5e!important;background:rgba(244,63,94,.085)!important;}',
       'html.emby-skin .columns[data-controller="movie-tab"] .magnet-links .item .tags .tag{font-size:11px!important;}',
       'html.emby-skin .columns[data-controller="movie-tab"] .magnet-links .date .time{color:rgba(255,255,255,.6)!important;font-size:12px!important;}',
       /* 推荐行：卡片宽一点、空行不再拉出一整块空白 */
@@ -25939,34 +26185,41 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '.emby-row .item{width:var(--e-rel-w,196px);}',
       '.emby-row .video-title{font-size:12.5px!important;line-height:1.45!important;color:rgba(255,255,255,.88)!important;}',
       '.emby-row .video-number{font-size:11.5px!important;color:rgba(255,255,255,.6)!important;}',
-      /* 低特效 / 减少动态 */
-      /* ===== 短评增强 / 概览下方区块（v7.371） ===== */
+      /* ===== 短评增强 / 概览下方区块 / LTX 磁力汇总（v7.440） ===== */
       '.emby-dtab[hidden],.emby-anchor a[hidden]{display:none!important;}',
       '#jf-inline-sections{margin-top:1.6em;display:flex;flex-direction:column;gap:1.4em;}',
       '.jf-review-sec,.jf-inline-magnet{background:rgba(17,20,26,.9);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:14px 18px;box-shadow:0 8px 26px rgba(0,0,0,.28);}',
       '.jf-review-pane-sec{margin:0 0 14px;}',
       '.jf-review-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}',
-      '.jf-review-title{display:inline-flex;align-items:center;gap:6px;font-size:15px;font-weight:700;color:#eaeaea;}',
+      '.jf-review-title{display:inline-flex;align-items:center;gap:6px;font-size:15px;font-weight:700;color:#eaeaea;flex-wrap:wrap;}',
       '.jf-review-title .material-symbols-outlined{font-size:19px;color:var(--e-accent,#00a4dc);}',
-      '.jf-review-count{font-size:12px;color:rgba(255,255,255,.6);font-weight:600;}',
+      '.jf-review-count,.jf-review-status{font-size:12px;color:rgba(255,255,255,.6);font-weight:500;}',
       '.jf-review-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
       '.jf-review-sorts{display:inline-flex;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:2px;gap:2px;}',
       '.jf-review-sorts button{border:none;background:none;color:#b9a7e8;font-size:12.5px;padding:5px 14px;border-radius:999px;cursor:pointer;transition:background .15s,color .15s;}',
       '.jf-review-sorts button:hover{color:#fff;}',
       '.jf-review-sorts button.active{background:var(--e-accent,#00a4dc);color:#04121a;font-weight:700;}',
-      '.jf-review-native-btn,.jf-review-expand,.jf-review-more,.jf-review-retry,.jf-review-batch{border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#dfe4ee;border-radius:999px;padding:5px 12px;font-size:12.5px;cursor:pointer;transition:background .15s,color .15s;}',
-      '.jf-review-native-btn:hover,.jf-review-expand:hover,.jf-review-more:hover,.jf-review-retry:hover,.jf-review-batch:hover{background:rgba(255,255,255,.16);color:#fff;}',
+      '.jf-review-native-btn,.jf-review-filter-btn,.jf-review-expand,.jf-review-more,.jf-review-retry,.jf-review-batch{border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#dfe4ee;border-radius:999px;padding:5px 12px;font-size:12.5px;cursor:pointer;transition:background .15s,color .15s,border-color .15s;}',
+      '.jf-review-native-btn:hover,.jf-review-filter-btn:hover,.jf-review-expand:hover,.jf-review-more:hover,.jf-review-retry:hover,.jf-review-batch:hover{background:rgba(255,255,255,.16);color:#fff;}',
+      '.jf-review-native-btn.active{background:rgba(255,255,255,.18);border-color:rgba(255,255,255,.35);color:#fff;font-weight:700;}',
+      '.jf-review-filter-btn.active{background:#e11d48;border-color:#e11d48;color:#fff;font-weight:700;}',
       '.jf-review-body{margin-top:10px;}',
       '.jf-review-body[hidden]{display:none!important;}',
-      '.jf-review-item{padding:12px 2px;border-top:1px solid rgba(255,255,255,.06);}',
+      '.jf-review-item{padding:12px 6px;border-top:1px solid rgba(255,255,255,.06);border-radius:8px;}',
       '.jf-review-item:first-child{border-top:none;}',
-      '.jf-review-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:rgba(255,255,255,.62);}',
+      '.jf-review-item.is-ltx{background:rgba(244,63,94,.08);border-left:3px solid #f43f5e;padding-left:12px;margin:4px 0;}',
+      '.jf-review-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:rgba(255,255,255,.62);}',
       '.jf-review-user{color:#eaeaea;font-weight:600;}',
       '.jf-review-stars{color:#ffb000;letter-spacing:1px;font-size:12px;}',
       '.jf-review-likes{margin-left:auto;color:rgba(255,255,255,.55);}',
       '.jf-review-content{margin-top:6px;font-size:14.5px;line-height:1.78;color:rgba(255,255,255,.87);word-break:break-word;}',
       '.jf-review-link{color:#8ed6ff;text-decoration:none;word-break:break-all;}',
       '.jf-review-link:hover{text-decoration:underline;}',
+      '.jf-ltx-pill,.jf-mag-ltx-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:800;letter-spacing:.04em;color:#fff!important;background:linear-gradient(135deg,#ff4d6d,#e11d48);line-height:1.5;vertical-align:middle;}',
+      '.jf-res-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:700;color:#93c5fd;background:rgba(59,130,246,.18);border:1px solid rgba(59,130,246,.36);line-height:1.5;}',
+      '.jf-review-copy{display:inline-flex;align-items:center;gap:3px;margin-left:6px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:#e2e8f0;border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer;vertical-align:baseline;white-space:nowrap;}',
+      '.jf-review-copy:hover{background:rgba(255,255,255,.18);color:#fff;}',
+      '.jf-review-copy.is-ok{border-color:rgba(52,206,87,.8);background:rgba(52,206,87,.22);color:#d9ffe3;}',
       '.jf-review-115{display:inline-flex;align-items:center;gap:4px;margin-left:6px;border:1px solid rgba(52,206,87,.5);background:rgba(52,206,87,.12);color:#9ae6b4;border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer;vertical-align:baseline;white-space:nowrap;}',
       '.jf-review-115:hover{background:rgba(52,206,87,.26);color:#fff;}',
       '.jf-review-115:disabled{cursor:progress;opacity:.7;}',
@@ -25975,16 +26228,92 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '.jf-review-empty,.jf-review-error{padding:18px 4px;font-size:13px;color:rgba(255,255,255,.65);}',
       '.jf-review-error{color:#fca5a5;}',
       '.jf-review-more{display:block;margin:12px auto 2px;}',
+      /* ===== LTX 磁力双源汇总卡片（磁力面板 + 短评去重合并） ===== */
+      '.jf-ltx-hub{margin:0 0 14px;padding:12px 15px;border-radius:12px;background:linear-gradient(135deg,rgba(244,63,94,.13),rgba(225,29,72,.05));border:1px solid rgba(244,63,94,.36);}',
+      '.jf-ltx-hub-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-title{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;font-weight:750;color:#ffe4e8;}',
+      '.jf-ltx-hub-sub{font-size:12px;color:rgba(255,255,255,.65);font-weight:500;}',
+      '.jf-ltx-hub-scan{border:1px solid rgba(244,63,94,.48);background:rgba(244,63,94,.16);color:#ffd5dc;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,color .15s;}',
+      '.jf-ltx-hub-scan:hover{background:#e11d48;color:#fff;border-color:#e11d48;}',
+      '.jf-ltx-hub-scan:disabled{opacity:.65;cursor:wait;}',
+      '.jf-ltx-hub-list{display:flex;flex-direction:column;gap:8px;margin-top:10px;}',
+      '.jf-ltx-hub-empty{font-size:12.5px;color:rgba(255,255,255,.64);margin-top:8px;}',
+      '.jf-ltx-hub-item{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:9px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.1);}',
+      '.jf-ltx-hub-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-name{font-size:13px;font-weight:650;color:#9ecbff;word-break:break-all;text-decoration:none;flex:1 1 220px;min-width:0;}',
+      '.jf-ltx-hub-name:hover{text-decoration:underline;}',
+      '.jf-ltx-hub-badges{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;}',
+      '.jf-ltx-src{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:650;background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);}',
+      '.jf-ltx-src.is-both{background:rgba(16,185,129,.22);color:#6ee7b7;}',
+      '.jf-ltx-src.is-review{background:rgba(245,158,11,.2);color:#fcd34d;}',
+      '.jf-ltx-proto{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:10px;font-weight:750;background:rgba(59,130,246,.2);color:#93c5fd;}',
+      '.jf-ltx-hub-note{font-size:12px;line-height:1.5;color:rgba(255,255,255,.72);word-break:break-word;}',
+      '.jf-ltx-hub-actions{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-actions .jf-review-copy,.jf-ltx-hub-actions .jf-review-115{margin-left:0;}',
+      '.emby-dtab .jf-dtab-ltx-dot{display:inline-flex;align-items:center;margin-left:4px;padding:0 6px;border-radius:999px;font-size:10px;font-weight:800;background:#e11d48;color:#fff;line-height:1.55;}',
       '.jf-inline-magnet .jf-inline-magnet-body{margin-top:10px;}',
       '.jf-inline-magnet-body[hidden]{display:none!important;}',
       'html.emby-skin #jf-inline-magnet .top-meta{display:none!important;}',
       'html.emby-skin #jf-inline-magnet .magnet-links{background:transparent!important;}',
-      'html.emby-skin #jf-inline-magnet .magnet-links .item{background:rgba(255,255,255,.055)!important;border:1px solid rgba(255,255,255,.09)!important;border-radius:10px;margin-bottom:.6em;}',
+      'html.emby-skin #jf-inline-magnet .magnet-links .item{background:rgba(255,255,255,.055)!important;border:1px solid rgba(255,255,255,.09)!important;border-radius:10px;margin-bottom:.6em;padding:10px 12px;}',
       'html.emby-skin #jf-inline-magnet .magnet-name a{color:#9ecbff!important;font-size:13.5px!important;line-height:1.5!important;word-break:break-all;}',
       'html.emby-skin #jf-inline-magnet .magnet-name .name{font-weight:650!important;}',
       'html.emby-skin #jf-inline-magnet .magnet-name .meta{color:rgba(255,255,255,.66)!important;font-size:12px!important;}',
       'html.emby-skin #jf-inline-magnet .magnet-links .date .time{color:rgba(255,255,255,.6)!important;font-size:12px!important;}',
       'html.emby-skin #jf-inline-magnet .message,html.emby-skin #jf-inline-magnet .message-body{background:transparent!important;}',
+      /* ===== 白天浅色模式 (emby-light) 详情页全量高对比适配（杜绝白底白字 / 浅蓝字糊成一片） ===== */
+      'html.emby-skin.emby-light .emby-dpane-native .message-body{color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .message-body a:not(.button){color:#0066cc!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .message-body a.button.is-info:not(.is-outlined),html.emby-skin.emby-light .emby-dpane-native .message-body button.button.is-info:not(.is-outlined){color:#fff!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .message-body a.button.is-info.is-outlined{color:#0066cc!important;border-color:#0066cc!important;background:rgba(0,102,204,.06)!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .message-body a.button.is-info.is-outlined:hover{background:#0066cc!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .dropdown-content{background:#fff!important;border:1px solid rgba(0,0,0,.12)!important;box-shadow:0 12px 32px rgba(0,0,0,.14)!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .dropdown-content .magnet-view-heading,html.emby-skin.emby-light .emby-dpane-native .dropdown-item{color:#1d1d1f!important;background:transparent!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .dropdown-item:hover{background:rgba(0,0,0,.06)!important;color:#000!important;}',
+      'html.emby-skin.emby-light .emby-dpane-native .dropdown-item.is-active{background:#0071e3!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-links .item,html.emby-skin.emby-light #jf-inline-magnet .magnet-links .item{background:rgba(0,0,0,.025)!important;border:1px solid rgba(0,0,0,.085)!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-links .item:hover,html.emby-skin.emby-light #jf-inline-magnet .magnet-links .item:hover{background:rgba(0,0,0,.045)!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-links .item.jf-mag-ltx-row,html.emby-skin.emby-light #jf-inline-magnet .magnet-links .item.jf-mag-ltx-row{background:rgba(225,29,72,.055)!important;border-color:rgba(225,29,72,.38)!important;border-left:3px solid #e11d48!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-name a,html.emby-skin.emby-light #jf-inline-magnet .magnet-name a{color:#005ec4!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-name a:hover,html.emby-skin.emby-light #jf-inline-magnet .magnet-name a:hover{color:#004499!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-name .meta,html.emby-skin.emby-light #jf-inline-magnet .magnet-name .meta{color:#515154!important;}',
+      'html.emby-skin.emby-light .columns[data-controller="movie-tab"] .magnet-links .date .time,html.emby-skin.emby-light #jf-inline-magnet .magnet-links .date .time{color:#6e6e73!important;}',
+      'html.emby-skin.emby-light .emby-row .video-title{color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .emby-row .video-number{color:#515154!important;}',
+      'html.emby-skin.emby-light .em-k,html.emby-skin.emby-light .em-copy{color:#6e6e73!important;}',
+      'html.emby-skin.emby-light .review-items .review-title,html.emby-skin.emby-light .review-items .content,html.emby-skin.emby-light .review-items .content p{color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .review-items .review-title .time{color:#6e6e73!important;}',
+      'html.emby-skin.emby-light .review-items .review-item{border-bottom-color:rgba(0,0,0,.08)!important;}',
+      'html.emby-skin.emby-light .review-items .review-item.jf-native-ltx{background:rgba(225,29,72,.05)!important;}',
+      'html.emby-skin.emby-light .review-item.more,html.emby-skin.emby-light .review-item.list-more{background:rgba(0,113,227,.08)!important;color:#0066cc!important;border-color:rgba(0,113,227,.28)!important;}',
+      'html.emby-skin.emby-light .review-item.more:hover,html.emby-skin.emby-light .review-item.list-more:hover{background:rgba(0,113,227,.16)!important;color:#004499!important;}',
+      'html.emby-skin.emby-light .jf-review-status{color:#6e6e73!important;}',
+      'html.emby-skin.emby-light .jf-review-filter-btn{background:rgba(0,0,0,.045)!important;border-color:rgba(0,0,0,.1)!important;color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-review-filter-btn.active{background:#e11d48!important;border-color:#e11d48!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .jf-review-native-btn.active{background:#1d1d1f!important;border-color:#1d1d1f!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .jf-review-item.is-ltx{background:rgba(225,29,72,.055)!important;border-left-color:#e11d48!important;}',
+      'html.emby-skin.emby-light .jf-res-pill{background:rgba(0,113,227,.1)!important;border-color:rgba(0,113,227,.26)!important;color:#0066cc!important;}',
+      'html.emby-skin.emby-light .jf-review-copy{background:rgba(0,0,0,.055)!important;border-color:rgba(0,0,0,.14)!important;color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-review-copy:hover{background:rgba(0,0,0,.11)!important;color:#000!important;}',
+      'html.emby-skin.emby-light .jf-review-copy.is-ok{background:rgba(22,163,74,.14)!important;border-color:rgba(22,163,74,.4)!important;color:#15803d!important;}',
+      'html.emby-skin.emby-light .jf-review-empty{color:#6e6e73!important;}',
+      'html.emby-skin.emby-light .jf-review-error{color:#dc2626!important;}',
+      'html.emby-skin.emby-light .em-cat.jf-ltx-cat{background:rgba(225,29,72,.1)!important;border-color:rgba(225,29,72,.42)!important;color:#be123c!important;}',
+      'html.emby-skin.emby-light #jf-ltx-btn{color:#be123c!important;border-color:rgba(225,29,72,.45)!important;background:rgba(225,29,72,.08)!important;}',
+      'html.emby-skin.emby-light #jf-ltx-btn.active{background:#e11d48!important;border-color:#e11d48!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub{background:linear-gradient(135deg,rgba(225,29,72,.07),rgba(225,29,72,.025))!important;border-color:rgba(225,29,72,.32)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-title{color:#be123c!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-sub,html.emby-skin.emby-light .jf-ltx-hub-empty{color:#6e6e73!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-scan{background:rgba(225,29,72,.09)!important;border-color:rgba(225,29,72,.38)!important;color:#be123c!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-scan:hover{background:#e11d48!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-item{background:rgba(255,255,255,.88)!important;border-color:rgba(0,0,0,.09)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-name{color:#005ec4!important;}',
+      'html.emby-skin.emby-light .jf-ltx-src{background:rgba(0,0,0,.06)!important;color:#3a3a3c!important;}',
+      'html.emby-skin.emby-light .jf-ltx-src.is-both{background:rgba(22,163,74,.12)!important;color:#15803d!important;}',
+      'html.emby-skin.emby-light .jf-ltx-src.is-review{background:rgba(217,119,6,.12)!important;color:#b45309!important;}',
+      'html.emby-skin.emby-light .jf-ltx-proto{background:rgba(0,113,227,.1)!important;color:#0066cc!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-note{color:#515154!important;}',
+      'html.emby-skin.emby-light .jf-poster-play-label{background:rgba(0,0,0,.62)!important;color:#fff!important;padding:2px 8px;border-radius:999px;}',
       '@media (prefers-reduced-motion:reduce){.emby-dtab,.emby-anchor a{transition:none!important;}}',
       '@media (max-width:768px){',
       '.emby-dtab{font-size:.86em;padding:.45em .8em;flex:0 0 auto;}',
@@ -26071,6 +26400,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     let inlineMagnetSec = null;
     const tabReviewSec = buildReviewSection({ inline: false });
     panes.review.insertBefore(tabReviewSec, panes.review.firstChild);
+    const ltxHubSec = buildLtxMagnetHub(bar);
+    if (!inlineMagnet) {
+      panes.magnet.insertBefore(ltxHubSec, panes.magnet.firstChild);
+    }
 
     if (inlineMagnet) {
       inlineMagnetSec = document.createElement('section');
@@ -26084,6 +26417,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '</div><div class="jf-inline-magnet-body"' + (magExpanded ? '' : ' hidden') + '></div>';
       inlineHost.appendChild(inlineMagnetSec);
       const magBody = inlineMagnetSec.querySelector('.jf-inline-magnet-body');
+      magBody.appendChild(ltxHubSec);
       const magEl = document.getElementById('magnets');
       if (magEl) {
         if (!magnetsHome) magnetsHome = { parent: magEl.parentNode, next: magEl.nextSibling };
@@ -26187,6 +26521,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         } else if (key === 'magnet' && nativeCol) {
           const first = nativeCol.querySelector('.tabs li a');
           if (first) { try { first.click(); } catch (e) {} }
+          if (ltxHubSec && typeof ltxHubSec._jfRefreshPanel === 'function') {
+            setTimeout(function () { ltxHubSec._jfRefreshPanel(); }, 120);
+          }
         }
       }
       syncNativeCounts();
@@ -26383,9 +26720,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     return block;
   }
 
-  /* ---------- 短评增强：最新 / 最热排序 + ed2k 一键推送 115 ---------- */
-  // 页签内和「概览下方」共用同一套渲染：数据来自 JAVDB 短评 API
-  // （/v1/movies/:id/reviews?sort_by=hotly|recently，需客户端签名，无需登录）。
+  /* ---------- 短评增强：真·最新时间 / 最热排序 + 磁力/LTX 筛选 + 一键推送 115 ---------- */
+  // 页签内和「概览下方」共用同一套渲染：同源网页短评并发分页抓取 + 前端严格按时间/点赞排序 + 内存缓存。
   function jfReviewSlug() {
     const m = location.pathname.match(/\/v\/([^/]+)/);
     return m ? decodeURIComponent(m[1]) : '';
@@ -26397,20 +26733,68 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return m ? Number(m[1]) : 0;
     } catch (e) { return 0; }
   }
+  // 精准识别 LTX / LXT（兼容常见拼写变体、下划线/中文紧贴，不误伤普通英文单词）
+  function jfIsLtxText(text) {
+    return /(?:^|[^a-z])(?:ltx|lxt)(?:[^a-z]|$)/i.test(String(text || ''));
+  }
+  // 归一化资源去重键（磁力用 40位/32位 btih；ed2k 用 32位 file hash）
+  function jfResourceHashKey(url) {
+    const u = String(url || '').trim();
+    const magM = u.match(/xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})/i);
+    if (magM) return 'btih:' + magM[1].toLowerCase();
+    const edM = u.match(/^ed2k:\/\/\|file\|[^|]+\|\d+\|([a-f0-9]{32})\|/i);
+    if (edM) return 'ed2k:' + edM[1].toLowerCase();
+    return u.toLowerCase();
+  }
+  // 从短评文本提取 ed2k / magnet / 裸 40 位 hex infohash（去重返回）
+  function jfExtractReviewResources(text) {
+    const raw = String(text || '');
+    const out = [];
+    const seen = new Set();
+    const pushLink = function (url, type, isBareHash) {
+      const key = jfResourceHashKey(url);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push({ url: url, type: type, key: key, isBareHash: !!isBareHash });
+    };
+    // 1. 完整 ed2k 与 magnet
+    const fullRe = /ed2k:\/\/\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:\/)?|magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*/gi;
+    let m;
+    const masked = raw.replace(fullRe, function (hit) {
+      const isEd2k = /^ed2k:\/\//i.test(hit);
+      pushLink(hit, isEd2k ? 'ed2k' : 'magnet', false);
+      return ' '.repeat(hit.length);
+    }).replace(/https?:\/\/[^\s"'<>]+/gi, function (hit) { return ' '.repeat(hit.length); });
+    // 2. 裸 40 位 hex infohash（含至少 1 个数字和 1 个 a-f，前后非十六进制字符）
+    const bareRe = /(?:^|[^a-f0-9])([a-f0-9]{40})(?![a-f0-9])/gi;
+    while ((m = bareRe.exec(masked))) {
+      const hash = m[1];
+      if (!/[0-9]/.test(hash) || !/[a-f]/i.test(hash)) continue;
+      if (/^(.)\1{39}$/.test(hash)) continue;
+      pushLink('magnet:?xt=urn:btih:' + hash.toLowerCase(), 'magnet', true);
+    }
+    return out;
+  }
   function jfReviewLinkify(text) {
     const raw = String(text || '');
     let out = '', last = 0, m;
-    // ed2k 用 | 分隔符和 32 位 hash 定界；magnet 精确匹配 40 位 hex 或 32 位 base32 hash 及合法 ASCII 参数，自动截断紧贴的中文评论文案
-    const re = /(ed2k:\/\/\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:\/)?|magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*|https?:\/\/[^\s"'<>]+)/gi;
+    // ed2k / magnet / http(s) / 裸 40 位 hex infohash
+    const re = /(ed2k:\/\/\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:\/)?|magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*|https?:\/\/[^\s"'<>]+|(?<![a-f0-9])[a-f0-9]{40}(?![a-f0-9]))/gi;
     while ((m = re.exec(raw))) {
+      const token = m[0];
+      const isBare = /^[a-f0-9]{40}$/i.test(token);
+      if (isBare && (!/[0-9]/.test(token) || !/[a-f]/i.test(token) || /^(.)\1{39}$/.test(token))) {
+        continue;
+      }
       out += escapeHtml(raw.slice(last, m.index));
-      const url = m[0];
-      out += '<a class="jf-review-link" href="' + escapeAttr(safeHref(url, '#')) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(url) + '</a>';
-      if (/^(?:ed2k:\/\/|magnet:\?xt=urn:btih:)/i.test(url)) {
+      const url = isBare ? ('magnet:?xt=urn:btih:' + token.toLowerCase()) : token;
+      out += '<a class="jf-review-link" href="' + escapeAttr(safeHref(url, '#')) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(token) + '</a>';
+      if (isBare || /^(?:ed2k:\/\/|magnet:\?xt=urn:btih:)/i.test(url)) {
         const isMag = /^magnet:/i.test(url);
+        out += '<button type="button" class="jf-review-copy" data-link="' + escapeAttr(url) + '" title="复制' + (isMag ? '磁力链接' : ' ed2k ') + '">复制</button>';
         out += '<button type="button" class="jf-review-115" data-link="' + escapeAttr(url) + '" data-ed2k="' + escapeAttr(url) + '" title="把这条' + (isMag ? '磁力链接' : ' ed2k ') + '推送到 115 离线下载">推送 115</button>';
       }
-      last = m.index + url.length;
+      last = m.index + token.length;
     }
     out += escapeHtml(raw.slice(last));
     return out.replace(/\n/g, '<br>');
@@ -26419,44 +26803,56 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const score = Math.max(0, Math.min(5, Math.round(parseFloat(r.score) || 0)));
     const stars = '★★★★★'.slice(0, score) + '☆☆☆☆☆'.slice(0, 5 - score);
     const date = String(r.created_at || '').slice(0, 10);
-    return '<article class="jf-review-item" data-review-id="' + escapeAttr(String(r.id || '')) + '">' +
+    const content = String(r.content || '');
+    const isLtx = jfIsLtxText(content);
+    const resList = jfExtractReviewResources(content);
+    const hasLink = resList.length > 0;
+    const cls = 'jf-review-item' + (isLtx ? ' is-ltx' : '') + (hasLink ? ' has-res' : '');
+    return '<article class="' + cls + '" data-review-id="' + escapeAttr(String(r.id || '')) + '">' +
       '<header class="jf-review-meta">' +
         '<span class="jf-review-user">' + escapeHtml(r.username || r.user_name || '用户') + '</span>' +
+        (isLtx ? '<span class="jf-ltx-pill">LTX</span>' : '') +
+        (hasLink ? '<span class="jf-res-pill">' + (resList[0].type === 'ed2k' ? 'ED2K' : '磁力') + (resList.length > 1 ? '×' + resList.length : '') + '</span>' : '') +
         '<span class="jf-review-stars" title="' + score + ' 星">' + stars + '</span>' +
         '<span class="jf-review-date">' + escapeHtml(date) + '</span>' +
         '<span class="jf-review-likes">👍 ' + (Number(r.likes_count) || 0) + '</span>' +
       '</header>' +
-      '<div class="jf-review-content">' + jfReviewLinkify(r.content) + '</div>' +
+      '<div class="jf-review-content">' + jfReviewLinkify(content) + '</div>' +
     '</article>';
   }
-  // 原生短评里的 ed2k 与 magnet 磁力链接（不切到 API 列表时也能一键推 115）
+  // 原生短评里的 ed2k 与 magnet（含裸 40 位 hash）磁力链接（不切到增强列表时也能一键推 115 / 复制）
   function enhanceNativeReviewEd2k(scope) {
     try {
       const root = scope || document;
-      const linkRe = /ed2k:\/\/\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:\/)?|magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*/gi;
       root.querySelectorAll('#reviews .review-item .content, [data-movie-tab-target="reviews"] .review-item .content').forEach(function (c) {
         if (c.dataset.jfEd2kScanned === '1') return;
         const text = c.textContent || '';
-        const rawMatches = text.match(linkRe) || [];
-        const seen = new Set();
-        const links = rawMatches.filter(function (u) {
-          const k = u.toLowerCase();
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        });
+        const resList = jfExtractReviewResources(text);
         c.dataset.jfEd2kScanned = '1';
-        if (!links.length) return;
+        if (jfIsLtxText(text)) {
+          const item = c.closest('.review-item');
+          if (item) item.classList.add('jf-native-ltx');
+        }
+        if (!resList.length) return;
         const row = document.createElement('div');
         row.className = 'jf-review-ed2k-row';
-        links.slice(0, 6).forEach(function (link) {
+        resList.slice(0, 6).forEach(function (res) {
+          const link = res.url;
+          const cp = document.createElement('button');
+          cp.type = 'button';
+          cp.className = 'jf-review-copy';
+          cp.setAttribute('data-link', link);
+          cp.textContent = '复制';
+          cp.title = '复制链接';
+          row.appendChild(cp);
+
           const b = document.createElement('button');
           b.type = 'button';
           b.className = 'jf-review-115';
           b.setAttribute('data-link', link);
           b.setAttribute('data-ed2k', link);
           let labelSuffix = '';
-          if (/^ed2k:\/\//i.test(link)) {
+          if (res.type === 'ed2k') {
             let name = '';
             try { name = decodeURIComponent((link.match(/^ed2k:\/\/\|file\|([^|]+)\|/i) || [])[1] || ''); } catch (e) { name = ''; }
             labelSuffix = name ? name.slice(0, 26) : 'ed2k';
@@ -26481,7 +26877,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
   /**
    * 构建短评区块。
    * opts.inline=true  → 挂在「概览」下方（自带展开/收起）
-   * opts.inline=false → 挂在「短评」页签内（默认显示原站短评，点最新/最热切 API 列表）
+   * opts.inline=false → 挂在「短评」页签内（默认遵循用户记住的排序模式；支持最新/最热/只看磁力LTX/原站切换）
    */
   function buildReviewSection(opts) {
     opts = opts || {};
@@ -26490,16 +26886,21 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     sec.className = 'jf-review-sec' + (inline ? ' jf-review-inline' : ' jf-review-pane-sec');
     const expanded = inline ? GM_getValue('jf_review_expanded', true) !== false : true;
     let sort = GM_getValue('jf_review_sort', 'recently') === 'hotly' ? 'hotly' : 'recently';
-    let page = 1, loading = false, ended = false, loaded = false, apiMode = false;
+    let filterResOnly = false;
+    let page = 1, loading = false, ended = false, loaded = false;
+    // 页签内：默认按记住的偏好决定是否启用增强排序（默认自动用最新时间排序，用户点「原站」后记住原站模式）
+    const preferNative = !inline && GM_getValue('jf_review_native_mode', false) === true;
+    let apiMode = inline ? true : !preferNative;
     sec.innerHTML =
       '<div class="jf-review-head">' +
-        '<span class="jf-review-title"><span class="material-symbols-outlined">rate_review</span> 短评 <span class="jf-review-count"></span></span>' +
+        '<span class="jf-review-title"><span class="material-symbols-outlined">rate_review</span> 短评 <span class="jf-review-count"></span><span class="jf-review-status"></span></span>' +
         '<span class="jf-review-tools">' +
           '<span class="jf-review-sorts" role="group" aria-label="短评排序">' +
-            '<button type="button" data-sort="recently">最新</button>' +
-            '<button type="button" data-sort="hotly">最热</button>' +
+            '<button type="button" data-sort="recently" title="汇总全部短评并按发布时间从新到旧排序">最新</button>' +
+            '<button type="button" data-sort="hotly" title="按点赞数从高到低排序">最热</button>' +
           '</span>' +
-          (inline ? '' : '<button type="button" class="jf-review-native-btn" title="显示 JAVDB 原站短评（可点赞 / 举报）">原站</button>') +
+          '<button type="button" class="jf-review-filter-btn" title="仅显示含磁力 / ed2k / LTX 的评论">只看磁力/LTX</button>' +
+          (inline ? '' : '<button type="button" class="jf-review-native-btn" title="显示 JAVDB 原站短评（可点赞 / 举报，原站仅支持点赞排序）">原站</button>') +
           '<button type="button" class="jf-review-batch" hidden>推送全部到 115</button>' +
           (inline ? '<button type="button" class="jf-review-expand" aria-expanded="' + (expanded ? 'true' : 'false') + '">' + (expanded ? '收起' : '展开') + '</button>' : '') +
         '</span>' +
@@ -26512,7 +26913,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const listEl = sec.querySelector('.jf-review-list');
     const moreBtn = sec.querySelector('.jf-review-more');
     const countEl = sec.querySelector('.jf-review-count');
+    const statusEl = sec.querySelector('.jf-review-status');
     const sortBtns = Array.prototype.slice.call(sec.querySelectorAll('[data-sort]'));
+    const filterBtn = sec.querySelector('.jf-review-filter-btn');
     const nativeBtn = sec.querySelector('.jf-review-native-btn');
     const expandBtn = sec.querySelector('.jf-review-expand');
     const batchBtn = sec.querySelector('.jf-review-batch');
@@ -26532,7 +26935,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     };
 
     function syncSort() {
-      sortBtns.forEach(function (b) { b.classList.toggle('active', b.dataset.sort === sort); });
+      sortBtns.forEach(function (b) { b.classList.toggle('active', apiMode && b.dataset.sort === sort); });
+      if (nativeBtn) nativeBtn.classList.toggle('active', !inline && !apiMode);
+      if (filterBtn) filterBtn.classList.toggle('active', apiMode && filterResOnly);
+    }
+    function setStatus(txt) {
+      if (statusEl) statusEl.textContent = txt ? ('· ' + txt) : '';
     }
     function setCount() {
       const n = jfReviewNativeCount();
@@ -26544,17 +26952,23 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
     function enterApi() {
       apiMode = true;
+      try { if (!inline) GM_setValue('jf_review_native_mode', false); } catch (e) {}
       sec.classList.add('jf-review-api');
       const np = nativePanel();
       if (np) np.style.display = 'none';
       body.hidden = false;
+      syncSort();
     }
     function leaveApi() {
       apiMode = false;
+      filterResOnly = false;
+      try { if (!inline) GM_setValue('jf_review_native_mode', true); } catch (e) {}
       sec.classList.remove('jf-review-api');
       const np = nativePanel();
       if (np) np.style.display = '';
       if (!inline) body.hidden = true;
+      setStatus('');
+      syncSort();
     }
     async function load(reset) {
       if (loading) return;
@@ -26569,8 +26983,44 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       loading = true;
       moreBtn.disabled = true;
       moreBtn.textContent = '加载中…';
+      if (reset) {
+        listEl.innerHTML = '<div class="jf-review-empty">' +
+          (filterResOnly ? '正在扫描短评中的磁力与 LTX 资源…' : (sort === 'recently' ? '正在汇总短评并按最新时间排序…' : '正在加载短评…')) +
+        '</div>';
+      }
       try {
-        const rows = await ReviewListInfiniteManager.fetchReviews(slug, { page: page, limit: 20, sortBy: sort });
+        const onProgress = function (pagesDone, totalItems) {
+          setStatus('扫描中 ' + pagesDone + ' 页 (' + totalItems + ' 条)');
+          if (reset && listEl.querySelector('.jf-review-empty')) {
+            listEl.innerHTML = '<div class="jf-review-empty">正在汇总短评（已扫第 ' + pagesDone + ' 页 / ' + totalItems + ' 条）…</div>';
+          }
+        };
+
+        // 筛选「只看磁力/LTX」：拉取全量（上限 15 页）后直接过滤展示，按当前 sort 排序
+        if (filterResOnly && typeof ReviewListInfiniteManager.fetchAllReviews === 'function') {
+          const allRows = await ReviewListInfiniteManager.fetchAllReviews(slug, { maxPages: 15, onProgress: onProgress });
+          const cmp = sort === 'hotly' ? ReviewListInfiniteManager.compareReviewsByHot : ReviewListInfiniteManager.compareReviewsByTime;
+          const matched = allRows.filter(function (r) {
+            return jfIsLtxText(r.content) || jfExtractReviewResources(r.content).length > 0;
+          }).sort(cmp);
+          listEl.innerHTML = matched.length
+            ? matched.map(jfReviewItemHtml).join('')
+            : '<div class="jf-review-empty">已扫描 ' + allRows.length + ' 条短评，暂未发现含磁力 / ed2k / LTX 的评论。</div>';
+          loaded = true;
+          ended = true;
+          moreBtn.hidden = true;
+          setStatus('磁力/LTX 命中 ' + matched.length + '/' + allRows.length + ' 条');
+          syncBatch();
+          return;
+        }
+
+        const rows = await ReviewListInfiniteManager.fetchReviews(slug, {
+          page: page,
+          limit: 20,
+          sortBy: sort,
+          onProgress: sort === 'recently' ? onProgress : null
+        });
+        if (reset) listEl.innerHTML = '';
         if (reset && !rows.length) listEl.innerHTML = '<div class="jf-review-empty">这个番号还没有短评。</div>';
         if (rows.length) {
           listEl.insertAdjacentHTML('beforeend', rows.map(jfReviewItemHtml).join(''));
@@ -26579,12 +27029,17 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         loaded = true;
         ended = rows._hasMore !== undefined ? !rows._hasMore : (rows.length < 20);
         moreBtn.hidden = ended;
-        if (!ended) moreBtn.textContent = '加载更多短评';
+        if (!ended) moreBtn.textContent = rows._partial ? '继续抓取并加载更多短评' : '加载更多短评';
+        const totalHint = rows._totalFetched ? (rows._totalFetched + ' 条' + (rows._partial ? '+' : '')) : '';
+        setStatus(sort === 'recently'
+          ? ('已按最新时间排序' + (totalHint ? ' (' + totalHint + ')' : ''))
+          : ('按点赞热度排序' + (totalHint ? ' (' + totalHint + ')' : '')));
         syncBatch();
       } catch (e) {
         listEl.innerHTML = '<div class="jf-review-error">短评加载失败：' + escapeHtml(e && e.message || '网络错误') +
           ' <button type="button" class="jf-review-retry">重试</button></div>';
         moreBtn.hidden = true;
+        setStatus('');
       } finally {
         loading = false;
         moreBtn.disabled = false;
@@ -26593,12 +27048,19 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     function switchSort(next) {
       sort = next === 'hotly' ? 'hotly' : 'recently';
       try { GM_setValue('jf_review_sort', sort); } catch (e) {}
-      syncSort();
       if (!inline) enterApi();
+      else syncSort();
       load(true);
     }
     sortBtns.forEach(function (b) {
       b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); switchSort(b.dataset.sort); });
+    });
+    if (filterBtn) filterBtn.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      filterResOnly = !filterResOnly;
+      if (!inline && !apiMode) enterApi();
+      else syncSort();
+      load(true);
     });
     if (nativeBtn) nativeBtn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); leaveApi(); });
     if (expandBtn) expandBtn.addEventListener('click', function (e) {
@@ -26640,23 +27102,315 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     });
     syncSort();
     setCount();
-    // 页签内：默认不请求，保留原站短评；只有点排序或展开才切 API
     if (inline) {
       if (expanded) setTimeout(function () { if (sec.isConnected && !loaded) load(true); }, 600);
     } else {
-      body.hidden = true;
+      body.hidden = !apiMode;
+      if (apiMode) sec.classList.add('jf-review-api');
     }
     sec._jfRefreshCount = setCount;
     sec._jfLoad = function () { if (inline) { if (expanded || !body.hidden) load(!loaded); } else if (apiMode) load(!loaded); };
     // 原生 movie-tab 每次切页签都会把 reviews 面板 display 改回 block，
-    // API 模式下要重新压掉，否则会和增强列表重复显示。
+    // API 模式下要重新压掉，否则会和增强列表重复显示；首次切入短评页签时自动触发加载。
     sec._jfReapply = function () {
       if (!inline && apiMode) {
         const np = nativePanel();
         if (np) np.style.display = 'none';
+        body.hidden = false;
+        if (!loaded && !loading) load(true);
       }
     };
     return sec;
+  }
+
+  /* ---------- LTX 磁力双源雷达：磁力面板 + 短评去重汇总 ---------- */
+  function jfScanPanelLtxMagnets(scope) {
+    const root = scope || document;
+    const out = [];
+    const seen = new Set();
+    root.querySelectorAll('#magnets-content .item').forEach(function (row) {
+      const a = row.querySelector('.magnet-name > a[href^="magnet:"], .magnet-name > a[href^="ed2k://"]');
+      if (!a) return;
+      const href = String(a.getAttribute('href') || a.href || '').trim();
+      if (!href) return;
+      const nameEl = a.querySelector('.name');
+      const metaEl = a.querySelector('.meta');
+      const timeEl = row.querySelector('.date .time');
+      const name = (nameEl ? nameEl.textContent : a.textContent || '').replace(/\s+/g, ' ').trim();
+      const meta = (metaEl ? metaEl.textContent : '').replace(/\s+/g, ' ').trim();
+      const date = (timeEl ? timeEl.textContent : '').replace(/\s+/g, ' ').trim();
+      let decodedHref = href;
+      try { decodedHref = decodeURIComponent(href); } catch (e) {}
+      const hit = jfIsLtxText(name) || jfIsLtxText(decodedHref);
+      row.classList.toggle('jf-mag-ltx-row', hit);
+      if (hit) {
+        const tagsWrap = a.querySelector('.tags') || a;
+        if (tagsWrap && !a.querySelector('.jf-mag-ltx-tag')) {
+          const badge = document.createElement('span');
+          badge.className = 'jf-mag-ltx-tag';
+          badge.textContent = 'LTX';
+          if (tagsWrap === a) badge.style.marginLeft = '6px';
+          tagsWrap.insertBefore(badge, tagsWrap.firstChild);
+        }
+        const key = jfResourceHashKey(href);
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          out.push({
+            key: key,
+            url: href,
+            type: /^ed2k:\/\//i.test(href) ? 'ed2k' : 'magnet',
+            name: name || (href.slice(0, 48) + '…'),
+            meta: meta,
+            date: date,
+            likes: 0,
+            note: '',
+            sources: ['panel']
+          });
+        }
+      }
+    });
+    return out;
+  }
+
+  function jfExtractReviewLtxItems(reviews) {
+    const out = [];
+    const seen = new Set();
+    (reviews || []).forEach(function (r) {
+      const content = String(r && r.content || '');
+      if (!content) return;
+      const isLtxComment = jfIsLtxText(content);
+      const resList = jfExtractReviewResources(content);
+      if (!resList.length) return;
+      const noteClean = content
+        .replace(/ed2k:\/\/\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:\/)?/gi, '')
+        .replace(/magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*/gi, '')
+        .replace(/(?:^|[^a-f0-9])[a-f0-9]{40}(?![a-f0-9])/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      resList.forEach(function (res) {
+        let decodedUrl = res.url;
+        try { decodedUrl = decodeURIComponent(res.url); } catch (e) {}
+        if (!isLtxComment && !jfIsLtxText(decodedUrl)) return;
+        if (seen.has(res.key)) return;
+        seen.add(res.key);
+        let displayName = '';
+        if (res.type === 'ed2k') {
+          const m = res.url.match(/^ed2k:\/\/\|file\|([^|]+)\|(\d+)\|/i);
+          if (m) {
+            try { displayName = decodeURIComponent(m[1]); } catch (e) { displayName = m[1]; }
+          }
+        } else {
+          const dnM = res.url.match(/[?&]dn=([^&]+)/i);
+          if (dnM) {
+            try { displayName = decodeURIComponent(dnM[1].replace(/\+/g, ' ')); } catch (e) { displayName = dnM[1]; }
+          }
+          if (!displayName) {
+            const hm = res.url.match(/xt=urn:btih:([a-z0-9]+)/i);
+            displayName = 'LTX 磁力 · ' + (hm ? hm[1].slice(0, 12).toUpperCase() : 'MAGNET');
+          }
+        }
+        let edSize = '';
+        if (res.type === 'ed2k') {
+          const sm = res.url.match(/^ed2k:\/\/\|file\|[^|]+\|(\d+)\|/i);
+          if (sm) {
+            const bytes = parseInt(sm[1], 10) || 0;
+            if (bytes > 0) edSize = (bytes / (1024 * 1024 * 1024)).toFixed(2) + 'GB';
+          }
+        }
+        out.push({
+          key: res.key,
+          url: res.url,
+          type: res.type,
+          name: displayName || 'LTX 资源',
+          meta: edSize,
+          date: String(r.created_at || '').slice(0, 10),
+          likes: Number(r.likes_count) || 0,
+          note: noteClean,
+          sources: ['review']
+        });
+      });
+    });
+    return out;
+  }
+
+  function jfMergeLtxResources(panelItems, reviewItems) {
+    const map = new Map();
+    const order = [];
+    const upsert = function (item) {
+      if (!item || !item.key) return;
+      const cur = map.get(item.key);
+      if (!cur) {
+        const copy = Object.assign({}, item, { sources: (item.sources || []).slice() });
+        map.set(item.key, copy);
+        order.push(copy);
+        return;
+      }
+      (item.sources || []).forEach(function (s) {
+        if (cur.sources.indexOf(s) < 0) cur.sources.push(s);
+      });
+      if (!cur.meta && item.meta) cur.meta = item.meta;
+      if ((!cur.date || (item.date && item.date > cur.date)) && item.date) cur.date = item.date;
+      if (item.likes > cur.likes) cur.likes = item.likes;
+      if (!cur.note && item.note) cur.note = item.note;
+      if (cur.name && /^LTX 磁力 · /.test(cur.name) && item.name && !/^LTX 磁力 · /.test(item.name)) {
+        cur.name = item.name;
+      }
+    };
+    (panelItems || []).forEach(upsert);
+    (reviewItems || []).forEach(upsert);
+    order.sort(function (a, b) {
+      const score = function (x) {
+        let s = 0;
+        if (x.sources.length >= 2) s += 40;
+        if (x.type === 'ed2k') s += 15;
+        if (x.meta) s += 10;
+        return s;
+      };
+      const sd = score(b) - score(a);
+      if (sd !== 0) return sd;
+      const dd = String(b.date || '').localeCompare(String(a.date || ''));
+      if (dd !== 0) return dd;
+      return (Number(b.likes) || 0) - (Number(a.likes) || 0);
+    });
+    return order;
+  }
+
+  function jfPageHasLtxSignal(panelHits) {
+    if (panelHits && panelHits.length > 0) return true;
+    if (document.querySelector('.em-cat.jf-ltx-cat, a[href*="c7=390"]')) return true;
+    try {
+      const idx = typeof ltxReadIndex === 'function' ? ltxReadIndex() : null;
+      if (idx) {
+        const slug = jfReviewSlug();
+        const code = typeof currentPageCode === 'function' ? ltxNormalizeCode(currentPageCode()) : '';
+        if ((slug && idx.ids.has(slug)) || (code && idx.codes.has(code))) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function buildLtxMagnetHub(tabBar) {
+    const hub = document.createElement('section');
+    hub.className = 'jf-ltx-hub';
+    hub.id = 'jf-ltx-hub';
+    hub.innerHTML =
+      '<div class="jf-ltx-hub-head">' +
+        '<span class="jf-ltx-hub-title"><span class="jf-ltx-pill">LTX</span> 磁力双源汇总 <span class="jf-ltx-hub-sub"></span></span>' +
+        '<button type="button" class="jf-ltx-hub-scan">扫描短评中的 LTX</button>' +
+      '</div>' +
+      '<div class="jf-ltx-hub-list"></div>';
+    const subEl = hub.querySelector('.jf-ltx-hub-sub');
+    const scanBtn = hub.querySelector('.jf-ltx-hub-scan');
+    const listEl = hub.querySelector('.jf-ltx-hub-list');
+
+    let panelHits = [];
+    let reviewHits = [];
+    let reviewScanned = false;
+    let scanning = false;
+
+    function syncTabBadge(count) {
+      if (!tabBar) return;
+      const magTab = tabBar.querySelector('[data-dtab="magnet"]');
+      if (!magTab) return;
+      let dot = magTab.querySelector('.jf-dtab-ltx-dot');
+      if (count > 0) {
+        if (!dot) {
+          dot = document.createElement('span');
+          dot.className = 'jf-dtab-ltx-dot';
+          magTab.appendChild(dot);
+        }
+        dot.textContent = 'LTX ' + count;
+      } else if (dot) {
+        dot.remove();
+      }
+    }
+
+    function render() {
+      const merged = jfMergeLtxResources(panelHits, reviewHits);
+      syncTabBadge(merged.length);
+      if (merged.length) {
+        const pCnt = panelHits.length, rCnt = reviewHits.length;
+        subEl.textContent = '共 ' + merged.length + ' 条（面板 ' + pCnt + (reviewScanned ? (' · 短评 ' + rCnt) : '') + '，已去重）';
+        listEl.innerHTML = merged.map(function (it) {
+          const isBoth = it.sources.length >= 2;
+          const isReviewOnly = !isBoth && it.sources[0] === 'review';
+          const srcLabel = isBoth ? '磁力面板 + 短评' : (isReviewOnly ? '短评提取' : '磁力面板');
+          const srcCls = isBoth ? 'is-both' : (isReviewOnly ? 'is-review' : '');
+          const metaParts = [];
+          if (it.meta) metaParts.push(it.meta);
+          if (it.date) metaParts.push(it.date);
+          if (it.likes > 0) metaParts.push('👍 ' + it.likes);
+          return '<div class="jf-ltx-hub-item">' +
+            '<div class="jf-ltx-hub-row">' +
+              '<a class="jf-ltx-hub-name" href="' + escapeAttr(safeHref(it.url, '#')) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(it.name) + '</a>' +
+              '<span class="jf-ltx-hub-actions">' +
+                '<button type="button" class="jf-review-copy" data-link="' + escapeAttr(it.url) + '">复制</button>' +
+                '<button type="button" class="jf-review-115" data-link="' + escapeAttr(it.url) + '" data-ed2k="' + escapeAttr(it.url) + '">推送 115</button>' +
+              '</span>' +
+            '</div>' +
+            '<div class="jf-ltx-hub-badges">' +
+              '<span class="jf-ltx-src ' + srcCls + '">' + srcLabel + '</span>' +
+              '<span class="jf-ltx-proto">' + (it.type === 'ed2k' ? 'ED2K' : 'MAGNET') + '</span>' +
+              (metaParts.length ? '<span class="jf-ltx-hub-sub">' + escapeHtml(metaParts.join(' · ')) + '</span>' : '') +
+            '</div>' +
+            (it.note ? '<div class="jf-ltx-hub-note">' + escapeHtml(it.note) + '</div>' : '') +
+          '</div>';
+        }).join('');
+      } else {
+        subEl.textContent = reviewScanned ? '磁力面板与短评均未发现 LTX 资源' : '磁力面板暂未发现，可点右侧扫描短评';
+        listEl.innerHTML = '';
+      }
+      if (!scanning) {
+        scanBtn.textContent = reviewScanned ? '重新扫描短评' : '扫描短评中的 LTX';
+      }
+    }
+
+    async function scanReviews(force) {
+      if (scanning) return;
+      const slug = jfReviewSlug();
+      if (!slug || !ReviewListInfiniteManager || typeof ReviewListInfiniteManager.fetchAllReviews !== 'function') return;
+      scanning = true;
+      scanBtn.disabled = true;
+      scanBtn.textContent = '扫描短评中…';
+      try {
+        const allReviews = await ReviewListInfiniteManager.fetchAllReviews(slug, {
+          maxPages: 15,
+          forceRefresh: !!force,
+          onProgress: function (p, total) {
+            scanBtn.textContent = '扫描短评 ' + p + '页(' + total + '条)…';
+          }
+        });
+        reviewHits = jfExtractReviewLtxItems(allReviews);
+        reviewScanned = true;
+      } catch (e) {
+        subEl.textContent = '短评扫描失败：' + (e && e.message || '网络错误');
+      } finally {
+        scanning = false;
+        scanBtn.disabled = false;
+        render();
+      }
+    }
+
+    scanBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      panelHits = jfScanPanelLtxMagnets(document);
+      scanReviews(reviewScanned);
+    });
+
+    panelHits = jfScanPanelLtxMagnets(document);
+    render();
+    // 影片带 LTX 信号（LTX破解标签 / 命中 LTX 索引 / 磁力面板已有 LTX）时自动扫描短评，复用短评缓存零重复请求
+    if (jfPageHasLtxSignal(panelHits)) {
+      setTimeout(function () { if (hub.isConnected && !reviewScanned) scanReviews(false); }, 450);
+    }
+
+    hub._jfRefreshPanel = function () {
+      panelHits = jfScanPanelLtxMagnets(document);
+      render();
+    };
+    return hub;
   }
 
   /* ---------- 状态优先级统一 ---------- */
@@ -31066,6 +31820,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       showWhatslinkModal(info, link);
     }
     function createMagBtnGroup(link) {
+      const isEd2k = /^ed2k:\/\//i.test(String(link || ''));
       const group = document.createElement('span');
       group.className = 'jf-mag-btn-group';
       group.onclick = function (e) { e.preventDefault(); e.stopPropagation(); };
@@ -31082,25 +31837,30 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         };
         group.appendChild(btn);
       };
-      if (MagConf.enableCopy) addBtn('copy', MAG_ICONS.copy, '复制链接（精简）', function () {
+      if (MagConf.enableCopy) addBtn('copy', MAG_ICONS.copy, isEd2k ? '复制 ed2k 链接' : '复制链接（精简）', function () {
         const processed = simplifyMagnetLink(link);
         GM_setClipboard(processed, 'text');
         magToast(processed !== link ? '📋 精简链接已复制' : '📋 链接已复制');
       });
-      if (MagConf.enableQb) addBtn('qb', MAG_ICONS.qb, '推送至 qB', function () { pushToQb(link); });
+      if (MagConf.enableQb && !isEd2k) addBtn('qb', MAG_ICONS.qb, '推送至 qB', function () { pushToQb(link); });
       if (MagConf.enable115) addBtn('115', MAG_ICONS.u115, '115 离线', function () { pushTo115(link); });
-      if (MagConf.enableCheck) addBtn('check', MAG_ICONS.car, '验车', function (btn) { handleCheckCar(link, btn); });
+      if (MagConf.enableCheck && !isEd2k) addBtn('check', MAG_ICONS.car, '验车', function (btn) { handleCheckCar(link, btn); });
       return group;
     }
-    // 磁力表格扫描（javdb 详情页磁鏈 tab：#magnets-content .item；兼容 #magnet-table / 老司机表格）
+    // 磁力表格扫描（javdb 详情页磁鏈 tab：#magnets-content .item，同时支持 magnet 与 ed2k；兼容 #magnet-table / 老司机表格）
     function scanMagnetTables() {
       if (!isPluginEnabled('fusionMagnet')) return;
       document.querySelectorAll('#magnets-content .item').forEach(function (row) {
-        const link = row.querySelector('.magnet-name > a[href^="magnet:"]');
+        const link = row.querySelector('.magnet-name > a[href^="magnet:"], .magnet-name > a[href^="ed2k://"]');
         const nameCell = link && link.closest('.magnet-name');
         if (!link || !nameCell || nameCell.querySelector(':scope > .jf-mag-btn-group')) return;
         nameCell.appendChild(createMagBtnGroup(link.href));
       });
+      try {
+        const hub = document.getElementById('jf-ltx-hub');
+        if (hub && typeof hub._jfRefreshPanel === 'function') hub._jfRefreshPanel();
+        else if (typeof jfScanPanelLtxMagnets === 'function') jfScanPanelLtxMagnets(document);
+      } catch (e) {}
       document.querySelectorAll('#magnet-table tr').forEach(function (row) {
         const nameCell = row.querySelector(':scope > td:first-child');
         const link = nameCell && nameCell.querySelector('a[href^="magnet:"]');
@@ -32801,7 +33561,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '.jf-mag-btn.active{border-color:#34ce57!important;background:rgba(52,206,87,.12)!important;}',
         '.jf-mag-toast{position:fixed;bottom:50px;right:30px;color:#fff;padding:10px 20px;border-radius:8px;z-index:2147483601;font-size:14px;box-shadow:0 4px 12px rgba(0,0,0,.3);}',
         '#magnets-content .item .magnet-name{display:flex!important;align-items:flex-start!important;gap:6px!important;min-width:0!important;}',
-        '#magnets-content .item .magnet-name>a[href^="magnet:"]{flex:0 1 auto!important;width:auto!important;min-width:0!important;max-width:calc(100% - 130px)!important;}',
+        '#magnets-content .item .magnet-name>a[href^="magnet:"],#magnets-content .item .magnet-name>a[href^="ed2k://"]{flex:0 1 auto!important;width:auto!important;min-width:0!important;max-width:calc(100% - 130px)!important;}',
         '#magnets-content .item .magnet-name>.jf-mag-btn-group{flex:0 0 auto!important;margin-left:0!important;white-space:nowrap!important;}',
         /* whatslink 验车弹窗（毛玻璃） */
         '.jf-whatslink-overlay{position:fixed;inset:0;z-index:2147483600;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(8,10,16,.55);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);}',
@@ -33150,16 +33910,18 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-light .jf-mag-menu{background:rgba(255,255,255,.96)!important;border-color:rgba(0,0,0,.1)!important;box-shadow:0 12px 32px rgba(0,0,0,.14)!important;}',
         'html.emby-skin.emby-light .jf-mag-menu button{color:#1d1d1f!important;}',
         'html.emby-skin.emby-light .jf-mag-menu button:hover{background:rgba(0,0,0,.06)!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light .jf-review-sec,html.emby-skin.emby-style-appletv.emby-light .jf-review-sec *{--e-text:#1d1d1f;--e-text2:#515154;--e-text3:#86868b;}',
-        'html.emby-skin.emby-style-appletv.emby-light .jf-review-title,html.emby-skin.emby-style-appletv.emby-light .jf-review-user,html.emby-skin.emby-style-appletv.emby-light .jf-review-content,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item .content,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item .content p,html.emby-skin.emby-style-appletv.emby-light [data-movie-tab-target="reviews"] .review-item .content p{color:#1d1d1f!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light .jf-review-count,html.emby-skin.emby-style-appletv.emby-light .jf-review-meta,html.emby-skin.emby-style-appletv.emby-light .jf-review-date,html.emby-skin.emby-style-appletv.emby-light .jf-review-likes,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item .time{color:#86868b!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-sec,html.emby-skin.emby-style-appletv.emby-light .jf-review-sec *{--e-text:#1d1d1f;--e-text2:#515154;--e-text3:#6e6e73;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-title,html.emby-skin.emby-style-appletv.emby-light .jf-review-user,html.emby-skin.emby-style-appletv.emby-light .jf-review-content,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item .content,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item .content p,html.emby-skin.emby-style-appletv.emby-light [data-movie-tab-target="reviews"] .review-item .content p,html.emby-skin.emby-style-appletv.emby-light .review-items .review-title{color:#1d1d1f!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-count,html.emby-skin.emby-style-appletv.emby-light .jf-review-status,html.emby-skin.emby-style-appletv.emby-light .jf-review-meta,html.emby-skin.emby-style-appletv.emby-light .jf-review-date,html.emby-skin.emby-style-appletv.emby-light .jf-review-likes,html.emby-skin.emby-style-appletv.emby-light #reviews .review-item .time,html.emby-skin.emby-style-appletv.emby-light .review-items .review-title .time{color:#6e6e73!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .jf-review-item{border-top-color:rgba(0,0,0,.07)!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light .jf-review-link{color:#0071e3!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light .jf-review-stars{color:#f5a623!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-link{color:#0066cc!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-stars{color:#d97706!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .jf-review-sorts{background:rgba(0,0,0,.05)!important;border-color:rgba(0,0,0,.08)!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .jf-review-sorts button{color:#515154!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .jf-review-sorts button.active{background:#1d1d1f!important;color:#fff!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light .jf-review-native-btn,html.emby-skin.emby-style-appletv.emby-light .jf-review-expand,html.emby-skin.emby-style-appletv.emby-light .jf-review-more,html.emby-skin.emby-style-appletv.emby-light .jf-review-retry,html.emby-skin.emby-style-appletv.emby-light .jf-review-batch{background:rgba(0,0,0,.045)!important;border-color:rgba(0,0,0,.09)!important;color:#1d1d1f!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-native-btn,html.emby-skin.emby-style-appletv.emby-light .jf-review-filter-btn,html.emby-skin.emby-style-appletv.emby-light .jf-review-expand,html.emby-skin.emby-style-appletv.emby-light .jf-review-more,html.emby-skin.emby-style-appletv.emby-light .jf-review-retry,html.emby-skin.emby-style-appletv.emby-light .jf-review-batch{background:rgba(0,0,0,.045)!important;border-color:rgba(0,0,0,.09)!important;color:#1d1d1f!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-native-btn.active{background:#1d1d1f!important;border-color:#1d1d1f!important;color:#fff!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-review-filter-btn.active{background:#e11d48!important;border-color:#e11d48!important;color:#fff!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .jf-review-115{background:#0071e3!important;border-color:#0071e3!important;color:#fff!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .toolbar .button{background:rgba(255,255,255,.8)!important;border-color:rgba(0,0,0,.09)!important;color:#515154!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .toolbar .button.is-info.is-selected,html.emby-skin.emby-style-appletv.emby-light .toolbar .button.is-selected{background:#1d1d1f!important;border-color:#1d1d1f!important;color:#fff!important;}',

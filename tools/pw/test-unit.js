@@ -570,6 +570,92 @@ async function runAll() {
     assert.ok(f115Src.includes('card._loadScrubThumbs = function ()'));
   });
 
+  await test('[JavdbFusion/P1] Review time sorting, LTX detection, bare 40-hex hash & dual-source LTX merge', async () => {
+    const pickFn = (name) => {
+      const m = javdbSrc.match(new RegExp(`(^|\\n)( +)function ${name}\\([^)]*\\)\\s*\\{`));
+      assert.ok(m, `cannot find ${name}`);
+      const indent = m[2];
+      const start = m.index + m[1].length;
+      const tail = javdbSrc.slice(start);
+      const endMatch = tail.match(new RegExp(`\\n${indent}\\}`));
+      assert.ok(endMatch, `cannot find end of ${name}`);
+      return tail.slice(0, endMatch.index + endMatch[0].length);
+    };
+    const ctx = vm.createContext({ Set, Map, Date, Number, String, Array, Object, parseInt, decodeURIComponent });
+    [
+      'parseReviewTimestamp',
+      'compareReviewsByTime',
+      'compareReviewsByHot',
+      'jfIsLtxText',
+      'jfResourceHashKey',
+      'jfExtractReviewResources',
+      'jfExtractReviewLtxItems',
+      'jfMergeLtxResources'
+    ].forEach((fn) => vm.runInContext(pickFn(fn), ctx));
+
+    // 1. 短评时间排序：新日期优先，同日期 review id 更大优先（不受高赞旧评干扰）
+    const reviews = [
+      { id: '9309609', num_id: 9309609, created_at: '2021-06-05', likes_count: 80 },
+      { id: '256788014', num_id: 256788014, created_at: '2026-10-15', likes_count: 0 },
+      { id: '256788099', num_id: 256788099, created_at: '2026-10-15', likes_count: 1 },
+      { id: '186852640', num_id: 186852640, created_at: '2025-09-01', likes_count: 1 }
+    ];
+    const byTime = reviews.slice().sort(ctx.compareReviewsByTime);
+    assert.deepStrictEqual(byTime.map((r) => r.id), ['256788099', '256788014', '186852640', '9309609']);
+    const byHot = reviews.slice().sort(ctx.compareReviewsByHot);
+    assert.strictEqual(byHot[0].id, '9309609');
+
+    // 2. LTX/LXT 识别（含下划线、中文紧贴，不误伤普通英文单词）
+    assert.strictEqual(ctx.jfIsLtxText('avfan08.com@DLDSS-592_restored_LTX_wm.mp4'), true);
+    assert.strictEqual(ctx.jfIsLtxText('最新lxt破解磁力'), true);
+    assert.strictEqual(ctx.jfIsLtxText('DLDSS-594 LTX'), true);
+    assert.strictEqual(ctx.jfIsLtxText('voltx power supply'), false);
+
+    // 3. 短评链接提取：支持 ed2k、magnet、裸 40 位 hex hash 并按 hash 去重
+    const res = ctx.jfExtractReviewResources(
+      '自制LTX ed2k://|file|DLDSS-598.mp4|11619527310|6D7F9801EC14D786EB19FF203597EFF8|/ ' +
+      '以及 6f5feabeb2e815576ebca9c73530c89e5927b942中字破解 ' +
+      '重复 magnet:?xt=urn:btih:6F5FEABEB2E815576EBCA9C73530C89E5927B942 ' +
+      '还有裸哈希 a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+    );
+    assert.strictEqual(res.length, 3);
+    assert.strictEqual(res[0].type, 'ed2k');
+    assert.strictEqual(res[1].url.toLowerCase(), 'magnet:?xt=urn:btih:6f5feabeb2e815576ebca9c73530c89e5927b942');
+    assert.strictEqual(res[2].url, 'magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678');
+    assert.strictEqual(res[2].isBareHash, true);
+
+    // 4. 磁力面板 + 短评双源 LTX 去重合并
+    const panelItems = [{
+      key: 'ed2k:6d7f9801ec14d786eb19ff203597eff8',
+      url: 'ed2k://|file|DLDSS-598.mp4%20LTX|11619527310|6D7F9801EC14D786EB19FF203597EFF8|/',
+      type: 'ed2k',
+      name: 'DLDSS-598.mp4 LTX',
+      meta: '10.82GB, 1個文件',
+      date: '2026-12-16',
+      likes: 0,
+      note: '',
+      sources: ['panel']
+    }];
+    const reviewItems = ctx.jfExtractReviewLtxItems([
+      {
+        created_at: '2026-12-16',
+        likes_count: 48,
+        content: '自制LTX破解无码1080P60F 有外挂字幕：ed2k://|file|DLDSS-598.mp4|11619527310|6D7F9801EC14D786EB19FF203597EFF8|/'
+      },
+      {
+        created_at: '2026-12-15',
+        likes_count: 12,
+        content: '雷锋最全ltx magnet:?xt=urn:btih:662a0ce460bb6aa7acf5f2cd5c0f5c227fedc79e'
+      }
+    ]);
+    const merged = ctx.jfMergeLtxResources(panelItems, reviewItems);
+    assert.strictEqual(merged.length, 2);
+    assert.deepStrictEqual(Array.from(merged[0].sources), ['panel', 'review']);
+    assert.strictEqual(merged[0].likes, 48);
+    assert.ok(merged[0].note.includes('1080P60F'));
+    assert.deepStrictEqual(Array.from(merged[1].sources), ['review']);
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }
