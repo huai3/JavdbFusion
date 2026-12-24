@@ -1,7 +1,12 @@
 package player
 
 import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -31,6 +36,7 @@ func TestBuildCommandIINACLIAppBundle(t *testing.T) {
 		"--mpv-cache=yes",
 		"--mpv-demuxer-max-bytes=150MiB",
 		"--mpv-demuxer-readahead-secs=60",
+		"--mpv-input-ipc-server=" + playerSocketPath("iina"),
 		"--mpv-http-header-fields=Referer: https://www.dmm.co.jp/X-Evil: 1",
 		"--mpv-user-agent=TestUA/1.0",
 		"--mpv-force-media-title=ABC-123",
@@ -65,6 +71,7 @@ func TestBuildCommandIINACLIFromPath(t *testing.T) {
 		"--mpv-cache=yes",
 		"--mpv-demuxer-max-bytes=150MiB",
 		"--mpv-demuxer-readahead-secs=60",
+		"--mpv-input-ipc-server=" + playerSocketPath("iina"),
 		"http://127.0.0.1:18755/media/stream?id=1&sig=abc",
 	}
 	if !reflect.DeepEqual(args, wantArgs) {
@@ -121,6 +128,7 @@ func TestBuildCommandMPV(t *testing.T) {
 		"--cache=yes",
 		"--demuxer-max-bytes=150MiB",
 		"--demuxer-readahead-secs=60",
+		"--input-ipc-server=" + playerSocketPath("mpv"),
 		"--http-header-fields=Referer: https://www.dmm.co.jp/",
 		"--user-agent=MPVTest/1.0",
 		"--force-media-title=Demo",
@@ -157,6 +165,7 @@ func TestBuildCommandOnTopAndReuseWindow(t *testing.T) {
 		"--mpv-cache=yes",
 		"--mpv-demuxer-max-bytes=150MiB",
 		"--mpv-demuxer-readahead-secs=60",
+		"--mpv-input-ipc-server=" + playerSocketPath("iina"),
 		"--mpv-ontop=yes",
 		"--mpv-force-media-title=DASS-254",
 		"http://127.0.0.1:18755/media/stream?id=2&sig=xyz",
@@ -191,6 +200,7 @@ func TestBuildCommandOnTopAndReuseWindow(t *testing.T) {
 		"--cache=yes",
 		"--demuxer-max-bytes=150MiB",
 		"--demuxer-readahead-secs=60",
+		"--input-ipc-server=" + playerSocketPath("mpv"),
 		"--ontop",
 		"https://example.com/v.mp4",
 	}
@@ -223,5 +233,62 @@ func TestBuildCommandRejectsBadInput(t *testing.T) {
 		if err == nil {
 			t.Errorf("case %d (%+v): expected error, got nil", i, req)
 		}
+	}
+}
+
+func TestTryReuseViaIPC(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "mpv.sock")
+	if tryReuseViaIPC(sock, OpenReq{URL: "http://127.0.0.1:18755/media/stream?id=1"}) {
+		t.Fatalf("expected false when socket does not exist")
+	}
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var cmds [][]any
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Emit an async mpv event first to ensure client skips events without "error".
+		_, _ = conn.Write([]byte("{\"event\":\"playback-restart\"}\n"))
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			var req ipcCommand
+			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+				continue
+			}
+			mu.Lock()
+			cmds = append(cmds, req.Command)
+			mu.Unlock()
+			_, _ = conn.Write([]byte("{\"data\":null,\"error\":\"success\"}\n"))
+		}
+	}()
+
+	ok := tryReuseViaIPC(sock, OpenReq{
+		URL:   "http://127.0.0.1:18755/media/stream?id=abc",
+		Title: "SSIS-888",
+		OnTop: true,
+	})
+	if !ok {
+		t.Fatalf("expected tryReuseViaIPC to succeed")
+	}
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(cmds) != 4 {
+		t.Fatalf("expected 4 IPC commands, got %d: %#v", len(cmds), cmds)
+	}
+	if cmds[2][0] != "loadfile" || cmds[2][1] != "http://127.0.0.1:18755/media/stream?id=abc" || cmds[2][2] != "replace" {
+		t.Fatalf("unexpected loadfile command: %#v", cmds[2])
 	}
 }

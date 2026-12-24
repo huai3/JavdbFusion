@@ -1,15 +1,36 @@
 package player
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
 
 const macOSIINACLI = "/Applications/IINA.app/Contents/MacOS/iina-cli"
+
+var (
+	ipcMu        sync.Mutex
+	ipcSockDir   = "/tmp"
+	ipcDialLimit = 250 * time.Millisecond
+)
+
+func playerSocketPath(name string) string {
+	uid := os.Getuid()
+	safe := "iina"
+	if strings.EqualFold(strings.TrimSpace(name), "mpv") {
+		safe = "mpv"
+	}
+	return filepath.Join(ipcSockDir, fmt.Sprintf("jf-%s-%d.sock", safe, uid))
+}
 
 // OpenReq describes a request to launch a local or remote media URL in an external player.
 type OpenReq struct {
@@ -132,6 +153,7 @@ func buildIINAArgs(mediaURL, referer, ua, title string, onTop bool) []string {
 		"--mpv-cache=yes",
 		"--mpv-demuxer-max-bytes=150MiB",
 		"--mpv-demuxer-readahead-secs=60",
+		"--mpv-input-ipc-server=" + playerSocketPath("iina"),
 	}
 	if onTop {
 		args = append(args, "--mpv-ontop=yes")
@@ -155,6 +177,7 @@ func buildMPVArgs(mediaURL, referer, ua, title string, onTop bool) []string {
 		"--cache=yes",
 		"--demuxer-max-bytes=150MiB",
 		"--demuxer-readahead-secs=60",
+		"--input-ipc-server=" + playerSocketPath("mpv"),
 	}
 	if onTop {
 		args = append(args, "--ontop")
@@ -172,12 +195,115 @@ func buildMPVArgs(mediaURL, referer, ua, title string, onTop bool) []string {
 	return args
 }
 
-// Open launches the requested external player using direct exec.Command arguments.
+type ipcCommand struct {
+	Command []any `json:"command"`
+}
+
+type ipcResponse struct {
+	Error string `json:"error"`
+}
+
+func sendMPVCommand(conn net.Conn, reader *bufio.Reader, cmd ...any) error {
+	payload, err := json.Marshal(ipcCommand{Command: cmd})
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	if _, err := conn.Write(payload); err != nil {
+		return err
+	}
+	// Read lines until we get a command reply (skip async event objects that have no "error" field).
+	for i := 0; i < 16; i++ {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return err
+		}
+		var resp ipcResponse
+		if err := json.Unmarshal(line, &resp); err != nil {
+			continue
+		}
+		if resp.Error == "" {
+			continue
+		}
+		if resp.Error != "success" {
+			return fmt.Errorf("mpv ipc error: %s", resp.Error)
+		}
+		return nil
+	}
+	return errors.New("mpv ipc: no command response")
+}
+
+// tryReuseViaIPC attempts to switch playback in an already-running companion player window
+// using mpv's JSON IPC socket, avoiding spawning duplicate IINA/mpv processes in the Dock.
+func tryReuseViaIPC(sockPath string, req OpenReq) bool {
+	conn, err := net.DialTimeout("unix", sockPath, ipcDialLimit)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
+
+	reader := bufio.NewReader(conn)
+	local := isLoopbackMediaURL(req.URL)
+	referer := sanitizeValue(req.Referer)
+	ua := sanitizeValue(req.UserAgent)
+	title := sanitizeValue(req.Title)
+
+	if title != "" {
+		_ = sendMPVCommand(conn, reader, "set_property", "force-media-title", title)
+	}
+	_ = sendMPVCommand(conn, reader, "set_property", "ontop", req.OnTop)
+	if !local && referer != "" {
+		_ = sendMPVCommand(conn, reader, "set_property", "http-header-fields", "Referer: "+referer)
+	}
+	if !local && ua != "" {
+		_ = sendMPVCommand(conn, reader, "set_property", "user-agent", ua)
+	}
+	if err := sendMPVCommand(conn, reader, "loadfile", req.URL, "replace"); err != nil {
+		return false
+	}
+	_ = sendMPVCommand(conn, reader, "set_property", "pause", false)
+	return true
+}
+
+// cleanupStaleCompanionPlayer terminates any orphaned background IINA/mpv process that was
+// previously launched by javdb-companion (matched strictly by our private IPC socket path),
+// without touching user-opened IINA windows.
+func cleanupStaleCompanionPlayer(sockPath string) {
+	if sockPath == "" {
+		return
+	}
+	if pkill, err := exec.LookPath("pkill"); err == nil {
+		cmd := exec.Command(pkill, "-TERM", "-f", sockPath)
+		_ = cmd.Run()
+		time.Sleep(120 * time.Millisecond)
+	}
+	_ = os.Remove(sockPath)
+}
+
+// Open launches the requested external player using direct exec.Command arguments,
+// reusing an existing companion player window via mpv JSON IPC whenever possible.
 func Open(req OpenReq) (string, error) {
 	bin, args, playerUsed, err := BuildCommand(req, nil)
 	if err != nil {
 		return "", err
 	}
+
+	ipcMu.Lock()
+	defer ipcMu.Unlock()
+
+	if playerUsed == "iina-cli" || playerUsed == "mpv" {
+		sockName := "iina"
+		if playerUsed == "mpv" {
+			sockName = "mpv"
+		}
+		sockPath := playerSocketPath(sockName)
+		if tryReuseViaIPC(sockPath, req) {
+			return playerUsed + "-ipc", nil
+		}
+		cleanupStaleCompanionPlayer(sockPath)
+	}
+
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
