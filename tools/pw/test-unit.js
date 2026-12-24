@@ -1250,6 +1250,27 @@ async function runAll() {
     assert.ok(src.includes('function ltxRecordDiscovered('), 'missing ltxRecordDiscovered');
   });
 
+  await test('[JavdbFusion/v7.480] applyRatingHeatmap 不误判标题「15分」 + ltxlib.dpdns.org 协议/路由隔离检查', async () => {
+    const src = javdbSrc;
+    // 1. 验证 applyRatingHeatmap 严格仅从 .score 节点读取评分，不扫标题的 "15分付き"
+    const mHeat = src.match(/function applyRatingHeatmap\([\s\S]*?\n   \}/);
+    assert.ok(mHeat, 'applyRatingHeatmap not found');
+    assert.ok(mHeat[0].includes("item.querySelector('.score .value, .score')"), 'applyRatingHeatmap must scope regex to .score element');
+    const scoreRe = /(?:^|[^\d.])([0-5](?:\.\d+)?)\s*分(?:[^\d]{0,16}(?:由\s*)?([\d,]+)\s*(?:人|則|条|條|票|評價|评价|votes?))?/i;
+    // 标题 "【限定特典映像15分付き】" 即使不小心传入也不应被错切 15 里的 5
+    assert.strictEqual(scoreRe.exec('【限定特典映像15分付き】'), null);
+    const mReal = scoreRe.exec('  4.35分, 由832人評價');
+    assert.ok(mReal);
+    assert.strictEqual(parseFloat(mReal[1]), 4.35);
+    assert.strictEqual(parseInt(mReal[2], 10), 832);
+    // 2. 验证 ltxlib 元数据与协议严格兼容 JSON 字符串 detail + clouddownload.115.com/web/
+    assert.ok(/\/\/\s*@match\s+https:\/\/ltxlib\.dpdns\.org\/\*/.test(src), 'missing @match ltxlib.dpdns.org');
+    assert.ok(/\/\/\s*@connect\s+clouddownload\.115\.com/.test(src), 'missing @connect clouddownload.115.com');
+    assert.ok(src.includes("url: 'https://clouddownload.115.com/web/'"), 'must POST to clouddownload.115.com/web/');
+    assert.ok(src.includes("new URLSearchParams({ ac: 'add_task_urls' })"), 'must pass ac=add_task_urls in form body');
+    assert.ok(src.includes("new CustomEvent('ltx115:result', { detail: JSON.stringify(obj)"), 'ltx115:result must serialize JSON string detail');
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }

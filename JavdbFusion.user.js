@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.470-appletv-pro
+// @version      7.480-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -80,6 +80,8 @@
 // @connect      javdb.com
 // @connect      127.0.0.1
 // @connect      localhost
+// @connect      ltxlib.dpdns.org
+// @connect      clouddownload.115.com
 // @connect      *
 // NOTE: 末尾 * 为用户自建 Emby/Jellyfin/qBittorrent 自定义服务器地址保留（任意内网域名/IP，无法预先白名单）。
 // 实测 TM5.5 下 * 不能覆盖播放站探测请求，故公网域名必须逐个显式列出（片源可用性探测/logo 取色经 GM_xhr 发起）。
@@ -98,6 +100,7 @@
 // @match        https://*.jdforrepam.com/*
 // @include      *://*javdb*.com/*
 // @include      *://*jdforrepam.com/*
+// @match        https://ltxlib.dpdns.org/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -109,14 +112,15 @@
 
 (function () {
   'use strict';
-  // 严格域名守卫：仅允许在 JAVDB 主站/镜像站及官方域名生效，防止在含有 javdb 关键词的外部网址（如 GitHub 项目/搜索结果页）误注入
-  if (!/(?:^|\.)(?:javdb[a-z0-9]*|jdforrepam)\.com$/i.test(location.hostname)) {
+  // 严格域名守卫：仅允许在 JAVDB 主站/镜像站、官方域名及已适配的 ltxlib.dpdns.org 生效
+  const IS_LTXLIB_SITE = /^ltxlib\.dpdns\.org$/i.test(location.hostname);
+  if (!IS_LTXLIB_SITE && !/(?:^|\.)(?:javdb[a-z0-9]*|jdforrepam)\.com$/i.test(location.hostname)) {
     return;
   }
 
   // 鉴权路由严格避让守卫：在登录、注册、找回密码等关键认证页面上，坚决不进行任何 DOM 重构或头信息篡改，
   // 100% 保持原生 Rails Form POST 导航、CSRF Token 与同源 Referer 标头完整，杜绝登录重定向死循环。
-  if (/^\/(login|user_sessions|users\/(?:sign_in|sign_up|new|password))/i.test(location.pathname)) {
+  if (!IS_LTXLIB_SITE && /^\/(login|user_sessions|users\/(?:sign_in|sign_up|new|password))/i.test(location.pathname)) {
     try {
       const m = document.querySelector('meta[name="referrer"][content="no-referrer"]');
       if (m && m.parentNode) m.parentNode.removeChild(m);
@@ -126,7 +130,7 @@
 
   // 旧版会把 daily ranking 误识别为 TOP250 并留下 #top250。
   // 在任何页面重构发生前清理这个过期标记，避免首屏直接进入错误面板。
-  if (/^\/rankings\/movies(?:\/|$)/.test(location.pathname) && location.hash === '#top250') {
+  if (!IS_LTXLIB_SITE && /^\/rankings\/movies(?:\/|$)/.test(location.pathname) && location.hash === '#top250') {
     try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) {}
   }
 
@@ -172,8 +176,10 @@
       if (style) style.remove();
     } catch (e) {}
   }
-  if (document.documentElement) beginSkinBoot();
-  else document.addEventListener('readystatechange', beginSkinBoot, { once: true });
+  if (!IS_LTXLIB_SITE) {
+    if (document.documentElement) beginSkinBoot();
+    else document.addEventListener('readystatechange', beginSkinBoot, { once: true });
+  }
   function ensureImageNoReferrer(scope) {
     try {
       const root = scope || document;
@@ -200,9 +206,11 @@
       }
     } catch (e) {}
   }
-  ensureImageNoReferrer();
-  try { setupImgFallbackDelegation(); } catch (e) {}
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.470-appletv-pro';
+  if (!IS_LTXLIB_SITE) {
+    ensureImageNoReferrer();
+    try { setupImgFallbackDelegation(); } catch (e) {}
+  }
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.480-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -2646,7 +2654,7 @@ html.emby-skin .emby-play-btn:hover {
 #jf-ltx-btn:hover { background:rgba(244,63,94,.28); color:#fff; }
 #jf-ltx-btn.active { background:#e11d48; border-color:#e11d48; color:#fff; }
 html.emby-skin .item.jf-ltx-hit .box { outline:2px solid rgba(244,63,94,.9); outline-offset:2px; box-shadow:0 0 0 3px rgba(244,63,94,.18), 0 10px 24px rgba(0,0,0,.45) !important; }
-html.emby-skin .jf-ltx-badge { position:absolute; top:7px; right:7px; z-index:6; background:linear-gradient(135deg,#ff3b6b,#d11149); color:#fff; font-size:10px; font-weight:800; letter-spacing:.05em; line-height:1.2; padding:2.5px 7px; border-radius:999px; border:.5px solid rgba(255,255,255,.32); box-shadow:0 3px 10px rgba(209,17,73,.42),0 1px 3px rgba(0,0,0,.45); pointer-events:none; white-space:nowrap; font-variant-numeric:tabular-nums; }
+html.emby-skin .jf-ltx-badge { position:absolute; top:7px; right:36px; z-index:6; background:linear-gradient(135deg,#ff3b6b,#d11149); color:#fff; font-size:10px; font-weight:800; letter-spacing:.05em; line-height:1.2; padding:2.5px 7px; border-radius:999px; border:.5px solid rgba(255,255,255,.32); box-shadow:0 3px 10px rgba(209,17,73,.42),0 1px 3px rgba(0,0,0,.45); pointer-events:none; white-space:nowrap; font-variant-numeric:tabular-nums; }
 html.emby-skin .movie-list.jf-ltx-only .item:not(.jf-ltx-hit) { display:none !important; }
 html.emby-skin .movie-list.jf-ltx-only .item.jf-ltx-hit { display:block !important; }
 
@@ -9406,8 +9414,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
   function fbCaptureScroll() {
     if (!fbWasOpen) fbSavedScroll = window.scrollY || window.pageYOffset || 0;
   }
-  document.addEventListener('pointerdown', fbCaptureScroll, true);
-  document.addEventListener('click', fbCaptureScroll, true);
+  if (!IS_LTXLIB_SITE) {
+    document.addEventListener('pointerdown', fbCaptureScroll, true);
+    document.addEventListener('click', fbCaptureScroll, true);
+  }
   function doScrollRestore(y) {
     try { window.scrollTo({ top: y, left: 0, behavior: 'instant' }); }
     catch (e) { try { window.scrollTo(0, y); } catch (e2) {} }
@@ -9706,7 +9716,23 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       setState('loading', '正在加载下一页…');
 
       try {
-        const html = await gmHttp.get(nextUrl);
+        let html = '';
+        let sameOrigin = false;
+        try { sameOrigin = new URL(nextUrl, location.href).origin === location.origin; } catch (e) { sameOrigin = false; }
+        if (sameOrigin && typeof fetch === 'function') {
+          try {
+            const resp = await fetch(nextUrl, { credentials: 'include', headers: { 'Accept': 'text/html' } });
+            if (resp && resp.ok) {
+              html = await resp.text();
+            } else {
+              throw new Error('HTTP ' + (resp ? resp.status : 'error'));
+            }
+          } catch (fetchErr) {
+            html = await gmHttp.get(nextUrl);
+          }
+        } else {
+          html = await gmHttp.get(nextUrl);
+        }
         if (reqEpoch !== scrollEpoch || (location.pathname + location.search) !== reqUrl || isDetailPage() || !document.body.contains(listEl)) return;
         const parser = new DOMParser();
         const doc = parser.parseFromString(html, 'text/html');
@@ -9718,28 +9744,44 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           return;
         }
 
-        // 检查重复车牌，防 JAVDB 翻页环回
-        const existCodes = new Set();
-        listEl.querySelectorAll('.video-title strong, strong').forEach(function (st) {
-          existCodes.add((st.textContent || '').trim());
+        // 逐张去重：同时比对 /v/<slug> 与 .video-title strong 番号，跳过每一张已存在的卡片，防分页漂移与翻页环回
+        const cardKeys = function (el) {
+          const keys = [];
+          const a = el.querySelector('a.box[href*="/v/"], a[href*="/v/"]');
+          const href = a ? (a.getAttribute('href') || '') : '';
+          const m = href.match(/\/v\/([^\/?#]+)/);
+          if (m) keys.push('slug:' + decodeURIComponent(m[1]).toLowerCase());
+          const st = el.querySelector('.video-title strong, .video-number');
+          const c = st ? (st.textContent || '').replace(/\s+/g, '').toUpperCase() : '';
+          if (c) keys.push('code:' + c);
+          return keys;
+        };
+        const existKeys = new Set();
+        listEl.querySelectorAll(':scope > .item').forEach(function (it) {
+          cardKeys(it).forEach(function (k) { existKeys.add(k); });
         });
+        const frag = document.createDocumentFragment();
         let dupCount = 0;
+        let addedCount = 0;
         newItems.forEach(function (it) {
-          const st = it.querySelector('.video-title strong, strong');
-          if (st && existCodes.has((st.textContent || '').trim())) dupCount++;
+          const keys = cardKeys(it);
+          const isDup = keys.length > 0 && keys.some(function (k) { return existKeys.has(k); });
+          if (isDup) {
+            dupCount++;
+            return;
+          }
+          keys.forEach(function (k) { existKeys.add(k); });
+          frag.appendChild(document.importNode(it, true));
+          addedCount++;
         });
-        if (dupCount > 0 && dupCount === newItems.length) {
+        if (addedCount === 0 && dupCount > 0) {
           hasMore = false;
           setState('no-more', '已经到底了 (受网站页码限制)');
           return;
         }
 
-        // 追加卡片到当前网格
-        const frag = document.createDocumentFragment();
-        newItems.forEach(function (it) {
-          frag.appendChild(document.importNode(it, true));
-        });
-        listEl.appendChild(frag);
+        // 仅追加真正的新卡片到 listEl 尾部，绝不改动前排卡片顺序
+        if (addedCount > 0) listEl.appendChild(frag);
 
         // 更新下一页链接与原版分页条
         const newNext = getNextUrlFromDoc(doc);
@@ -24728,7 +24770,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
      if (!ratingHeatStyleReady) {
        const style = document.createElement('style');
        style.id = 'jf-rating-heat-style';
-       style.textContent = '.jf-rating-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:8px 10px;border:1px solid rgba(148,163,184,.22);border-radius:10px;background:rgba(15,23,42,.42);color:var(--e-text2,#ddd);font-size:12px}.jf-rating-tools select,.jf-rating-tools button{border:1px solid rgba(148,163,184,.3);border-radius:7px;background:rgba(255,255,255,.08);color:inherit;padding:5px 8px;font:inherit}.jf-rating-tools option{background:#20242d;color:#eee}.jf-rating-hot .cover{box-shadow:inset 0 0 0 2px rgba(52,211,153,.8),0 0 13px rgba(52,211,153,.2)!important}.jf-rating-warm .cover{box-shadow:inset 0 0 0 2px rgba(250,204,21,.72),0 0 10px rgba(250,204,21,.13)!important}.jf-rating-cool .cover{box-shadow:inset 0 0 0 2px rgba(148,163,184,.4)!important}.jf-rating-hot .cover::after,.jf-rating-warm .cover::after,.jf-rating-cool .cover::after{content:attr(data-jf-rating-label);position:absolute;right:6px;bottom:6px;z-index:7;padding:3px 6px;border-radius:6px;background:rgba(15,23,42,.78);color:#fff;font-size:10px;line-height:1.2;pointer-events:none}.jf-rating-hidden{display:none!important}';
+       style.textContent = '.jf-rating-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:7px 12px;border:1px solid rgba(148,163,184,.24);border-radius:14px;background:rgba(15,23,42,.48);backdrop-filter:saturate(160%) blur(14px);-webkit-backdrop-filter:saturate(160%) blur(14px);color:var(--e-text2,#ddd);font-size:12px}.jf-rating-tools>span{font-weight:600;letter-spacing:.02em}.jf-rating-tools select,.jf-rating-tools button{border:1px solid rgba(148,163,184,.32);border-radius:999px;background:rgba(255,255,255,.1);color:inherit;padding:4px 11px;font:inherit;line-height:1.35;cursor:pointer;transition:background-color .15s ease,border-color .15s ease}.jf-rating-tools select:hover,.jf-rating-tools button:hover{background:rgba(255,255,255,.18)}.jf-rating-tools option{background:#20242d;color:#eee}html.emby-skin.emby-light .jf-rating-tools{background:rgba(255,255,255,.88)!important;border:1px solid rgba(0,0,0,.1)!important;box-shadow:0 6px 20px rgba(0,0,0,.06),inset 0 .5px 0 #fff!important;color:#1d1d1f!important}html.emby-skin.emby-light .jf-rating-tools select,html.emby-skin.emby-light .jf-rating-tools button{background:rgba(0,0,0,.05)!important;border:1px solid rgba(0,0,0,.12)!important;color:#1d1d1f!important;border-radius:999px!important}html.emby-skin.emby-light .jf-rating-tools select:hover,html.emby-skin.emby-light .jf-rating-tools button:hover{background:rgba(0,0,0,.09)!important;border-color:rgba(0,0,0,.18)!important}html.emby-skin.emby-light .jf-rating-tools option{background:#fff!important;color:#1d1d1f!important}.jf-rating-hot .cover{box-shadow:inset 0 0 0 2px rgba(52,211,153,.8),0 0 13px rgba(52,211,153,.2)!important}.jf-rating-warm .cover{box-shadow:inset 0 0 0 2px rgba(250,204,21,.72),0 0 10px rgba(250,204,21,.13)!important}.jf-rating-cool .cover{box-shadow:inset 0 0 0 2px rgba(148,163,184,.4)!important}.jf-rating-hot .cover::after,.jf-rating-warm .cover::after,.jf-rating-cool .cover::after{content:attr(data-jf-rating-label);position:absolute;right:6px;bottom:6px;z-index:7;padding:3px 6px;border-radius:6px;background:rgba(15,23,42,.78);color:#fff;font-size:10px;line-height:1.2;pointer-events:none}.jf-rating-hidden{display:none!important}';
        (document.head || document.documentElement).appendChild(style);
        ratingHeatStyleReady = true;
      }
@@ -24742,13 +24784,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
          list.parentElement.insertBefore(toolbar, list);
          const sort = toolbar.querySelector('.jf-rating-sort');
          const min = toolbar.querySelector('.jf-rating-min');
-         sort.value = localStorage.getItem('javdbEmbyRatingSort') || 'native';
+         // 每次页面加载强制保持 native（原站顺序），不从 localStorage 恢复跨页排序覆盖原站排序
+         sort.value = 'native';
+         try { localStorage.removeItem('javdbEmbyRatingSort'); } catch (e) {}
          min.value = localStorage.getItem('javdbEmbyRatingMin') || '0';
-         sort.addEventListener('change', function () { localStorage.setItem('javdbEmbyRatingSort', sort.value); applyRatingHeatmap(list, toolbar); });
+         sort.addEventListener('change', function () { applyRatingHeatmap(list, toolbar); });
          min.addEventListener('change', function () { localStorage.setItem('javdbEmbyRatingMin', min.value); applyRatingHeatmap(list, toolbar); });
          toolbar.querySelector('.jf-rating-reset').addEventListener('click', function () {
            sort.value = 'native'; min.value = '0';
-           localStorage.setItem('javdbEmbyRatingSort', 'native');
            localStorage.setItem('javdbEmbyRatingMin', '0');
            applyRatingHeatmap(list, toolbar);
          });
@@ -24762,8 +24805,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
      let totalScore = 0, ratedCount = 0;
      items.forEach(function (item, index) {
        if (!item.dataset.jfRatingOrder) item.dataset.jfRatingOrder = String(index + 1);
-       const text = (item.textContent || '').replace(/\s+/g, ' ');
-       const match = text.match(/([0-5](?:\.\d+)?)\s*分(?:[^\d]{0,14}(?:由\s*)?([\d,]+)\s*(?:人|則|条|條|票|評價|评价|votes?))?/i);
+       // 仅从 .score 节点提取评分，绝不再扫标题/日期/标签（防止标题含“15分/30分/120分”被误判为 5.0 分）
+       const scoreEl = item.querySelector('.score .value, .score');
+       const text = scoreEl ? (scoreEl.textContent || '').replace(/\s+/g, ' ') : '';
+       const match = text ? text.match(/(?:^|[^\d.])([0-5](?:\.\d+)?)\s*分(?:[^\d]{0,16}(?:由\s*)?([\d,]+)\s*(?:人|則|条|條|票|評價|评价|votes?))?/i) : null;
        const score = match ? parseFloat(match[1]) : NaN;
        const votes = match && match[2] ? (parseInt(match[2].replace(/,/g, ''), 10) || 0) : 0;
        const valid = Number.isFinite(score) && score >= 0 && score <= 5;
@@ -24775,10 +24820,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
      records.forEach(function (r) {
        r.heat = r.score < 0 ? -1 : (r.votes / (r.votes + 100)) * r.score + (100 / (r.votes + 100)) * average;
        r.item.classList.remove('jf-rating-hot', 'jf-rating-warm', 'jf-rating-cool');
+       const cover = r.item.querySelector('.cover');
        if (r.score >= 0) {
          r.item.classList.add(r.heat >= 4.25 ? 'jf-rating-hot' : (r.heat >= 3.65 ? 'jf-rating-warm' : 'jf-rating-cool'));
-         const cover = r.item.querySelector('.cover');
          if (cover) cover.dataset.jfRatingLabel = r.score.toFixed(1) + ' · ' + (r.votes ? r.votes.toLocaleString() : '?');
+       } else if (cover) {
+         cover.removeAttribute('data-jf-rating-label');
        }
        r.item.classList.toggle('jf-rating-hidden', minScore > 0 && r.score >= 0 && r.score < minScore);
      });
@@ -36570,6 +36617,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
          * =================================================================== */
         'html.emby-skin.emby-style-appletv{--e-bg:#060609;--e-card:rgba(28,28,33,.72);--e-hover:rgba(44,44,52,.78);--e-text:#f5f5f7;--e-text2:rgba(235,235,245,.72);--e-text3:rgba(235,235,245,.46);--e-accent:#0a84ff;--e-accent-d:#409cff;--e-accent-l:rgba(10,132,255,.16);--e-r:14px;--e-header-h:56px;--atv-glass:rgba(30,30,36,.66);--atv-glass-heavy:rgba(24,24,29,.78);--atv-rim:rgba(255,255,255,.15);--atv-rim-soft:rgba(255,255,255,.08);--atv-shadow:0 24px 60px rgba(0,0,0,.65);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","PingFang SC","Hiragino Sans GB","Noto Sans SC",system-ui,sans-serif!important;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;}',
         'html.emby-skin.emby-style-appletv body{background-color:#060609!important;background-image:radial-gradient(ellipse 90% 42% at 50% -8%,rgba(58,66,96,.18),transparent 72%)!important;background-attachment:fixed;color:#f5f5f7!important;letter-spacing:-.011em;}',
+        'html.emby-skin.emby-style-appletv body:not(:has(#emby-detail-hero)){padding-top:calc(var(--e-header-h,56px) + 18px)!important;}',
+        'html.emby-skin.emby-style-appletv .section:has(.actor-section-name,.section-meta){margin-top:0!important;padding-top:12px!important;}',
+        'html.emby-skin.emby-style-appletv .actor-section-name,html.emby-skin.emby-style-appletv .section-meta{scroll-margin-top:calc(var(--e-header-h,56px) + 18px);}',
+        'html.emby-skin .section:has(.actor-section-name,.section-meta){margin-top:0!important;}',
 
         /* 1. tvOS 18 悬浮分段胶囊顶栏（顶栏本体仅做羽化遮罩，不挂 backdrop-filter 以允许子胶囊穿透背景模糊） */
         'html.emby-skin.emby-style-appletv #emby-topbar{height:var(--e-header-h)!important;padding:0 28px!important;display:flex!important;align-items:center!important;flex-wrap:nowrap!important;background:linear-gradient(180deg,rgba(6,6,9,.82) 0%,rgba(6,6,9,.42) 64%,rgba(6,6,9,0) 100%)!important;border-bottom:none!important;box-shadow:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}',
@@ -36642,7 +36693,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv .jf-rank-actions.is-footer .jf-rank-action.jf-rank-play.jf-lib-play-jellyfin{background:rgba(139,92,246,.16)!important;border-color:rgba(167,139,250,.32)!important;color:#ddd6fe!important;}',
         'html.emby-skin.emby-style-appletv .item.jf-ltx-hit .box{outline:none!important;box-shadow:none!important;}',
         'html.emby-skin.emby-style-appletv .item.jf-ltx-hit .box .cover{box-shadow:0 0 0 2px #e11d48,0 16px 36px rgba(225,29,72,.24)!important;}',
-        'html.emby-skin.emby-style-appletv .jf-ltx-badge{background:linear-gradient(135deg,#ff3b6b,#d11149)!important;backdrop-filter:blur(8px);}',
+        'html.emby-skin.emby-style-appletv .jf-ltx-badge{top:7px;right:36px;background:linear-gradient(135deg,#ff3b6b,#d11149)!important;backdrop-filter:blur(8px);}',
 
         /* 原站分类 Tabs 与筛选工具栏：融入 Apple 分段胶囊语言（抹平外层 .tabs/.main-tabs 蓝线） */
         'html.emby-skin.emby-style-appletv .tabs,html.emby-skin.emby-style-appletv .tabs ul,html.emby-skin.emby-style-appletv .main-tabs,html.emby-skin.emby-style-appletv .main-tabs-wrap,html.emby-skin.emby-style-appletv .tabs.no-bottom{border-bottom-color:rgba(255,255,255,.08)!important;box-shadow:none!important;}',
@@ -37532,14 +37583,804 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       startObserver();
       flog('融合模块已加载（媒体库跳转 / 预告片 / 磁力与 115 云播归档 / 多维净化）');
     }
-    return { init: init, openSettings: openFusionSettings, openTrailer: openTrailerPlayer, prefetch: prefetchTrailerInBackground, push115: push115Retry, push115Batch: push115Batch, query115Status: query115Status, checkCar: handleCheckCar, teardownVideo: teardownVideoElement, pan115: Pan115, companion: CompanionClient, purity: PurityFilter, inlineTrailer: InlineHoverTrailer, toast: magToast };
+    function lookupMediaLocal(code) {
+      const norm = normalizeCode(code);
+      if (!norm) return null;
+      const servers = getActiveServers();
+      if (!servers.length) return null;
+      const codeAliases = buildTryCodes(code).map(normalizeCode);
+      const compactNorm = norm.replace(/[-_]/g, '');
+      const hits = [];
+      servers.forEach(function (s) {
+        const im = getListIndexLookup(s);
+        let entry = im.entries[norm];
+        if (!entry) {
+          for (let i = 0; i < codeAliases.length; i++) {
+            if (im.entries[codeAliases[i]]) { entry = im.entries[codeAliases[i]]; break; }
+          }
+        }
+        if (!entry) entry = im.compactEntries[compactNorm];
+        if (entry) {
+          hits.push({ s: s, e: { id: entry.id || entry.Id, sid: entry.sid || entry.ServerId || '' } });
+          return;
+        }
+        const cached = getListCacheLookup(s)[norm];
+        if (cached && cached.ts && Date.now() - cached.ts < CACHE_TTL && cached.id) {
+          hits.push({ s: s, e: { id: cached.id, sid: cached.sid || s.serverId || '' } });
+        }
+      });
+      if (hits.length) {
+        const first = hits[0];
+        return {
+          hit: true,
+          server: first.s,
+          url: buildJumpUrl(first.s, code, { Id: first.e.id, ServerId: first.e.sid }),
+          names: hits.map(function (h) { return h.s.name; })
+        };
+      }
+      return {
+        hit: false,
+        server: servers[0],
+        url: buildJumpUrl(servers[0], code, null),
+        names: []
+      };
+    }
+    return {
+      init: init,
+      openSettings: openFusionSettings,
+      openTrailer: openTrailerPlayer,
+      prefetch: prefetchTrailerInBackground,
+      push115: push115Retry,
+      push115Batch: push115Batch,
+      query115Status: query115Status,
+      checkCar: handleCheckCar,
+      teardownVideo: teardownVideoElement,
+      pan115: Pan115,
+      companion: CompanionClient,
+      purity: PurityFilter,
+      inlineTrailer: InlineHoverTrailer,
+      toast: magToast,
+      ensureStyle: ensureFusionStyle,
+      lookupMediaLocal: lookupMediaLocal,
+      normalizeCode: normalizeCode,
+      gmReq: gmReq,
+      getMagCid: function () { return (MagConf.u115Cid || '').trim(); }
+    };
   })();
+
+
+  /* =======================================================================
+   * LTXLib 资源库深度适配模块 (https://ltxlib.dpdns.org/)
+   * -----------------------------------------------------------------------
+   * 严格零污染：不触碰 Vue 3 原生布局、不加载 JAVDB 皮肤 CSS，
+   * 仅复用 FUSION 共享基础设施（伴侣守护队列、115 直推、媒体库索引、预告片播放器、设置面板）。
+   * ===================================================================== */
+  function initLtxLibAdapter() {
+    if (window.__jfLtxLibInited) return;
+    window.__jfLtxLibInited = true;
+
+    const DEFAULT_JAVDB_ORIGIN = 'https://javdb580.com';
+    const LAST_ORIGIN_KEY = 'jf_last_javdb_origin';
+    const LTX115_BATCH_SIZE = 50;
+    const handledEvtIds = new Set();
+    const pendingDiscovered = new Map();
+    let flushDiscTimer = 0;
+
+    function getJavdbOrigin() {
+      const raw = String(GM_getValue(LAST_ORIGIN_KEY, '') || '').trim().replace(/\/+$/, '');
+      return /^https?:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(raw) ? raw : DEFAULT_JAVDB_ORIGIN;
+    }
+
+    function syncLtxThemeClass() {
+      const root = document.documentElement;
+      if (!root) return;
+      const dt = String(root.dataset.theme || root.getAttribute('data-theme') || '').toLowerCase();
+      const isLight = dt === 'light' || (dt === '' && root.classList.contains('light'));
+      root.classList.toggle('jf-ltxlib-light', isLight);
+    }
+
+    function ensureLtxLibStyle() {
+      if (document.getElementById('jf-ltxlib-style')) return;
+      const st = document.createElement('style');
+      st.id = 'jf-ltxlib-style';
+      st.textContent = [
+        '.jf-ltxlib-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,.08);}',
+        'html.jf-ltxlib-light .jf-ltxlib-bar{border-top-color:rgba(0,0,0,.08);}',
+        '.jf-ltxlib-pill{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px;border-radius:999px;font-size:11px;font-weight:600;line-height:1;text-decoration:none!important;cursor:pointer;white-space:nowrap;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#f5f5f7;font-family:inherit;transition:background-color .15s ease,transform .15s ease,border-color .15s ease;}',
+        '.jf-ltxlib-pill:hover{transform:translateY(-1px);background:rgba(255,255,255,.16);color:#fff;}',
+        '.jf-ltxlib-pill.is-hit.is-emby{background:rgba(48,209,88,.18);border-color:rgba(48,209,88,.45);color:#7ee787;}',
+        '.jf-ltxlib-pill.is-hit.is-jellyfin{background:rgba(139,92,246,.2);border-color:rgba(167,139,250,.48);color:#ddd6fe;}',
+        '.jf-ltxlib-pill.is-search{opacity:.76;}',
+        '.jf-ltxlib-pill.is-115{background:rgba(10,132,255,.18);border-color:rgba(10,132,255,.45);color:#82cfff;}',
+        '.jf-ltxlib-pill.is-trailer{background:rgba(244,63,94,.16);border-color:rgba(244,63,94,.4);color:#fda4af;}',
+        'html.jf-ltxlib-light .jf-ltxlib-pill{border-color:rgba(0,0,0,.12);background:rgba(0,0,0,.045);color:#1d1d1f;}',
+        'html.jf-ltxlib-light .jf-ltxlib-pill:hover{background:rgba(0,0,0,.09);color:#000;}',
+        'html.jf-ltxlib-light .jf-ltxlib-pill.is-hit.is-emby{background:rgba(22,163,74,.12);border-color:rgba(22,163,74,.34);color:#15803d;}',
+        'html.jf-ltxlib-light .jf-ltxlib-pill.is-hit.is-jellyfin{background:rgba(124,58,237,.11);border-color:rgba(124,58,237,.32);color:#6d28d9;}',
+        'html.jf-ltxlib-light .jf-ltxlib-pill.is-115{background:rgba(0,113,227,.1);border-color:rgba(0,113,227,.32);color:#0058b0;}',
+        'html.jf-ltxlib-light .jf-ltxlib-pill.is-trailer{background:rgba(225,29,72,.1);border-color:rgba(225,29,72,.28);color:#be123c;}',
+        '#jf-ltxlib-fab{position:fixed;right:18px;bottom:18px;z-index:2147482900;display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 15px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(24,24,30,.82);backdrop-filter:saturate(180%) blur(18px);-webkit-backdrop-filter:saturate(180%) blur(18px);color:#f5f5f7;font-size:12.5px;font-weight:650;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;box-shadow:0 10px 28px rgba(0,0,0,.38),inset 0 .5px 0 rgba(255,255,255,.2);cursor:pointer;transition:transform .18s ease,background-color .18s ease,box-shadow .18s ease;}',
+        '#jf-ltxlib-fab:hover{transform:translateY(-2px);background:rgba(38,38,48,.92);box-shadow:0 14px 34px rgba(0,0,0,.48);}',
+        'html.jf-ltxlib-light #jf-ltxlib-fab{border-color:rgba(0,0,0,.1);background:rgba(255,255,255,.88);color:#1d1d1f;box-shadow:0 8px 24px rgba(0,0,0,.12),inset 0 .5px 0 #fff;}',
+        'html.jf-ltxlib-light #jf-ltxlib-fab:hover{background:#fff;}',
+        'html.jf-ltxlib-light .jf-set-mask,html.jf-ltxlib-light .jf-set-dialog{--jf-surface:#fff;--jf-surface-elev:rgba(255,255,255,.97);--jf-card:#f5f5f7;--jf-card-subtle:#f2f2f7;--jf-border:rgba(0,0,0,.09);--jf-border-strong:rgba(0,0,0,.16);--jf-text:#1d1d1f;--jf-text2:#515154;--jf-text3:#636366;--jf-accent:#0071e3;--jf-accent-text:#0058b0;--jf-accent-soft:rgba(0,113,227,.1);--jf-inp-bg:#fff;--jf-inp-border:rgba(0,0,0,.17);--jf-btn-bg:rgba(0,0,0,.055);--jf-btn-hover:rgba(0,0,0,.11);--jf-tab-bg:rgba(0,0,0,.055);--jf-tab-text:#3a3a3c;--jf-tab-active-bg:#1d1d1f;--jf-tab-active-text:#fff;--jf-code-bg:rgba(0,113,227,.09);--jf-code-fg:#0058b0;--jf-ok-bg:rgba(22,163,74,.12);--jf-ok-fg:#15803d;--jf-warn-bg:rgba(217,119,6,.12);--jf-warn-fg:#92400e;--jf-err-bg:rgba(220,38,38,.1);--jf-err-fg:#b91c1c;}',
+        'html.jf-ltxlib-light .jf-set-mask{background:rgba(0,0,0,.28)!important;}',
+        'html.jf-ltxlib-light .jf-set-dialog{background:#fff!important;color:#1d1d1f!important;border-color:rgba(0,0,0,.1)!important;box-shadow:0 24px 64px rgba(0,0,0,.16)!important;}',
+        'html.jf-ltxlib-light select.jf-inp option{background:#fff;color:#1d1d1f;}'
+      ].join('\n');
+      (document.head || document.documentElement).appendChild(st);
+    }
+
+    function markProtocolReady() {
+      if (document.documentElement) {
+        document.documentElement.dataset.ltx115 = '3';
+      }
+    }
+
+    function parseLtxEventDetail(ev) {
+      const raw = ev && ev.detail;
+      if (typeof raw === 'string') {
+        try { return JSON.parse(raw); } catch (e) { return null; }
+      }
+      return (raw && typeof raw === 'object') ? raw : null;
+    }
+
+    function replyLtxEvent(detail) {
+      try {
+        const obj = Object.assign({}, detail || {});
+        if (!obj.msg && obj.message) obj.msg = obj.message;
+        if (!obj.message && obj.msg) obj.message = obj.msg;
+        document.dispatchEvent(new CustomEvent('ltx115:result', { detail: JSON.stringify(obj), bubbles: true }));
+      } catch (e) {}
+    }
+
+    function rememberEventId(id) {
+      if (!id) return true;
+      const k = String(id);
+      if (handledEvtIds.has(k)) return false;
+      handledEvtIds.add(k);
+      if (handledEvtIds.size > 200) {
+        const oldest = handledEvtIds.values().next().value;
+        handledEvtIds.delete(oldest);
+      }
+      return true;
+    }
+
+    function normalizeDownloadUrls(detail) {
+      const rawList = Array.isArray(detail && detail.urls)
+        ? detail.urls
+        : ((detail && detail.url) ? [detail.url] : []);
+      const seen = new Set();
+      const out = [];
+      rawList.forEach(function (u) {
+        const s = String(u || '').trim();
+        if (!s) return;
+        const btih = s.match(/xt=urn:btih:([a-f0-9]{32,40})/i);
+        const key = btih ? ('btih:' + btih[1].toLowerCase()) : s;
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push(s);
+      });
+      return out;
+    }
+
+    function extractCardMeta(card) {
+      if (!card) return { code: '', title: '', actor: '', maker: '', slug: '' };
+      const rawCode = String(card.dataset.code || '').trim();
+      const code = FUSION.normalizeCode(rawCode) || rawCode.toUpperCase();
+      const titleEl = card.querySelector('a.title-btn, .title, .card-title, h3, h4');
+      const actorNodes = card.querySelectorAll('button.tag-name, .actor, .actors, [data-actor]');
+      const actors = [];
+      for (let i = 0; i < actorNodes.length && actors.length < 3; i++) {
+        const t = String(actorNodes[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (t && actors.indexOf(t) < 0) actors.push(t);
+      }
+      const makerEl = card.querySelector('button.maker, .maker, .studio, [data-maker]');
+      const detailA = card.querySelector('a.detail[href*="/v/"], a[href*="/v/"]');
+      const href = detailA ? (detailA.getAttribute('href') || '') : '';
+      const sm = href.match(/\/v\/([^\/?#]+)/);
+      return {
+        code: code,
+        title: titleEl ? String(titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        actor: actors.join(' '),
+        maker: makerEl ? String(makerEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        slug: sm ? decodeURIComponent(sm[1]) : ''
+      };
+    }
+
+    function findCardForLink(url, preferredCode) {
+      const codeNorm = FUSION.normalizeCode(preferredCode || '');
+      const cards = document.querySelectorAll('article.card[data-code]');
+      if (codeNorm) {
+        for (let i = 0; i < cards.length; i++) {
+          if (FUSION.normalizeCode(cards[i].dataset.code || '') === codeNorm) return cards[i];
+        }
+      }
+      const s = String(url || '');
+      if (s) {
+        const btihMatch = s.match(/xt=urn:btih:([a-f0-9]{32,40})/i);
+        const btih = btihMatch ? btihMatch[1].toLowerCase() : '';
+        const ed2kMatch = s.match(/^ed2k:\/\/\|file\|[^|]+\|\d+\|([a-f0-9]{32})\|/i);
+        const ed2k = ed2kMatch ? ed2kMatch[1].toLowerCase() : '';
+        for (let i = 0; i < cards.length; i++) {
+          const c = cards[i];
+          const links = c.querySelectorAll('a[href^="magnet:"], a[href^="ed2k://"], [data-url], [data-link]');
+          for (let j = 0; j < links.length; j++) {
+            const h = String(links[j].getAttribute('href') || links[j].getAttribute('data-url') || links[j].getAttribute('data-link') || '');
+            if (h === s) return c;
+            if (btih && h.toLowerCase().indexOf(btih) >= 0) return c;
+            if (ed2k && h.toLowerCase().indexOf(ed2k) >= 0) return c;
+          }
+        }
+      }
+      return null;
+    }
+
+    async function push115CloudDownloadBatch(urls, cid) {
+      let added = 0, dup = 0, failed = 0;
+      let errNo = 0;
+      let lastErrMsg = '';
+      for (let offset = 0; offset < urls.length; offset += LTX115_BATCH_SIZE) {
+        const chunk = urls.slice(offset, offset + LTX115_BATCH_SIZE);
+        const form = new URLSearchParams({ ac: 'add_task_urls' });
+        chunk.forEach(function (u, idx) { form.set('url[' + idx + ']', u); });
+        if (cid) form.set('wp_path_id', String(cid));
+        let res;
+        try {
+          res = await FUSION.gmReq({
+            method: 'POST',
+            url: 'https://clouddownload.115.com/web/',
+            timeout: 15000,
+            bucket: 'pan115',
+            priority: NET_PRIORITY.CRITICAL,
+            pauseWhenHidden: false,
+            rawStatus: true,
+            anonymous: false,
+            bypassCache: true,
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'Accept': 'application/json, text/javascript, */*; q=0.01',
+              'Origin': 'https://115.com',
+              'Referer': 'https://115.com/?tab=offline&mode=wangpan'
+            },
+            data: form.toString()
+          });
+        } catch (err) {
+          failed += chunk.length;
+          lastErrMsg = (err && err.message === 'timeout') ? '115 请求超时' : '115 网络请求失败';
+          continue;
+        }
+        const status = Number((res && res.status) || 0);
+        const bodyTxt = String((res && res.responseText) || '');
+        if (status === 401 || status === 403 || /^\s*<(?:!doctype|html)/i.test(bodyTxt)) {
+          failed += (urls.length - offset);
+          errNo = status || 401;
+          lastErrMsg = '未登录 115 或登录已失效，请先登录 115.com 后重试';
+          break;
+        }
+        let json = null;
+        try { json = JSON.parse(bodyTxt); } catch (e) { json = null; }
+        if (!json || typeof json !== 'object') {
+          failed += chunk.length;
+          lastErrMsg = '115 响应解析失败（HTTP ' + (status || '?') + '）';
+          continue;
+        }
+        const topErrNo = Number(json.errcode || json.errno || json.errNo || 0);
+        const topErrMsg = String(json.error_msg || json.msg || '');
+        if (topErrNo === 911 || /验证码|安全验证/.test(topErrMsg)) {
+          failed += (urls.length - offset);
+          errNo = 911;
+          lastErrMsg = '触发 115 安全验证（911），请先在 115 网页端完成验证后重试';
+          break;
+        }
+        if (Array.isArray(json.result) && json.result.length) {
+          json.result.forEach(function (it) {
+            if (it && it.state) {
+              added++;
+            } else {
+              const ie = Number((it && (it.errcode || it.errno || it.errNo)) || 0);
+              const im = String((it && (it.error_msg || it.msg)) || '');
+              if (ie === 10008 || /已存在|重复/.test(im)) dup++;
+              else {
+                failed++;
+                if (ie) errNo = ie;
+                if (im) lastErrMsg = im;
+              }
+            }
+          });
+        } else if (json.state) {
+          added += chunk.length;
+        } else if (topErrNo === 10008 || /已存在|重复/.test(topErrMsg)) {
+          dup += chunk.length;
+        } else {
+          failed += chunk.length;
+          errNo = topErrNo || errNo;
+          lastErrMsg = topErrMsg || '115 添加失败';
+        }
+      }
+      const ok = (added > 0 || dup > 0) && failed === 0;
+      const parts = [];
+      if (added > 0) parts.push('成功 ' + added);
+      if (dup > 0) parts.push('已存在 ' + dup);
+      if (failed > 0) parts.push('失败 ' + failed);
+      const msg = (parts.length ? ('115 离线：' + parts.join('，')) : '') + (lastErrMsg && failed > 0 ? ('（' + lastErrMsg + '）') : '');
+      return { ok: ok || (added > 0), added: added, dup: dup, failed: failed, errNo: errNo, message: msg || (ok ? '115 添加成功' : '115 添加失败') };
+    }
+
+    async function handleAdd115(urls, target, detail) {
+      const cid = String((target && (target.cid || target.wp_path_id)) || (detail && (detail.cid || detail.dir)) || FUSION.getMagCid() || '').trim();
+      const comp = FUSION.companion;
+      const pConf = FUSION.pan115.conf();
+      const useCompanion = comp && comp.isActive() && comp.conf().queue115 && comp.getLastHasCookie() !== false;
+
+      if (useCompanion) {
+        let cAdded = 0, cDup = 0, cNoCookie = false;
+        const fallbackUrls = [];
+        for (let i = 0; i < urls.length; i++) {
+          const u = urls[i];
+          const card = findCardForLink(u, detail && detail.code);
+          const meta = extractCardMeta(card);
+          const r = await comp.enqueue115({
+            link: u,
+            code: meta.code || (detail && detail.code) || '',
+            title: meta.title || (detail && detail.title) || '',
+            actor: meta.actor || '',
+            maker: meta.maker || '',
+            series: '',
+            cid: cid,
+            autoArchive: Boolean(pConf.autoSilentArchive),
+            dirTpl: pConf.dirTpl,
+            folderTpl: pConf.folderTpl,
+            fileTpl: pConf.fileTpl,
+            cleanJunk: Boolean(pConf.autoClean)
+          });
+          if (r && r.ok) {
+            if (r.deduplicated) cDup++; else cAdded++;
+          } else if (r && r.error === 'no_cookie') {
+            cNoCookie = true;
+            for (let j = i; j < urls.length; j++) fallbackUrls.push(urls[j]);
+            break;
+          } else {
+            fallbackUrls.push(u);
+          }
+        }
+        if (cNoCookie && comp.shouldNotifyNoCookie()) {
+          try { FUSION.toast('💡 伴侣尚未配置 115 Cookie，已自动降级浏览器直推', true); } catch (e) {}
+        }
+        if (!fallbackUrls.length) {
+          const parts = [];
+          if (cAdded > 0) parts.push('入队 ' + cAdded);
+          if (cDup > 0) parts.push('已在队列 ' + cDup);
+          const msg = '🚀 本机 115 守护队列：' + (parts.join('，') || '完成') + '（关网页照跑）';
+          try { FUSION.toast(msg, true); } catch (e) {}
+          return { ok: true, added: cAdded, dup: cDup, failed: 0, companion: true, message: msg };
+        }
+        const fbRes = await push115CloudDownloadBatch(fallbackUrls, cid);
+        const totalAdded = cAdded + fbRes.added;
+        const totalDup = cDup + fbRes.dup;
+        const msg = (cAdded + cDup > 0 ? ('伴侣入队 ' + (cAdded + cDup) + '，') : '') + fbRes.message;
+        try { FUSION.toast(msg, fbRes.ok); } catch (e) {}
+        return { ok: fbRes.ok || totalAdded > 0, added: totalAdded, dup: totalDup, failed: fbRes.failed, errNo: fbRes.errNo, companion: (cAdded + cDup > 0), message: msg };
+      }
+
+      const res = await push115CloudDownloadBatch(urls, cid);
+      try { FUSION.toast(res.message, res.ok); } catch (e) {}
+      return res;
+    }
+
+    async function qbitLoginIfNeeded(base, target) {
+      const user = String((target && (target.username || target.user)) || '').trim();
+      const pass = String((target && (target.password || target.pass)) || '');
+      if (!user && !pass) return { ok: true, cookie: '' };
+      const form = new URLSearchParams();
+      form.set('username', user);
+      form.set('password', pass);
+      const r = await FUSION.gmReq({
+        method: 'POST',
+        url: base + '/api/v2/auth/login',
+        timeout: 10000,
+        rawStatus: true,
+        bypassCache: true,
+        anonymous: false,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Referer': base + '/' },
+        data: form.toString()
+      });
+      if (Number(r.status) !== 200 || /fails/i.test(String(r.responseText || ''))) {
+        return { ok: false, message: 'qBittorrent 登录失败（HTTP ' + (r.status || '?') + '）' };
+      }
+      const hdrs = String(r.responseHeaders || '');
+      const m = hdrs.match(/set-cookie:\s*(SID=[^;\r\n]+)/i);
+      return { ok: true, cookie: m ? m[1] : '' };
+    }
+
+    async function handleAddQbit(urls, target, detail) {
+      const base = String((target && (target.url || target.host)) || '').trim().replace(/\/+$/, '');
+      if (!base) return { ok: false, message: 'qBittorrent 地址为空' };
+      const login = await qbitLoginIfNeeded(base, target);
+      if (!login.ok) return login;
+      const form = new URLSearchParams();
+      form.set('urls', urls.join('\n'));
+      const savepath = String((target && (target.savepath || target.dir)) || (detail && detail.dir) || '').trim();
+      const category = String((target && target.category) || '').trim();
+      const tags = String((target && target.tags) || '').trim();
+      if (savepath) form.set('savepath', savepath);
+      if (category) form.set('category', category);
+      if (tags) form.set('tags', tags);
+      const headers = { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Referer': base + '/' };
+      if (login.cookie) headers.Cookie = login.cookie;
+      const r = await FUSION.gmReq({
+        method: 'POST',
+        url: base + '/api/v2/torrents/add',
+        timeout: 12000,
+        rawStatus: true,
+        bypassCache: true,
+        anonymous: false,
+        headers: headers,
+        data: form.toString()
+      });
+      const ok = Number(r.status) === 200 && !/fails/i.test(String(r.responseText || ''));
+      const msg = ok ? ('qBittorrent 已添加 ' + urls.length + ' 条任务') : ('qBittorrent 添加失败（HTTP ' + (r.status || '?') + '）');
+      try { FUSION.toast(msg, ok); } catch (e) {}
+      return { ok: ok, added: ok ? urls.length : 0, failed: ok ? 0 : urls.length, message: msg };
+    }
+
+    async function handleAddAria2(urls, target, detail) {
+      const rpcUrl = String((target && (target.url || target.rpcUrl)) || 'http://127.0.0.1:6800/jsonrpc').trim();
+      const secret = String((target && (target.secret || target.token)) || '').trim();
+      const dir = String((target && target.dir) || (detail && detail.dir) || '').trim();
+      const calls = urls.map(function (u, i) {
+        const params = [];
+        if (secret) params.push('token:' + secret);
+        params.push([u]);
+        if (dir) params.push({ dir: dir });
+        return { jsonrpc: '2.0', id: 'jf_' + Date.now() + '_' + i, method: 'aria2.addUri', params: params };
+      });
+      const r = await FUSION.gmReq({
+        method: 'POST',
+        url: rpcUrl,
+        timeout: 12000,
+        rawStatus: true,
+        bypassCache: true,
+        anonymous: true,
+        headers: { 'Content-Type': 'application/json' },
+        data: JSON.stringify(calls.length === 1 ? calls[0] : calls)
+      });
+      if (Number(r.status) !== 200) {
+        const msg = 'aria2 请求失败（HTTP ' + (r.status || '?') + '）';
+        try { FUSION.toast(msg, false); } catch (e) {}
+        return { ok: false, failed: urls.length, message: msg };
+      }
+      let data = null;
+      try { data = JSON.parse(r.responseText || 'null'); } catch (e) { data = null; }
+      const arr = Array.isArray(data) ? data : (data ? [data] : []);
+      let added = 0, failed = 0;
+      let errMsg = '';
+      arr.forEach(function (it) {
+        if (it && it.result) added++;
+        else {
+          failed++;
+          if (it && it.error && it.error.message) errMsg = it.error.message;
+        }
+      });
+      const ok = added > 0 && failed === 0;
+      const msg = ok ? ('aria2 已添加 ' + added + ' 条任务') : ('aria2 成功 ' + added + ' / 失败 ' + failed + (errMsg ? ('（' + errMsg + '）') : ''));
+      try { FUSION.toast(msg, ok || added > 0); } catch (e) {}
+      return { ok: ok || added > 0, added: added, failed: failed, message: msg };
+    }
+
+    async function handleTestTarget(target) {
+      const type = String((target && target.type) || '115').toLowerCase();
+      if (type === 'qbit' || type === 'qbittorrent') {
+        const base = String((target && (target.url || target.host)) || '').trim().replace(/\/+$/, '');
+        if (!base) return { ok: false, message: 'qBittorrent 地址为空' };
+        const login = await qbitLoginIfNeeded(base, target);
+        if (!login.ok) return login;
+        const headers = { 'Referer': base + '/' };
+        if (login.cookie) headers.Cookie = login.cookie;
+        const r = await FUSION.gmReq({ method: 'GET', url: base + '/api/v2/app/version', timeout: 8000, rawStatus: true, bypassCache: true, anonymous: false, headers: headers });
+        const ok = Number(r.status) === 200;
+        return { ok: ok, message: ok ? ('qBittorrent 连接成功（' + String(r.responseText || '').trim() + '）') : ('qBittorrent 连接失败（HTTP ' + (r.status || '?') + '）') };
+      }
+      if (type === 'aria2') {
+        const rpcUrl = String((target && (target.url || target.rpcUrl)) || 'http://127.0.0.1:6800/jsonrpc').trim();
+        const secret = String((target && (target.secret || target.token)) || '').trim();
+        const params = secret ? ['token:' + secret] : [];
+        const r = await FUSION.gmReq({
+          method: 'POST', url: rpcUrl, timeout: 8000, rawStatus: true, bypassCache: true, anonymous: true,
+          headers: { 'Content-Type': 'application/json' },
+          data: JSON.stringify({ jsonrpc: '2.0', id: 'jf_test', method: 'aria2.getVersion', params: params })
+        });
+        let data = null;
+        try { data = JSON.parse(r.responseText || '{}'); } catch (e) {}
+        const ok = Number(r.status) === 200 && data && data.result && data.result.version;
+        return { ok: !!ok, message: ok ? ('aria2 连接成功（v' + data.result.version + '）') : ('aria2 连接失败' + (data && data.error && data.error.message ? ('：' + data.error.message) : '')) };
+      }
+      // 115 测试：优先探测伴侣在线态，同时检查 clouddownload.115.com 登录态
+      const comp = FUSION.companion;
+      let compMsg = '';
+      if (comp && comp.isConfigured()) {
+        const h = await comp.health(1500, { force: true, bypassCooldown: true });
+        if (h && h.ok) compMsg = '本机伴侣在线';
+      }
+      try {
+        const r = await FUSION.gmReq({
+          method: 'GET',
+          url: 'https://clouddownload.115.com/web/?ct=lixian&ac=task_lists&page=1&_=' + Date.now(),
+          timeout: 8000, rawStatus: true, bypassCache: true, anonymous: false,
+          headers: { 'Accept': 'application/json, text/plain, */*', 'Origin': 'https://115.com', 'Referer': 'https://115.com/' }
+        });
+        let json = null;
+        try { json = JSON.parse(r.responseText || '{}'); } catch (e) {}
+        if (json && json.state !== false && Number(r.status) === 200) {
+          return { ok: true, message: '115 浏览器登录态正常' + (compMsg ? ('（' + compMsg + '）') : '') };
+        }
+        return { ok: !!compMsg, message: compMsg ? (compMsg + '，但浏览器 115 登录态未就绪') : '未检测到 115 登录态，请先登录 115.com' };
+      } catch (e) {
+        return { ok: !!compMsg, message: compMsg ? (compMsg + '（浏览器直连检测超时）') : '115 连接测试失败' };
+      }
+    }
+
+    function bindDownloadProtocol() {
+      document.addEventListener('ltx115:add', async function (ev) {
+        const detail = parseLtxEventDetail(ev);
+        if (!detail) return;
+        if (!rememberEventId(detail.id)) return;
+        const urls = normalizeDownloadUrls(detail);
+        if (!urls.length) {
+          replyLtxEvent({ id: detail.id, ok: false, msg: '没有可推送的链接' });
+          return;
+        }
+        const target = detail.target || { type: '115' };
+        const type = String(target.type || '115').toLowerCase();
+        try {
+          let res;
+          if (type === 'qbit' || type === 'qbittorrent') res = await handleAddQbit(urls, target, detail);
+          else if (type === 'aria2') res = await handleAddAria2(urls, target, detail);
+          else res = await handleAdd115(urls, target, detail);
+          replyLtxEvent(Object.assign({ id: detail.id }, res));
+        } catch (err) {
+          replyLtxEvent({ id: detail.id, ok: false, msg: '推送异常：' + ((err && err.message) || err) });
+        }
+      }, true);
+
+      document.addEventListener('ltx115:test', async function (ev) {
+        const detail = parseLtxEventDetail(ev);
+        if (!detail) return;
+        if (!rememberEventId(detail.id)) return;
+        try {
+          const res = await handleTestTarget(detail.target || { type: '115' });
+          replyLtxEvent(Object.assign({ id: detail.id }, res));
+        } catch (err) {
+          replyLtxEvent({ id: detail.id, ok: false, msg: '测试异常：' + ((err && err.message) || err) });
+        }
+      }, true);
+    }
+
+    function queueDiscoveredRecord(slug, code) {
+      const s = String(slug || '').trim();
+      const c = FUSION.normalizeCode(code || '');
+      if (!s && !c) return;
+      const key = s || c;
+      if (pendingDiscovered.has(key)) return;
+      pendingDiscovered.set(key, { slug: s, code: c });
+      clearTimeout(flushDiscTimer);
+      flushDiscTimer = setTimeout(flushDiscovered, 800);
+    }
+
+    function flushDiscovered() {
+      if (!pendingDiscovered.size) return;
+      const batch = Array.from(pendingDiscovered.entries());
+      pendingDiscovered.clear();
+      let db = { items: {} };
+      try {
+        const raw = GM_getValue(LTX_DISCOVERED_KEY, '');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object') {
+            db = { items: parsed.items };
+          }
+        }
+      } catch (e) { db = { items: {} }; }
+      const now = Date.now();
+      let changed = false;
+      batch.forEach(function (pair) {
+        const key = pair[0];
+        const rec = pair[1];
+        const prev = db.items[key];
+        if (prev) {
+          const prevCount = Number(prev.count) || 0;
+          const nextCount = prevCount >= 1 ? prevCount : 1;
+          const nextSlug = prev.slug || rec.slug;
+          const nextCode = prev.code || rec.code;
+          if (nextCount !== prevCount || nextSlug !== prev.slug || nextCode !== prev.code) {
+            db.items[key] = { code: nextCode, slug: nextSlug, count: nextCount, ts: now };
+            changed = true;
+          }
+        } else {
+          db.items[key] = { code: rec.code, slug: rec.slug, count: 1, ts: now };
+          changed = true;
+        }
+      });
+      if (!changed) return;
+      const keys = Object.keys(db.items);
+      if (keys.length > LTX_DISCOVERED_MAX) {
+        keys.sort(function (a, b) { return (Number(db.items[a].ts) || 0) - (Number(db.items[b].ts) || 0); });
+        const drop = keys.length - LTX_DISCOVERED_MAX;
+        for (let i = 0; i < drop; i++) delete db.items[keys[i]];
+      }
+      try { GM_setValue(LTX_DISCOVERED_KEY, JSON.stringify(db)); } catch (e) {}
+    }
+
+    function rewriteJavdbLinks(scope) {
+      const origin = getJavdbOrigin();
+      const root = (scope && scope.querySelectorAll) ? scope : document;
+      const links = root.querySelectorAll('a[href*="javdb.com/"]');
+      for (let i = 0; i < links.length; i++) {
+        const a = links[i];
+        const href = a.getAttribute('href') || '';
+        if (!/^https?:\/\/(?:www\.)?javdb\.com\//i.test(href)) continue;
+        const rewritten = href.replace(/^https?:\/\/(?:www\.)?javdb\.com/i, origin);
+        if (rewritten !== href) a.setAttribute('href', rewritten);
+      }
+    }
+
+    function decorateCard(card) {
+      if (!card || card.nodeType !== 1) return;
+      const rawCode = String(card.dataset.code || '').trim();
+      if (!rawCode) return;
+      const code = FUSION.normalizeCode(rawCode) || rawCode.toUpperCase();
+
+      // 反向沉淀 LTX 发现库
+      const detailA = card.querySelector('a.detail[href*="/v/"], a[href*="/v/"]');
+      const href = detailA ? (detailA.getAttribute('href') || '') : '';
+      const sm = href.match(/\/v\/([^\/?#]+)/);
+      const slug = sm ? decodeURIComponent(sm[1]) : '';
+      queueDiscoveredRecord(slug, code);
+
+      // 避免重复渲染（仅当番号改变时刷新）
+      const oldBar = card.querySelector(':scope > .jf-ltxlib-bar');
+      if (oldBar && oldBar.dataset.jfCode === code) return;
+      if (oldBar) oldBar.remove();
+
+      const bar = document.createElement('div');
+      bar.className = 'jf-ltxlib-bar';
+      bar.dataset.jfCode = code;
+
+      // Emby / Jellyfin 本地索引 0 网络秒判
+      const media = FUSION.lookupMediaLocal(code);
+      if (media) {
+        const a = document.createElement('a');
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.href = media.url;
+        if (media.hit) {
+          const isJf = media.server.type === 'jellyfin';
+          a.className = 'jf-ltxlib-pill is-hit ' + (isJf ? 'is-jellyfin' : 'is-emby');
+          a.textContent = '▶ ' + (isJf ? 'Jellyfin' : 'Emby') + ' 播放';
+          a.title = '已入库：' + media.names.join('、') + '（点击跳转播放）';
+        } else {
+          a.className = 'jf-ltxlib-pill is-search';
+          a.textContent = '⌕ 媒体库';
+          a.title = '在 ' + media.server.name + ' 搜索 ' + code;
+        }
+        a.addEventListener('click', function (e) { e.stopPropagation(); });
+        bar.appendChild(a);
+      }
+
+      // 115 云盘已存徽章
+      if (FUSION.pan115 && FUSION.pan115.hasCachedHit(code)) {
+        const b115 = document.createElement('button');
+        b115.type = 'button';
+        b115.className = 'jf-ltxlib-pill is-115';
+        b115.textContent = '115 已存';
+        b115.title = code + ' · 已在 115 云盘中（点击打开整理/播放面板）';
+        b115.addEventListener('click', function (e) {
+          e.preventDefault(); e.stopPropagation();
+          try { FUSION.pan115.openPanel(code, ''); } catch (err) {}
+        });
+        bar.appendChild(b115);
+      }
+
+      // 一键预告片（复用 DMM 多画质 + 伴侣 2MB 分片秒拖 + IINA 硬解）
+      const trBtn = document.createElement('button');
+      trBtn.type = 'button';
+      trBtn.className = 'jf-ltxlib-pill is-trailer';
+      trBtn.textContent = '▶ 预告片';
+      trBtn.title = code + ' · 打开融合预告片播放器';
+      trBtn.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        FUSION.openTrailer(code);
+      });
+      bar.appendChild(trBtn);
+
+      card.appendChild(bar);
+    }
+
+    function scanPage() {
+      syncLtxThemeClass();
+      rewriteJavdbLinks(document);
+      const cards = document.querySelectorAll('article.card[data-code]');
+      for (let i = 0; i < cards.length; i++) decorateCard(cards[i]);
+    }
+
+    function injectFab() {
+      if (!document.body || document.getElementById('jf-ltxlib-fab')) return;
+      const fab = document.createElement('button');
+      fab.id = 'jf-ltxlib-fab';
+      fab.type = 'button';
+      fab.textContent = '⚡ 融合设置';
+      fab.title = '打开 JavdbFusion 设置（伴侣服务 / 媒体库 / 115 / 预告片）';
+      fab.addEventListener('click', function () {
+        FUSION.openSettings('companion');
+      });
+      document.body.appendChild(fab);
+    }
+
+    function startObservers() {
+      let timer = 0;
+      const schedule = function () {
+        clearTimeout(timer);
+        timer = setTimeout(scanPage, 200);
+      };
+      if (document.body) {
+        const bodyObs = new MutationObserver(function (muts) {
+          for (let i = 0; i < muts.length; i++) {
+            const added = muts[i].addedNodes || [];
+            for (let j = 0; j < added.length; j++) {
+              const n = added[j];
+              if (!n || n.nodeType !== 1) continue;
+              if (n.classList && (n.classList.contains('jf-ltxlib-bar') || n.id === 'jf-ltxlib-fab' || n.classList.contains('jf-set-mask') || n.classList.contains('jf-trailer-overlay'))) continue;
+              if ((n.matches && (n.matches('article.card[data-code], a[href*="javdb.com/"]') || n.matches('meta[name="ltx-app"]'))) ||
+                  (n.querySelector && n.querySelector('article.card[data-code], a[href*="javdb.com/"]'))) {
+                if (n.matches && n.matches('meta[name="ltx-app"]')) markProtocolReady();
+                schedule();
+                return;
+              }
+            }
+          }
+        });
+        bodyObs.observe(document.body, { childList: true, subtree: true });
+      }
+      if (document.documentElement) {
+        const themeObs = new MutationObserver(syncLtxThemeClass);
+        themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+      }
+    }
+
+    // 1. 准备必要样式（不含任何 JAVDB 全局皮肤覆盖）
+    try { FUSION.ensureStyle(); } catch (e) {}
+    ensureLtxLibStyle();
+    syncLtxThemeClass();
+
+    // 2. 协议就绪标记与事件监听
+    if (document.querySelector('meta[name="ltx-app"]') || document.readyState !== 'loading') {
+      markProtocolReady();
+    }
+    bindDownloadProtocol();
+
+    // 3. 注册油猴菜单
+    try {
+      GM_registerMenuCommand('⚡ 融合扩展设置（伴侣 / 媒体库 / 115）', function () { FUSION.openSettings('companion'); });
+      GM_registerMenuCommand('☁️ 115 智能归档与整理面板', function () { FUSION.pan115.openPanel('', ''); });
+    } catch (e) {}
+
+    // 4. 首次扫描 + 悬浮按钮 + 轻量观察器
+    injectFab();
+    scanPage();
+    startObservers();
+    window.addEventListener('pagehide', flushDiscovered);
+  }
 
 
   /* =======================================================================
    * 初始化入口
    * ===================================================================== */
   function init() {
+    if (IS_LTXLIB_SITE) {
+      initLtxLibAdapter();
+      return;
+    }
+    try { GM_setValue('jf_last_javdb_origin', location.origin); } catch (e) {}
     if (isCloudflareChallengePage()) {
       clearSkinBoot();
       log('检测到 Cloudflare 安全验证页，已自动避让注入');
@@ -37591,7 +38432,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
 
   // 在 document-start 阶段仅提前执行轻量的去翻译守卫；其余依赖 DOM 的模块统一延后至 DOMContentLoaded 的 init() 避免空跑与重复初始化
   if (document.readyState === 'loading') {
-    try { if (isDetailPage()) autoBlockJavdbTranslate(); } catch (e) {}
+    if (!IS_LTXLIB_SITE) {
+      try { if (isDetailPage()) autoBlockJavdbTranslate(); } catch (e) {}
+    } else if (document.querySelector('meta[name="ltx-app"]')) {
+      try { document.documentElement.dataset.ltx115 = '3'; } catch (e) {}
+    }
     document.addEventListener('DOMContentLoaded', init);
   } else {
     init();
