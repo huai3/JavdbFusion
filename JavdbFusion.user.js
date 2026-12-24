@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.440-appletv-pro
+// @version      7.450-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -147,7 +147,7 @@
         style.textContent = 'html.emby-skin-pending body{visibility:hidden!important}';
         (document.head || root).appendChild(style);
       }
-      setTimeout(clearSkinBoot, 10000);
+      setTimeout(clearSkinBoot, 3500);
     } catch (e) {}
   }
   function isCloudflareChallengePage() {
@@ -200,7 +200,18 @@
   }
   ensureImageNoReferrer();
   try { setupImgFallbackDelegation(); } catch (e) {}
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.440-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.450-appletv-pro';
+  // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
+  function safeImgUrl(u) {
+    const s = String(u || '').trim();
+    if (!s) return '';
+    return /%[0-9a-f]{2}/i.test(s) ? s : encodeURI(s);
+  }
+  function safeCssUrl(u) {
+    const enc = safeImgUrl(u);
+    if (!enc) return '';
+    return enc.replace(/['"()\\]/g, function (ch) { return '\\' + ch; });
+  }
   // 记录启动时的 hash 深链接：JAVDB 自己的脚本/跳转可能在 DOMContentLoaded 前就把 # 清掉
   var JF_BOOT_HASH = (location.hash || '').replace('#emby-dtab-', '');
   var tabHome = null, tabFav = null, favPanel = null;
@@ -218,56 +229,266 @@
       }
     } catch (e) { try { map.set(key, value); } catch (_e) {} }
   }
-  // 全局网络调度：并发上限3 + 同URL GET去重 + 429指数退避，所有 gmHttp/gmReq 走此门
-  var __embyNetActive = 0; var __embyNetQueue = []; var __embyNetPending = new Map();
-  var EMBY_NET_MAX = 3;
-  // 墙钟熔断：不依赖后端（TM/fetch）内部超时是否可靠，调用方 opt.timeout 到点必落定；
-  // 实测 javspyl 在部分网络下是连接黑洞，TM 的 ontimeout 未能将其捞出，曾导致预告片解析 hang 满 12s。
-  function netTimeoutRace(promise, ms) {
+  // 全局网络调度：4 级优先级 + 按域名分桶并发限流 + 槽位外退避 + AbortSignal 排队剔除 + 后台降频 + 跨标签页冷却广播
+  const NET_PRIORITY = { CRITICAL: 0, HIGH: 1, NORMAL: 2, LOW: 3 };
+  const NET_BUCKET_LIMITS = {
+    local_media: 4,
+    pan115: 2,
+    javdb: 3,
+    dmm: 4,
+    cdn_meta: 3,
+    magnet: 2,
+    ext_probe: 3,
+    default: 4
+  };
+  const NET_COOLDOWN_BUCKETS = new Set(['pan115', 'dmm', 'javdb']);
+  var __embyNetBuckets = new Map();
+  var __embyNetPending = new Map();
+  var __embyNetSeq = 0;
+  var __embyNetCooldowns = Object.create(null);
+  var __embyNetTabId = 'tab_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+  var __embyNetBC = null;
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      __embyNetBC = new BroadcastChannel('jf_net_coord_v1');
+      __embyNetBC.onmessage = function (ev) {
+        const msg = ev && ev.data;
+        if (!msg || msg.tabId === __embyNetTabId) return;
+        if (msg.type === 'bucket-cooldown' && msg.bucket && msg.until > Date.now()) {
+          const prev = __embyNetCooldowns[msg.bucket] || 0;
+          if (msg.until > prev) {
+            __embyNetCooldowns[msg.bucket] = msg.until;
+            __embyNetScheduleWake(msg.bucket, msg.until - Date.now() + 20);
+          }
+        }
+      };
+    }
+  } catch (e) { __embyNetBC = null; }
+  function __embyNetIsHidden() {
+    try { return typeof document !== 'undefined' && Boolean(document.hidden); } catch (e) { return false; }
+  }
+  function __embyNetMakeAbortError() {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    return err;
+  }
+  function __embyNetInferBucket(url, explicit) {
+    if (explicit && Object.prototype.hasOwnProperty.call(NET_BUCKET_LIMITS, explicit)) return explicit;
+    const u = String(url || '').toLowerCase();
+    if (!u) return 'default';
+    if (/(?:^|\/\/|\.)(?:webapi\.|proapi\.|vod\.)?115(?:vod)?\.com\b/.test(u)) return 'pan115';
+    if (/javdb\w*\.com\b|jdforrepam\.com\b/.test(u)) return 'javdb';
+    if (/(?:^|\/\/|\.)(?:www\.|api\.|tencc3001\.|cc3001\.)?dmm\.(?:co\.jp|com)\b/.test(u)) return 'dmm';
+    if (/jsdelivr\.net|githubusercontent\.com|github\.com|gitee\.com/.test(u)) return 'cdn_meta';
+    if (/sukebei|bt4g|btdig|u9a9|btsow|whatslink/.test(u)) return 'magnet';
+    if (/translate(?:-pa)?\.googleapis\.com|wikipedia\.org|av-wiki\.net|javspyl/.test(u)) return 'ext_probe';
+    if (/\/\/(?:localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.)|\.local\b|\/emby\/|\/items\?/i.test(u)) return 'local_media';
+    return 'default';
+  }
+  function __embyNetGetBucket(name) {
+    const b = Object.prototype.hasOwnProperty.call(NET_BUCKET_LIMITS, name) ? name : 'default';
+    let st = __embyNetBuckets.get(b);
+    if (!st) {
+      st = { name: b, limit: NET_BUCKET_LIMITS[b], active: 0, queue: [], wakeTimer: 0 };
+      __embyNetBuckets.set(b, st);
+    }
+    return st;
+  }
+  function __embyNetScheduleWake(bucket, delayMs) {
+    const st = __embyNetGetBucket(bucket);
+    if (st.wakeTimer) { clearTimeout(st.wakeTimer); st.wakeTimer = 0; }
+    st.wakeTimer = setTimeout(function () {
+      st.wakeTimer = 0;
+      __embyNetPump(bucket);
+    }, Math.max(20, Math.min(delayMs || 1000, 60000)));
+  }
+  function __jfNetCooldown(bucket, ms, reason) {
+    const b = bucket || 'default';
+    if (!NET_COOLDOWN_BUCKETS.has(b)) return;
+    const dur = Math.max(1000, Math.min(Number(ms) || 12000, 30000));
+    const until = Date.now() + dur;
+    const prev = __embyNetCooldowns[b] || 0;
+    if (until > prev) __embyNetCooldowns[b] = until;
+    try {
+      if (__embyNetBC) __embyNetBC.postMessage({ type: 'bucket-cooldown', tabId: __embyNetTabId, bucket: b, until: until, reason: reason || '' });
+    } catch (e) {}
+    __embyNetScheduleWake(b, dur + 20);
+  }
+  function __embyNetRemovePending(key) {
+    if (key) __embyNetPending.delete(key);
+  }
+  // 墙钟熔断：不依赖后端（TM/fetch）内部超时是否可靠，调用方 opt.timeout 到点必落定并真正 abort 底层请求
+  function netTimeoutRace(promise, ms, onAbort) {
     let timer = null;
     const timeout = (typeof ms === 'number' && ms > 0) ? ms : 15000;
     return Promise.race([promise, new Promise(function (_, reject) {
-      timer = setTimeout(function () { reject(new Error('timeout')); }, timeout);
+      timer = setTimeout(function () {
+        try {
+          if (typeof onAbort === 'function') onAbort();
+          else if (onAbort && typeof onAbort.abort === 'function') onAbort.abort();
+        } catch (e) {}
+        reject(new Error('timeout'));
+      }, timeout);
     })]).then(function (v) { if (timer) clearTimeout(timer); return v; },
                function (e) { if (timer) clearTimeout(timer); throw e; });
   }
-  function __embyNetPump() {
-    while (__embyNetActive < EMBY_NET_MAX && __embyNetQueue.length) {
-      const task = __embyNetQueue.shift();
-      __embyNetActive++;
-      task().then(function () { __embyNetActive--; __embyNetPump(); },
-                 function () { __embyNetActive--; __embyNetPump(); });
+  function __embyNetPickNextIndex(st) {
+    const hidden = __embyNetIsHidden();
+    const now = Date.now();
+    const coolUntil = __embyNetCooldowns[st.name] || 0;
+    const cooling = coolUntil > now;
+    let bestIdx = -1;
+    let bestPri = 999;
+    let bestSeq = Infinity;
+    for (let i = 0; i < st.queue.length; i++) {
+      const item = st.queue[i];
+      if (item.cancelled) continue;
+      if (hidden && (item.priority >= NET_PRIORITY.LOW || item.pauseWhenHidden)) continue;
+      if (cooling && item.priority > NET_PRIORITY.CRITICAL) continue;
+      if (item.priority < bestPri || (item.priority === bestPri && item.seq < bestSeq)) {
+        bestPri = item.priority;
+        bestSeq = item.seq;
+        bestIdx = i;
+      }
     }
+    if (bestIdx < 0 && cooling) {
+      __embyNetScheduleWake(st.name, coolUntil - now + 20);
+    }
+    return bestIdx;
   }
-  function embyNetRun(key, worker) {
-    // 同一 GET 短窗去重：避免列表/详情/徽章三处同时拉同一评分/索引
-    if (key && __embyNetPending.has(key)) return __embyNetPending.get(key);
-    const p = new Promise(function (resolve, reject) {
-      __embyNetQueue.push(function () {
-        let tries = 0;
-        const attempt = function () {
-          tries++;
-          return worker().then(function (v) { resolve(v); return v; }, function (err) {
-            const msg = (err && err.message) ? err.message : String(err);
-            // 仅对限流/瞬时服务不可用 (429/503) 退避重试；403 多为鉴权失败或 WAF 封禁，重试反而放大风控风险
-            if (tries < 3 && /429|503|Rate limit|Too Many/i.test(msg)) {
-              return new Promise(function (r) { setTimeout(r, 800 * tries + Math.random() * 400); }).then(attempt);
-            }
-            reject(err); throw err;
-          }).then(function (v) {
-            if (key) __embyNetPending.delete(key);
-            return v;
-          }, function (e) {
-            if (key) __embyNetPending.delete(key);
-            throw e;
-          });
+  function __embyNetPump(bucketName) {
+    const list = bucketName ? [__embyNetGetBucket(bucketName)] : Array.from(__embyNetBuckets.values());
+    list.forEach(function (st) {
+      while (st.active < st.limit && st.queue.length) {
+        const nextIdx = __embyNetPickNextIndex(st);
+        if (nextIdx < 0) break;
+        const item = st.queue.splice(nextIdx, 1)[0];
+        if (!item || item.cancelled) continue;
+        st.active++;
+        const release = function () {
+          st.active = Math.max(0, st.active - 1);
+          __embyNetPump(st.name);
         };
-        return attempt();
+        let p;
+        try {
+          item.tries++;
+          p = Promise.resolve().then(function () { return item.worker(); });
+        } catch (syncErr) {
+          p = Promise.reject(syncErr);
+        }
+        p.then(function (v) {
+          if (item.settled) { release(); return; }
+          item.settled = true;
+          item.cleanup();
+          __embyNetRemovePending(item.key);
+          item.resolve(v);
+          release();
+        }, function (err) {
+          const msg = (err && err.message) ? err.message : String(err);
+          const isAborted = (err && err.name === 'AbortError') || msg === 'aborted' || (item.signal && item.signal.aborted);
+          const isRate = (err && (err.status === 429 || err.status === 503)) || /\bHTTP\s*(?:429|503)\b|\b(?:429|503)\b(?:\s|$|:|[^\d])|Rate limit|Too Many/i.test(msg);
+          // 槽位外退避：遇到 429/503 立即释放当前活跃槽位，setTimeout 到期后再重新入队
+          if (!isAborted && !item.cancelled && item.tries < item.maxTries && isRate) {
+            if (NET_COOLDOWN_BUCKETS.has(st.name)) {
+              __jfNetCooldown(st.name, item.tries === 1 ? 10000 : 20000, msg);
+            }
+            const delay = Math.round(800 * item.tries + Math.random() * 400);
+            release();
+            item.retryTimer = setTimeout(function () {
+              item.retryTimer = 0;
+              if (item.cancelled || item.settled) return;
+              st.queue.push(item);
+              __embyNetPump(st.name);
+            }, delay);
+            return;
+          }
+          if (!item.settled) {
+            item.settled = true;
+            item.cleanup();
+            __embyNetRemovePending(item.key);
+            item.reject(err);
+          }
+          release();
+        });
+      }
+    });
+  }
+  function __embyNetCancelGroup(groupTag) {
+    if (!groupTag) return;
+    __embyNetBuckets.forEach(function (st) {
+      for (let i = st.queue.length - 1; i >= 0; i--) {
+        const item = st.queue[i];
+        if (item && item.group === groupTag && !item.settled) {
+          st.queue.splice(i, 1);
+          item.cancel();
+        }
+      }
+    });
+  }
+  try {
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (!__embyNetIsHidden()) __embyNetPump();
       });
-      __embyNetPump();
+    }
+  } catch (e) {}
+  function embyNetRun(key, worker, opt) {
+    const o = opt || {};
+    const signal = o.signal || null;
+    if (signal && signal.aborted) return Promise.reject(__embyNetMakeAbortError());
+    // 同一 GET 短窗去重：避免列表/详情/徽章三处同时拉同一评分/索引（带 signal 的调用不合并，防止互相误伤）
+    if (key && !signal && __embyNetPending.has(key)) return __embyNetPending.get(key);
+    const bucketName = __embyNetInferBucket(o.url || key, o.bucket);
+    const priority = (typeof o.priority === 'number' && o.priority >= 0 && o.priority <= 3)
+      ? o.priority
+      : NET_PRIORITY.NORMAL;
+    const pauseWhenHidden = (typeof o.pauseWhenHidden === 'boolean') ? o.pauseWhenHidden : (priority >= NET_PRIORITY.LOW);
+    const maxTries = (typeof o.maxTries === 'number' && o.maxTries >= 1) ? o.maxTries : 3;
+    const st = __embyNetGetBucket(bucketName);
+    const p = new Promise(function (resolve, reject) {
+      const item = {
+        key: key || null,
+        worker: worker,
+        priority: priority,
+        pauseWhenHidden: pauseWhenHidden,
+        group: o.group || '',
+        signal: signal,
+        tries: 0,
+        maxTries: maxTries,
+        seq: ++__embyNetSeq,
+        cancelled: false,
+        settled: false,
+        retryTimer: 0,
+        resolve: resolve,
+        reject: reject,
+        onAbort: null,
+        cleanup: function () {
+          if (item.retryTimer) { clearTimeout(item.retryTimer); item.retryTimer = 0; }
+          if (item.signal && item.onAbort) {
+            try { item.signal.removeEventListener('abort', item.onAbort); } catch (e) {}
+            item.onAbort = null;
+          }
+        },
+        cancel: function () {
+          if (item.cancelled || item.settled) return;
+          item.cancelled = true;
+          item.settled = true;
+          item.cleanup();
+          const qi = st.queue.indexOf(item);
+          if (qi >= 0) st.queue.splice(qi, 1);
+          __embyNetRemovePending(item.key);
+          item.reject(__embyNetMakeAbortError());
+        }
+      };
+      if (signal) {
+        item.onAbort = function () { item.cancel(); };
+        try { signal.addEventListener('abort', item.onAbort, { once: true }); } catch (e) {}
+      }
+      st.queue.push(item);
+      __embyNetPump(bucketName);
     });
     // 必须在返回后挂清理，避免同步 throw 导致 Map 残留
-    if (key) { __embyNetPending.set(key, p); p.then(function () {}, function () {}); }
+    if (key && !signal) { __embyNetPending.set(key, p); p.then(function () {}, function () {}); }
     return p;
   }
   /* GM_* 安全垫片：必须在 GM_xmlhttpRequest 包装层之前执行，grant 缺失/被禁用时回退 Web 标准 API，防止 ReferenceError。
@@ -392,8 +613,22 @@
   const __gmGetInFlight = new Map();
   const __gmRawXhr = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null;
   const __gmMemo = new Map();
-  const __gmMemoMax = 40;
+  const __gmMemoMax = 120;
   const __gmMemoCool = 300000; // 5 分钟，与站点可用性缓存 TTL 一致
+  const __gmMemoDmmCool = 120000; // DMM 签名直链页仅短缓存 2 分钟
+  function __gmIsPoisonedResponse(url, resp) {
+    if (!resp) return true;
+    const txt = String(resp.responseText || '').slice(0, 4096);
+    if (!txt) return false;
+    if (/cf-browser-verification|Just a moment\.\.\.|\/cdn-cgi\/challenge-platform|Attention Required!\s*\|\s*Cloudflare/i.test(txt)) return true;
+    const u = String(url || '');
+    if (/dmm\.(?:co\.jp|com)/i.test(u)) {
+      if (txt.indexOf('このサービスはお住まいの地域からは') >= 0 || txt.indexOf('お住まいの地域ではご利用いただけません') >= 0) return true;
+      if (u.indexOf('api.dmm.com/affiliate/v3/ItemList') >= 0 && /^\s*<(?:!doctype|html)/i.test(txt)) return true;
+      if (u.indexOf('/html5_player/') >= 0 && txt.indexOf('const args') < 0) return true;
+    }
+    return false;
+  }
   // 排除所有 115 动态/离线轮询/UA签名串流接口以及 Git 备份 API，杜绝 5 分钟缓存毒化实时状态与多播放器 UA 签名
   const __gmMemoExclude = [
     'webapi.115.com', '115.com/proapi', 'proapi.115.com',
@@ -442,16 +677,17 @@
         : null;
       if (!key) return __gmRawXhr(opt);
 
-      // ① 冷却窗口内的重复请求 → 直接复用上次响应（排除二进制与状态变更接口）
+      // ① 冷却窗口内的重复请求 → 直接复用上次响应（排除二进制、bypassCache 与状态变更接口）
       const excluded = isBinary || __gmMemoExclude.some(function (h) { return opt.url.indexOf(h) >= 0; });
-      const memo = excluded ? null : __gmMemo.get(key);
-      if (memo && (Date.now() - memo.t) < __gmMemoCool) {
+      const bypass = opt.bypassCache === true;
+      const memoTtl = /dmm\.(?:co\.jp|com)/i.test(opt.url) ? __gmMemoDmmCool : __gmMemoCool;
+      const memo = (excluded || bypass) ? null : __gmMemo.get(key);
+      if (memo && (Date.now() - memo.t) < memoTtl) {
         const deliver = function () {
           try { if (opt.onload) opt.onload(memo.resp); } catch (e) {}
           try { if (opt.onloadend) opt.onloadend(memo.resp); } catch (e) {}
         };
-        if (memo.settled) setTimeout(deliver, 0);
-        else memo.waiters.push(deliver);
+        setTimeout(deliver, 0);
         return { abort: function () {} };
       }
 
@@ -473,7 +709,7 @@
         };
       };
 
-      let entry = __gmGetInFlight.get(key);
+      let entry = bypass ? null : __gmGetInFlight.get(key);
       const sub = {
         load: opt.onload, error: opt.onerror, timeout: opt.ontimeout,
         abort: opt.onabort, loadend: opt.onloadend, cancelled: false
@@ -482,12 +718,12 @@
         entry.subs.push(sub);
         return makeSubHandle(entry, sub);
       }
-      entry = { subs: [sub], done: false, raw: null, waiters: [] };
-      __gmGetInFlight.set(key, entry);
+      entry = { subs: [sub], done: false, raw: null };
+      if (!bypass) __gmGetInFlight.set(key, entry);
       const finish = function (kind, resp) {
         if (entry.done) return;
         entry.done = true;
-        __gmGetInFlight.delete(key);
+        if (!bypass && __gmGetInFlight.get(key) === entry) __gmGetInFlight.delete(key);
         entry.subs.forEach(function (s) {
           if (s.cancelled) return;
           try { if (s[kind]) s[kind](resp); } catch (e) {}
@@ -496,8 +732,11 @@
           if (s.cancelled) return;
           try { if (s.loadend) s.loadend(resp); } catch (e) {}
         });
-        if (!excluded && kind === 'load' && resp && resp.status >= 200 && resp.status < 300) {
-          __gmMemo.set(key, { t: Date.now(), resp: resp, settled: true, waiters: [] });
+        const cacheValid = !excluded && kind === 'load' && resp && resp.status >= 200 && resp.status < 300 &&
+          !__gmIsPoisonedResponse(opt.url, resp) &&
+          (typeof opt.validateCache !== 'function' || opt.validateCache(resp) !== false);
+        if (cacheValid) {
+          __gmMemo.set(key, { t: Date.now(), resp: resp });
           if (__gmMemo.size > __gmMemoMax) {
             const oldest = __gmMemo.keys().next().value;
             __gmMemo.delete(oldest);
@@ -9144,14 +9383,43 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     fbWasOpen = open;
   }
   let fancyboxObserver = null;
+  let fancyboxRafId = 0;
+  function hasFancyboxMutation(mutations) {
+    if (document.documentElement.classList.contains('emby-fancybox-open')) return true;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (m.type !== 'childList') continue;
+      const lists = [m.addedNodes, m.removedNodes];
+      for (let li = 0; li < lists.length; li++) {
+        const nodes = lists[li];
+        for (let j = 0; j < nodes.length; j++) {
+          const n = nodes[j];
+          if (!n || n.nodeType !== 1) continue;
+          const cls = typeof n.className === 'string' ? n.className : '';
+          const id = n.id || '';
+          if (/fancybox/i.test(cls) || /fancybox/i.test(id)) return true;
+          if (n.firstElementChild && n.querySelector && n.querySelector('.fancybox-container, .fancybox__container, [class*="fancybox"]')) return true;
+        }
+      }
+    }
+    return false;
+  }
   function setupFancyboxGuard() {
     if (fancyboxGuardHandler) return;
-    fancyboxGuardHandler = function () { syncFancyboxGuard(); };
+    fancyboxGuardHandler = function (mutations) {
+      if (mutations && mutations.length && !hasFancyboxMutation(mutations)) return;
+      if (fancyboxRafId) return;
+      fancyboxRafId = requestAnimationFrame(function () {
+        fancyboxRafId = 0;
+        syncFancyboxGuard();
+      });
+    };
     fancyboxObserver = new MutationObserver(fancyboxGuardHandler);
     fancyboxObserver.observe(document.body, { childList: true, subtree: true });
     syncFancyboxGuard();
   }
   function teardownFancyboxGuard() {
+    if (fancyboxRafId) { cancelAnimationFrame(fancyboxRafId); fancyboxRafId = 0; }
     if (fancyboxObserver) { fancyboxObserver.disconnect(); fancyboxObserver = null; }
     fancyboxGuardHandler = null;
     if (window.__fbHoldFinish) { try { window.__fbHoldFinish(); } catch (e) {} }
@@ -9159,22 +9427,55 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
   }
 
   // ====== 原版弹窗/下拉守卫：看過下拉、存入清單模态等原生浮层打开时，
-  // 隐藏 EMBY 固定层并提升原生浮层层级，避免被遮挡（事件驱动，零轮询空转） ======
+  // 隐藏 EMBY 固定层并提升原生浮层层级，避免被遮挡（事件驱动 + rAF 节流 + 突变过滤） ======
   let nativeOverlayGuardHandler = null;
   let nativeOverlayObserver = null;
+  let nativeOverlayRafId = 0;
   const NATIVE_OVERLAY_SEL = '.modal.is-active, .dropdown.is-active';
+  function hasNativeOverlayMutation(mutations) {
+    if (document.documentElement.classList.contains('emby-native-overlay-open')) return true;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (m.type === 'attributes') {
+        const t = m.target;
+        if (t && t.nodeType === 1 && t.classList && (t.classList.contains('modal') || t.classList.contains('dropdown'))) return true;
+        continue;
+      }
+      if (m.type === 'childList') {
+        const lists = [m.addedNodes, m.removedNodes];
+        for (let li = 0; li < lists.length; li++) {
+          const nodes = lists[li];
+          for (let j = 0; j < nodes.length; j++) {
+            const n = nodes[j];
+            if (!n || n.nodeType !== 1) continue;
+            if (n.classList && (n.classList.contains('modal') || n.classList.contains('dropdown'))) return true;
+            if (n.firstElementChild && n.querySelector && n.querySelector('.modal.is-active, .dropdown.is-active')) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
   function syncNativeOverlayGuard() {
     const open = !!document.querySelector(NATIVE_OVERLAY_SEL);
     document.documentElement.classList.toggle('emby-native-overlay-open', open);
   }
   function setupNativeOverlayGuard() {
     if (nativeOverlayGuardHandler) return;
-    nativeOverlayGuardHandler = function () { syncNativeOverlayGuard(); };
+    nativeOverlayGuardHandler = function (mutations) {
+      if (mutations && mutations.length && !hasNativeOverlayMutation(mutations)) return;
+      if (nativeOverlayRafId) return;
+      nativeOverlayRafId = requestAnimationFrame(function () {
+        nativeOverlayRafId = 0;
+        syncNativeOverlayGuard();
+      });
+    };
     nativeOverlayObserver = new MutationObserver(nativeOverlayGuardHandler);
     nativeOverlayObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
     syncNativeOverlayGuard();
   }
   function teardownNativeOverlayGuard() {
+    if (nativeOverlayRafId) { cancelAnimationFrame(nativeOverlayRafId); nativeOverlayRafId = 0; }
     if (nativeOverlayObserver) { nativeOverlayObserver.disconnect(); nativeOverlayObserver = null; }
     nativeOverlayGuardHandler = null;
     document.documentElement.classList.remove('emby-native-overlay-open');
@@ -10006,16 +10307,23 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return compareReviewsByTime(a, b);
     }
 
+    function fnv1a32Hash(str) {
+      let h = 0x811c9dc5;
+      const s = String(str || '');
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+      }
+      return (h >>> 0).toString(36);
+    }
+
     function parseReviewsFromDoc(doc) {
       const items = doc ? doc.querySelectorAll('.review-items .review-item:not(.more), .review-item:not(.more)') : [];
       const rows = [];
       const seenIds = new Set();
-      items.forEach(function (el, idx) {
+      items.forEach(function (el) {
         const rawId = el.getAttribute('id') || el.getAttribute('data-id') || '';
         const idMatch = rawId.match(/(\d+)/);
-        const id = idMatch ? idMatch[1] : ('web_' + idx + '_' + ((el.textContent || '').slice(0, 24).length));
-        if (seenIds.has(id)) return;
-        seenIds.add(id);
 
         const titleEl = el.querySelector('.review-title');
         let username = '用户';
@@ -10062,6 +10370,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           }
         }
         if (!content) return;
+        const id = idMatch ? idMatch[1] : ('web_' + fnv1a32Hash(username + '|' + createdAt + '|' + content));
+        if (seenIds.has(id)) return;
+        seenIds.add(id);
         rows.push({
           id: id,
           num_id: idMatch ? (parseInt(idMatch[1], 10) || 0) : 0,
@@ -10123,28 +10434,65 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return bucket;
     }
 
-    async function fetchWebReviewPage(baseUrl, page) {
+    function sleepWithSignal(ms, signal) {
+      return new Promise(function (resolve, reject) {
+        if (signal && signal.aborted) {
+          const ae = new Error('已取消短评扫描');
+          ae.name = 'AbortError';
+          reject(ae);
+          return;
+        }
+        const tid = setTimeout(function () {
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = signal ? function () {
+          clearTimeout(tid);
+          const ae = new Error('已取消短评扫描');
+          ae.name = 'AbortError';
+          reject(ae);
+        } : null;
+        if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+
+    async function fetchWebReviewPage(baseUrl, page, signal) {
       const sep = baseUrl.indexOf('?') >= 0 ? '&' : '?';
       const url = page > 1 ? (baseUrl + sep + 'page=' + page) : baseUrl;
-      const resp = await fetch(url, {
-        method: 'GET',
-        credentials: 'include',
-        headers: { 'Accept': 'text/html,application/xhtml+xml,*/*', 'X-Requested-With': 'XMLHttpRequest' }
-      });
-      const finalUrl = String(resp.url || '');
-      if (/\/login(?:\?|$)/i.test(finalUrl)) {
-        throw new Error('请先登录当前 JAVDB 站点后查看短评');
+      const attemptOnce = async function () {
+        const fetchOpts = {
+          method: 'GET',
+          credentials: 'include',
+          headers: { 'Accept': 'text/html,application/xhtml+xml,*/*', 'X-Requested-With': 'XMLHttpRequest' }
+        };
+        if (signal) fetchOpts.signal = signal;
+        const resp = await fetch(url, fetchOpts);
+        const finalUrl = String(resp.url || '');
+        if (/\/login(?:\?|$)/i.test(finalUrl)) {
+          throw new Error('请先登录当前 JAVDB 站点后查看短评');
+        }
+        if (!resp.ok) {
+          const err = new Error('网页短评接口返回 HTTP ' + resp.status);
+          err.status = resp.status;
+          throw err;
+        }
+        const html = await resp.text();
+        if (/短評請[\s\S]{0,40}登入[\s\S]{0,20}後查看|href="\/login"[^>]*>登入/.test(html) && !/class="review-item/i.test(html)) {
+          throw new Error('请先登录当前 JAVDB 站点后查看短评');
+        }
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        return parseReviewsFromDoc(doc);
+      };
+      try {
+        return await attemptOnce();
+      } catch (err) {
+        if ((err && err.name === 'AbortError') || (signal && signal.aborted)) throw err;
+        if (err && (err.status === 429 || err.status === 503)) {
+          await sleepWithSignal(800, signal);
+          return await attemptOnce();
+        }
+        throw err;
       }
-      if (!resp.ok) {
-        throw new Error('网页短评接口返回 HTTP ' + resp.status);
-      }
-      const html = await resp.text();
-      if (/短評請[\s\S]{0,40}登入[\s\S]{0,20}後查看|href="\/login"[^>]*>登入/.test(html) && !/class="review-item/i.test(html)) {
-        throw new Error('请先登录当前 JAVDB 站点后查看短评');
-      }
-      const doc = new DOMParser().parseFromString(html, 'text/html');
-      const rows = parseReviewsFromDoc(doc);
-      return rows;
     }
 
     function appendBucketRows(bucket, rows) {
@@ -10160,48 +10508,150 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return added;
     }
 
-    // 并发拉取网页短评至目标页数（用于真·按最新时间排序 & 短评内 LTX 磁力雷达）
+    // 并发拉取网页短评至目标页数（共享 in-flight 订阅池，彻底杜绝 onProgress 绕过去重引发 429）
     async function fetchAllWebReviews(slug, opts) {
       const o = opts || {};
       const maxPages = Math.max(1, Math.min(40, parseInt(o.maxPages, 10) || 15));
-      const concurrency = Math.max(1, Math.min(5, parseInt(o.concurrency, 10) || 4));
+      const concurrency = Math.max(1, Math.min(4, parseInt(o.concurrency, 10) || 2));
       const force = !!o.forceRefresh;
       const onProgress = typeof o.onProgress === 'function' ? o.onProgress : null;
+      const onPage = typeof o.onPage === 'function' ? o.onPage : null;
+      const signal = o.signal || null;
       const key = String(slug || '');
       if (!key) return [];
 
-      const inflightKey = key + ':' + maxPages + (force ? ':f' : '');
-      if (!onProgress && __webReviewInflight.has(inflightKey)) {
-        return __webReviewInflight.get(inflightKey);
+      const inflightKey = force ? (key + ':f') : key;
+      let entry = __webReviewInflight.get(inflightKey);
+      if (entry) {
+        // 复用同一组在途请求：广播进度与单页流式回调，并允许提升目标页数上限
+        if (maxPages > entry.maxPages) entry.maxPages = maxPages;
+        if (onProgress) entry.listeners.add(onProgress);
+        if (onPage) entry.pageListeners.add(onPage);
+        entry.subscribers++;
+        if (entry.bucket && entry.bucket.pagesFetched > 0 && onProgress) {
+          try { onProgress(entry.bucket.pagesFetched, entry.bucket.items.length, entry.bucket.hasMore); } catch (e) {}
+        }
+        const detach = function () {
+          if (onProgress) entry.listeners.delete(onProgress);
+          if (onPage) entry.pageListeners.delete(onPage);
+        };
+        let onExtAbort = null;
+        if (signal) {
+          if (signal.aborted) {
+            detach();
+            entry.subscribers = Math.max(0, entry.subscribers - 1);
+            if (entry.subscribers === 0) entry.abortCtrl.abort();
+            const partial = (entry.bucket ? entry.bucket.items.slice() : []);
+            partial._hasMore = entry.bucket ? entry.bucket.hasMore : true;
+            partial._pagesFetched = entry.bucket ? entry.bucket.pagesFetched : 0;
+            partial._totalFetched = partial.length;
+            partial._partial = true;
+            partial._aborted = true;
+            return partial;
+          }
+          onExtAbort = function () {
+            detach();
+            entry.subscribers = Math.max(0, entry.subscribers - 1);
+            if (entry.subscribers === 0) entry.abortCtrl.abort();
+          };
+          signal.addEventListener('abort', onExtAbort, { once: true });
+        }
+        return entry.promise.finally(function () {
+          detach();
+          if (signal && onExtAbort) signal.removeEventListener('abort', onExtAbort);
+        });
+      }
+
+      const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      entry = {
+        promise: null,
+        listeners: new Set(),
+        pageListeners: new Set(),
+        abortCtrl: abortCtrl || { signal: null, abort: function () {} },
+        maxPages: maxPages,
+        bucket: null,
+        subscribers: 1
+      };
+      if (onProgress) entry.listeners.add(onProgress);
+      if (onPage) entry.pageListeners.add(onPage);
+
+      const emitProgress = function (pagesDone, totalItems, hasMore) {
+        entry.listeners.forEach(function (fn) {
+          try { fn(pagesDone, totalItems, hasMore); } catch (e) {}
+        });
+      };
+      const emitPage = function (pageRows, pageNum) {
+        entry.pageListeners.forEach(function (fn) {
+          try { fn(pageRows, pageNum); } catch (e) {}
+        });
+      };
+
+      let onPrimaryAbort = null;
+      if (signal) {
+        onPrimaryAbort = function () {
+          if (onProgress) entry.listeners.delete(onProgress);
+          if (onPage) entry.pageListeners.delete(onPage);
+          entry.subscribers = Math.max(0, entry.subscribers - 1);
+          if (entry.subscribers === 0) entry.abortCtrl.abort();
+        };
+        if (signal.aborted) {
+          onPrimaryAbort();
+        } else {
+          signal.addEventListener('abort', onPrimaryAbort, { once: true });
+        }
       }
 
       const task = (async function () {
         const bucket = ensureReviewBucket(key, force);
-        if (!bucket.hasMore || bucket.pagesFetched >= maxPages) {
+        entry.bucket = bucket;
+        let partial = false;
+        let failedAtPage = 0;
+        let errorMessage = '';
+        let aborted = false;
+
+        if (!bucket.hasMore || bucket.pagesFetched >= entry.maxPages) {
           const doneArr = bucket.items.slice();
           doneArr._hasMore = bucket.hasMore;
           doneArr._pagesFetched = bucket.pagesFetched;
           doneArr._totalFetched = bucket.items.length;
+          doneArr._partial = false;
           return doneArr;
         }
 
+        const innerSignal = entry.abortCtrl ? entry.abortCtrl.signal : null;
         // 第 1 页优先探测，若无下一页直接结束，不产生多余并发请求
         if (bucket.pagesFetched === 0) {
-          const p1 = await fetchWebReviewPage(bucket.baseUrl, 1);
+          if (innerSignal && innerSignal.aborted) {
+            const abortArr = bucket.items.slice();
+            abortArr._hasMore = bucket.hasMore;
+            abortArr._pagesFetched = bucket.pagesFetched;
+            abortArr._totalFetched = bucket.items.length;
+            abortArr._partial = true;
+            abortArr._aborted = true;
+            return abortArr;
+          }
+          const p1 = await fetchWebReviewPage(bucket.baseUrl, 1, innerSignal);
           bucket.pagesFetched = 1;
           appendBucketRows(bucket, p1);
           bucket.hasMore = !!p1._hasMore && p1.length > 0;
-          if (onProgress) { try { onProgress(bucket.pagesFetched, bucket.items.length, bucket.hasMore); } catch (e) {} }
+          emitPage(p1, 1);
+          emitProgress(bucket.pagesFetched, bucket.items.length, bucket.hasMore);
         }
 
-        while (bucket.hasMore && bucket.pagesFetched < maxPages) {
+        while (bucket.hasMore && bucket.pagesFetched < entry.maxPages) {
+          if (innerSignal && innerSignal.aborted) {
+            aborted = true;
+            partial = true;
+            failedAtPage = bucket.pagesFetched + 1;
+            break;
+          }
           const startPage = bucket.pagesFetched + 1;
-          const endPage = Math.min(maxPages, startPage + concurrency - 1);
+          const endPage = Math.min(entry.maxPages, startPage + concurrency - 1);
           const pageNums = [];
           for (let p = startPage; p <= endPage; p++) pageNums.push(p);
 
           const batchResults = await Promise.all(pageNums.map(function (p) {
-            return fetchWebReviewPage(bucket.baseUrl, p)
+            return fetchWebReviewPage(bucket.baseUrl, p, innerSignal)
               .then(function (rows) { return { page: p, rows: rows, err: null }; })
               .catch(function (err) { return { page: p, rows: [], err: err }; });
           }));
@@ -10210,19 +10660,27 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           for (let i = 0; i < batchResults.length; i++) {
             const res = batchResults[i];
             if (res.err) {
-              // 若后续页偶发失败，保留前面已拉到的数据，允许稍后重试
+              // 保留前面连续已成功拉取的页，显式标记部分失败/中止，严禁静默当成无资源
+              if ((res.err && res.err.name === 'AbortError') || (innerSignal && innerSignal.aborted)) {
+                aborted = true;
+              } else {
+                errorMessage = String(res.err && res.err.message || '网络错误');
+              }
+              partial = true;
+              failedAtPage = res.page;
               stopAfterBatch = true;
               break;
             }
             bucket.pagesFetched = res.page;
             const added = appendBucketRows(bucket, res.rows);
+            emitPage(res.rows, res.page);
             if (!res.rows.length || !res.rows._hasMore || added === 0) {
               bucket.hasMore = false;
               stopAfterBatch = true;
               break;
             }
           }
-          if (onProgress) { try { onProgress(bucket.pagesFetched, bucket.items.length, bucket.hasMore); } catch (e) {} }
+          emitProgress(bucket.pagesFetched, bucket.items.length, bucket.hasMore);
           if (stopAfterBatch) break;
         }
 
@@ -10230,13 +10688,19 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         out._hasMore = bucket.hasMore;
         out._pagesFetched = bucket.pagesFetched;
         out._totalFetched = bucket.items.length;
+        out._partial = partial;
+        if (failedAtPage) out._failedAtPage = failedAtPage;
+        if (errorMessage) out._errorMessage = errorMessage;
+        if (aborted) out._aborted = true;
         return out;
       })();
 
-      if (!onProgress) {
-        __webReviewInflight.set(inflightKey, task);
-        task.finally(function () { __webReviewInflight.delete(inflightKey); });
-      }
+      entry.promise = task;
+      __webReviewInflight.set(inflightKey, entry);
+      task.finally(function () {
+        if (signal && onPrimaryAbort) signal.removeEventListener('abort', onPrimaryAbort);
+        if (__webReviewInflight.get(inflightKey) === entry) __webReviewInflight.delete(inflightKey);
+      });
       return task;
     }
 
@@ -10265,7 +10729,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const all = await fetchAllWebReviews(key, {
           maxPages: targetMaxPages,
           forceRefresh: !!o.forceRefresh,
-          onProgress: o.onProgress
+          onProgress: o.onProgress,
+          signal: o.signal
         });
         const sorted = all.slice().sort(compareReviewsByTime);
         const start = (page - 1) * limit;
@@ -10273,7 +10738,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         slice._hasMore = (start + limit) < sorted.length || !!all._hasMore;
         slice._totalFetched = sorted.length;
         slice._pagesFetched = all._pagesFetched || 1;
-        slice._partial = !!all._hasMore;
+        slice._partial = !!all._hasMore || !!all._partial;
+        if (all._failedAtPage) slice._failedAtPage = all._failedAtPage;
+        if (all._errorMessage) slice._errorMessage = all._errorMessage;
         return slice;
       }
 
@@ -10368,9 +10835,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         };
         const onAbort = function () {
           try { if (request && request.abort) request.abort(); } catch (e) {}
-          finish(reject, new Error('aborted'));
+          finish(reject, __embyNetMakeAbortError ? __embyNetMakeAbortError() : new Error('aborted'));
         };
-        if (signal && signal.aborted) { finish(reject, new Error('aborted')); return; }
+        if (signal && signal.aborted) { finish(reject, __embyNetMakeAbortError ? __embyNetMakeAbortError() : new Error('aborted')); return; }
 
         if (typeof GM_xmlhttpRequest !== 'undefined') {
           try {
@@ -10380,6 +10847,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
               headers: headers,
               data: data,
               timeout: timeout,
+              bypassCache: options.bypassCache === true,
               onload: function (res) {
                 if (res.status >= 200 && res.status < 300) {
                   finish(resolve, res.responseText);
@@ -10409,10 +10877,38 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
   const gmHttp = {
     request: function (options) {
       const opts = options || {};
-      const dedupeKey = __buildNetDedupeKey(opts);
-      const run = function () { return netTimeoutRace(gmHttpRawRequest(opts), opts.timeout || 15000); };
+      const dedupeKey = opts.bypassCache ? null : __buildNetDedupeKey(opts);
+      const timeoutMs = opts.timeout || 15000;
+      const run = function () {
+        const innerCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+        const outerSignal = opts.signal || null;
+        let onOuterAbort = null;
+        if (innerCtrl && outerSignal) {
+          if (outerSignal.aborted) { try { innerCtrl.abort(); } catch (e) {} }
+          else {
+            onOuterAbort = function () { try { innerCtrl.abort(); } catch (e) {} };
+            try { outerSignal.addEventListener('abort', onOuterAbort, { once: true }); } catch (e) {}
+          }
+        }
+        const reqOpts = innerCtrl ? Object.assign({}, opts, { signal: innerCtrl.signal }) : opts;
+        return netTimeoutRace(gmHttpRawRequest(reqOpts), timeoutMs, function () {
+          if (innerCtrl) innerCtrl.abort();
+        }).finally(function () {
+          if (outerSignal && onOuterAbort) {
+            try { outerSignal.removeEventListener('abort', onOuterAbort); } catch (e) {}
+          }
+        });
+      };
       try {
-        if (typeof embyNetRun === 'function') return embyNetRun(dedupeKey, run);
+        if (typeof embyNetRun === 'function') {
+          return embyNetRun(dedupeKey, run, {
+            url: opts.url,
+            bucket: opts.bucket,
+            priority: opts.priority,
+            signal: opts.signal,
+            pauseWhenHidden: opts.pauseWhenHidden
+          });
+        }
       } catch (e) {}
       return run();
     },
@@ -13320,9 +13816,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return curCount;
     }
 
-    // 后台静默同步（每 24 小时至多 1 次）
+    // 后台静默同步（每 24 小时至多 1 次；后台标签页自动避让）
     async function autoSync() {
       try {
+        if (typeof document !== 'undefined' && document.hidden) return;
         const last = parseInt(localStorage.getItem(LAST_SYNC_KEY) || '0', 10);
         const now = Date.now();
         if (now - last < 24 * 3600 * 1000) return;
@@ -13622,7 +14119,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           img.style.display = '';
           const pAva = img.closest('.ava, .efav-actor-ava-wrap');
           if (pAva) {
-            pAva.style.backgroundImage = 'url(\'' + encodeURI(gfUrl).replace(/['"()]/g, '') + '\')';
+            pAva.style.backgroundImage = 'url(\'' + safeCssUrl(gfUrl) + '\')';
           }
           if (img.nextElementSibling && img.nextElementSibling.classList.contains('efav-actor-ava-fallback')) {
             img.nextElementSibling.style.display = 'none';
@@ -13637,7 +14134,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         img.style.display = '';
         const pAva = img.closest('.ava, .efav-actor-ava-wrap');
         if (pAva) {
-          pAva.style.backgroundImage = 'url(\'' + encodeURI(offAva).replace(/['"()]/g, '') + '\')';
+          pAva.style.backgroundImage = 'url(\'' + safeCssUrl(offAva) + '\')';
         }
         if (img.nextElementSibling && img.nextElementSibling.classList.contains('efav-actor-ava-fallback')) {
           img.nextElementSibling.style.display = 'none';
@@ -17840,8 +18337,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       };
       return done;
     }
-    // 当前正在执行的 fetch 的中断句柄（stop() 取消时主动 reject，让挂起的请求立即感知取消）
-    let pendingFetchAbort = null;
+    // 当前正在执行的全部并发 fetch 中断句柄集合（stop() 取消时立即中止全部在途请求，防止单变量覆盖）
+    const pendingFetchAborts = new Set();
     async function throttledFetch(url) {
       // 超时保护：javdb/Cloudflare 对 fetch 偶发挂起（实测 30s+ 不返回），
       // 取消/暂停若等它自然返回会「点了没反应」；12s 超时 + 用户取消时立即中断
@@ -17851,7 +18348,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       try {
         guard = new Promise(function (_, reject) {
           myReject = reject;
-          pendingFetchAbort = reject; // 注册当前请求的中断句柄（stop 时立即 reject）
+          pendingFetchAborts.add(reject);
           timeoutId = setTimeout(function () {
             if (queue.abort) reject(new Error('ABORT'));
             else reject(new Error('FETCH_TIMEOUT'));
@@ -17876,8 +18373,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return await Promise.race([run, guard]);
       } finally {
         if (timeoutId) clearTimeout(timeoutId);
-        // 仅清理自己的句柄（并发 worker 各注册自己的，防串台）
-        if (pendingFetchAbort === myReject) pendingFetchAbort = null;
+        if (myReject) pendingFetchAborts.delete(myReject);
       }
     }
     // 统一错误转用户可读消息
@@ -18520,11 +19016,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     function stop() {
       queue.abort = true; queue.paused = false;
       if (queue.resumeFn) queue.resumeFn();
-      // 立即中断当前挂起的 fetch（否则要等 12s 超时，用户感知为「取消没反应」）
-      if (pendingFetchAbort) {
-        const r = pendingFetchAbort;
-        pendingFetchAbort = null;
-        try { r(new Error('ABORT')); } catch (e) {}
+      // 立即中断全部挂起的并发 fetch（否则要等 12s 超时，用户感知为「取消没反应」）
+      if (pendingFetchAborts.size) {
+        const list = Array.from(pendingFetchAborts);
+        pendingFetchAborts.clear();
+        list.forEach(function (r) { try { r(new Error('ABORT')); } catch (e) {} });
       }
     }
     // 识别演员性别：遍历所有作品里的演员 slug，逐个访问 /actors/{slug}，
@@ -24968,11 +25464,18 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             r115.textContent = label;
             r115.classList.toggle('is-ok', !!ok);
           };
-          const p = FUSION.push115(rawLink);
+          const p = FUSION.push115(rawLink, {
+            onRetry: function (attempt, max) {
+              if (r115.isConnected) r115.textContent = '重试 ' + attempt + '/' + max + '…';
+            }
+          });
           if (p && typeof p.then === 'function') {
             p.then(function (res) {
-              reset(res && res.ok ? '已推送' : '重试推送', res && res.ok);
-              if (res && res.ok && typeof FUSION.query115Status === 'function') {
+              const tShort = (res && res.timing && res.timing.tTotal) ? (' ' + res.timing.tTotal + 'ms') : '';
+              reset(res && res.ok ? ('已推送' + tShort) : '重试推送', res && res.ok);
+              const autoArchOn = Boolean(FUSION.pan115 && FUSION.pan115.conf && FUSION.pan115.conf().autoSilentArchive);
+              // 已开启静默归档时由统一任务轮询器接管，避免 1.8s 后再额外发重复 task_lists 查询
+              if (res && res.ok && !autoArchOn && typeof FUSION.query115Status === 'function') {
                 setTimeout(function () {
                   FUSION.query115Status(rawLink).then(function (st) {
                     if (st && r115.isConnected) { r115.textContent = '已推送 · ' + st; r115.classList.add('is-ok'); }
@@ -25984,6 +26487,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         } else {
           ch.classList.add('emby-hide-original');
         }
+        try {
+          const hiddenVideos = ch.querySelectorAll('video');
+          if (hiddenVideos.length && typeof FUSION !== 'undefined' && FUSION && typeof FUSION.teardownVideo === 'function') {
+            hiddenVideos.forEach(function (v) { FUSION.teardownVideo(v); });
+          }
+        } catch (e) {}
       }
     });
     hideSection('還出演過');
@@ -26019,10 +26528,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     // 异步加载标题翻译
     syncDetailTranslation();
 
-    // 异步预热女优数据并标注已收藏女优红心角标（平时保持纯净，悬停展示方案1一体化卡片）
+    // 异步预热女优数据并标注已收藏女优红心角标（autoSync 已收敛到 init() 单入口，消除重复调用）
     if (actors && actors.length) {
       FavoriteActressManager.markBadges(dr);
-      FavoriteActressManager.autoSync();
       if (isPluginEnabled('actressInfo')) {
         (async function () {
           for (const act of actors) {
@@ -26185,7 +26693,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '.emby-row .item{width:var(--e-rel-w,196px);}',
       '.emby-row .video-title{font-size:12.5px!important;line-height:1.45!important;color:rgba(255,255,255,.88)!important;}',
       '.emby-row .video-number{font-size:11.5px!important;color:rgba(255,255,255,.6)!important;}',
-      /* ===== 短评增强 / 概览下方区块 / LTX 磁力汇总（v7.440） ===== */
+      /* ===== 短评增强 / 概览下方区块 / LTX 磁力汇总（v7.450） ===== */
       '.emby-dtab[hidden],.emby-anchor a[hidden]{display:none!important;}',
       '#jf-inline-sections{margin-top:1.6em;display:flex;flex-direction:column;gap:1.4em;}',
       '.jf-review-sec,.jf-inline-magnet{background:rgba(17,20,26,.9);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:14px 18px;box-shadow:0 8px 26px rgba(0,0,0,.28);}',
@@ -26231,11 +26739,25 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       /* ===== LTX 磁力双源汇总卡片（磁力面板 + 短评去重合并） ===== */
       '.jf-ltx-hub{margin:0 0 14px;padding:12px 15px;border-radius:12px;background:linear-gradient(135deg,rgba(244,63,94,.13),rgba(225,29,72,.05));border:1px solid rgba(244,63,94,.36);}',
       '.jf-ltx-hub-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
-      '.jf-ltx-hub-title{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;font-weight:750;color:#ffe4e8;}',
+      '.jf-ltx-hub-title{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;font-weight:750;color:#ffe4e8;flex-wrap:wrap;}',
       '.jf-ltx-hub-sub{font-size:12px;color:rgba(255,255,255,.65);font-weight:500;}',
-      '.jf-ltx-hub-scan{border:1px solid rgba(244,63,94,.48);background:rgba(244,63,94,.16);color:#ffd5dc;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,color .15s;}',
+      '.jf-ltx-hub-head-btns{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-scan,.jf-ltx-hub-tool{border:1px solid rgba(244,63,94,.48);background:rgba(244,63,94,.16);color:#ffd5dc;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,color .15s;}',
+      '.jf-ltx-hub-tool{border-color:rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:#e2e8f0;padding:3px 10px;font-size:11.5px;}',
       '.jf-ltx-hub-scan:hover{background:#e11d48;color:#fff;border-color:#e11d48;}',
-      '.jf-ltx-hub-scan:disabled{opacity:.65;cursor:wait;}',
+      '.jf-ltx-hub-tool:hover{background:rgba(255,255,255,.18);color:#fff;}',
+      '.jf-ltx-hub-scan:disabled,.jf-ltx-hub-tool:disabled{opacity:.65;cursor:wait;}',
+      '.jf-ltx-hub-stop{border-color:rgba(251,191,36,.5);background:rgba(245,158,11,.18);color:#fde68a;}',
+      '.jf-ltx-hub-stop:hover{background:#d97706;color:#fff;border-color:#d97706;}',
+      '.jf-ltx-hub-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;}',
+      '.jf-ltx-hub-warn{margin-top:8px;padding:6px 10px;border-radius:8px;font-size:12px;color:#fde68a;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.36);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-check{display:inline-flex;align-items:center;border:1px solid rgba(56,189,248,.46);background:rgba(56,189,248,.12);color:#7dd3fc;border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer;white-space:nowrap;}',
+      '.jf-ltx-hub-check:hover{background:rgba(56,189,248,.26);color:#fff;}',
+      '.jf-ltx-other-sec{margin-top:10px;border-top:1px dashed rgba(255,255,255,.16);padding-top:8px;}',
+      '.jf-ltx-other-toggle{border:none;background:none;color:rgba(255,255,255,.78);font-size:12px;font-weight:600;cursor:pointer;padding:2px 0;display:inline-flex;align-items:center;gap:5px;}',
+      '.jf-ltx-other-toggle:hover{color:#fff;}',
+      '.jf-ltx-other-list{display:flex;flex-direction:column;gap:7px;margin-top:8px;}',
+      '.jf-ltx-other-list[hidden]{display:none!important;}',
       '.jf-ltx-hub-list{display:flex;flex-direction:column;gap:8px;margin-top:10px;}',
       '.jf-ltx-hub-empty{font-size:12.5px;color:rgba(255,255,255,.64);margin-top:8px;}',
       '.jf-ltx-hub-item{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:9px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.1);}',
@@ -26306,6 +26828,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       'html.emby-skin.emby-light .jf-ltx-hub-sub,html.emby-skin.emby-light .jf-ltx-hub-empty{color:#6e6e73!important;}',
       'html.emby-skin.emby-light .jf-ltx-hub-scan{background:rgba(225,29,72,.09)!important;border-color:rgba(225,29,72,.38)!important;color:#be123c!important;}',
       'html.emby-skin.emby-light .jf-ltx-hub-scan:hover{background:#e11d48!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-tool{background:rgba(0,0,0,.055)!important;border-color:rgba(0,0,0,.14)!important;color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-tool:hover{background:rgba(0,0,0,.12)!important;color:#000!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-warn{color:#92400e!important;background:rgba(245,158,11,.12)!important;border-color:rgba(217,119,6,.36)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-check{background:rgba(2,132,199,.1)!important;border-color:rgba(2,132,199,.34)!important;color:#0369a1!important;}',
+      'html.emby-skin.emby-light .jf-ltx-other-sec{border-top-color:rgba(0,0,0,.12)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-other-toggle{color:#3a3a3c!important;}',
       'html.emby-skin.emby-light .jf-ltx-hub-item{background:rgba(255,255,255,.88)!important;border-color:rgba(0,0,0,.09)!important;}',
       'html.emby-skin.emby-light .jf-ltx-hub-name{color:#005ec4!important;}',
       'html.emby-skin.emby-light .jf-ltx-src{background:rgba(0,0,0,.06)!important;color:#3a3a3c!important;}',
@@ -26390,6 +26918,19 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     // 以未换肤的原始样式露在页面底部
     if (nativeCol) panes.magnet.appendChild(nativeCol);
 
+    // 一次性流程迁移（v7.450）：将老用户持久化的 jf_inline_review=true 迁回独立「短评」页签
+    if (!GM_getValue('jf_detail_flow_migrated_v745', false)) {
+      if (GM_getValue('jf_inline_review', false) === true) {
+        GM_setValue('jf_inline_review', false);
+        try {
+          if (typeof showToast === 'function') {
+            showToast('已将短评移回独立「短评」页签；磁力面板已支持直接扫描短评 LTX（如需恢复可在设置→界面调整）');
+          }
+        } catch (e) {}
+      }
+      GM_setValue('jf_detail_flow_migrated_v745', true);
+    }
+
     // 「放在概览下方」的短评 / 磁力区块（设置里分别开关）
     const inlineReview = !!GM_getValue('jf_inline_review', false);
     const inlineMagnet = !!GM_getValue('jf_inline_magnet', false);
@@ -26398,8 +26939,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     panes.overview.appendChild(inlineHost);
     let inlineReviewSec = null;
     let inlineMagnetSec = null;
-    const tabReviewSec = buildReviewSection({ inline: false });
-    panes.review.insertBefore(tabReviewSec, panes.review.firstChild);
+    let tabReviewSec = null;
+    if (!inlineReview) {
+      tabReviewSec = buildReviewSection({ inline: false });
+      panes.review.insertBefore(tabReviewSec, panes.review.firstChild);
+    }
     const ltxHubSec = buildLtxMagnetHub(bar);
     if (!inlineMagnet) {
       panes.magnet.insertBefore(ltxHubSec, panes.magnet.firstChild);
@@ -26420,7 +26964,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       magBody.appendChild(ltxHubSec);
       const magEl = document.getElementById('magnets');
       if (magEl) {
-        if (!magnetsHome) magnetsHome = { parent: magEl.parentNode, next: magEl.nextSibling };
+        if (!magnetsHome || !magnetsHome.parent || !magnetsHome.parent.isConnected || magnetsHome.parent !== magEl.parentNode) {
+          magnetsHome = { parent: magEl.parentNode, next: magEl.nextSibling };
+        }
         magBody.appendChild(magEl);
       }
       const magToggle = inlineMagnetSec.querySelector('.jf-review-expand');
@@ -26430,7 +26976,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         magBody.hidden = !show;
         magToggle.textContent = show ? '收起' : '展开';
         magToggle.setAttribute('aria-expanded', show ? 'true' : 'false');
-        if (show) ensureAggLoaded();
+        try { GM_setValue('jf_inline_magnet_expanded', show); } catch (err) {}
+        if (show && ltxHubSec && typeof ltxHubSec._onEnterMagnetTab === 'function') {
+          try { ltxHubSec._onEnterMagnetTab(); } catch (err) {}
+        }
       });
     }
     if (inlineReview) {
@@ -26439,7 +26988,6 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
 
     const aggPane = panes.agg;
-    const magHome = document.getElementById('magnets-content');
     let magPanel = document.getElementById('jf-magnet-panel');
 
     // 磁力 / 短评 / 相关清单共用同一个 movie-tab 组件：切到哪个页签就把它挂到哪个页签。
@@ -26479,8 +27027,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
 
     function switchTab(key, opts) {
       opts = opts || {};
-      // 被「放到概览下方」的页签不再参与切换，避免隐藏页签被深链接/锚点重新激活
-      if ((key === 'review' && inlineReview) || ((key === 'magnet' || key === 'agg') && inlineMagnet)) key = 'overview';
+      // 被「放到概览下方」的页签不再参与切换，但「磁力聚合 (agg)」始终保持独立懒加载
+      if ((key === 'review' && inlineReview) || (key === 'magnet' && inlineMagnet)) key = 'overview';
       DETAIL_TAB_DEFS.forEach(function (def) {
         const on = def.key === key;
         const pane = panes[def.key];
@@ -26495,14 +27043,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       else hero.style.setProperty('display', 'none', 'important');
       // 原生组件挂到当前页签后再驱动原生子页签
       if (NATIVE_PANE_KEYS[key]) mountNative(key);
-      // 磁力聚合：当独立的「磁力聚合」页签启用时，固定留在 aggPane，避免挤占「磁力」原生列表首屏空间
+      // 磁力聚合：独立保留在 aggPane，仅切入 agg 时才按需加载 5 源站外聚合
       if (key === 'agg') {
         magPanel = document.getElementById('jf-magnet-panel');
         if (magPanel && magPanel.parentNode !== aggPane) aggPane.appendChild(magPanel);
         ensureAggLoaded();
-      } else if (inlineMagnet && magPanel && magPanel.parentNode === aggPane) {
-        const back = magHome || panes.magnet;
-        if (back) back.insertBefore(magPanel, back.firstChild);
       }
       // 驱动原生子页签（原生页签条已隐藏，只有这套 Emby 页签在驱动它）
       if (!opts.fromNative) {
@@ -26518,10 +27063,17 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
               setTimeout(function () { tabReviewSec._jfReapply(); }, 600);
             }
           }
-        } else if (key === 'magnet' && nativeCol) {
-          const first = nativeCol.querySelector('.tabs li a');
-          if (first) { try { first.click(); } catch (e) {} }
-          if (ltxHubSec && typeof ltxHubSec._jfRefreshPanel === 'function') {
+        } else if (key === 'magnet') {
+          if (nativeCol) {
+            const first = nativeCol.querySelector('.tabs li:first-child a');
+            const firstLi = first && first.closest ? first.closest('li') : null;
+            if (first && !(firstLi && firstLi.classList.contains('is-active'))) {
+              try { first.click(); } catch (e) {}
+            }
+          }
+          if (ltxHubSec && typeof ltxHubSec._onEnterMagnetTab === 'function') {
+            try { ltxHubSec._onEnterMagnetTab(); } catch (e) {}
+          } else if (ltxHubSec && typeof ltxHubSec._jfRefreshPanel === 'function') {
             setTimeout(function () { ltxHubSec._jfRefreshPanel(); }, 120);
           }
         }
@@ -26663,14 +27215,26 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const a = anchor.querySelector('[data-dtab="' + k + '"]');
       if (a) a.hidden = true;
     };
+    bar._jfOpenReviewFilter = function () {
+      if (inlineReview && inlineReviewSec) {
+        switchTab('overview');
+        if (typeof inlineReviewSec._jfOpenFilterRes === 'function') inlineReviewSec._jfOpenFilterRes();
+        try { inlineReviewSec.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {}
+        return;
+      }
+      switchTab('review');
+      if (tabReviewSec && typeof tabReviewSec._jfOpenFilterRes === 'function') {
+        tabReviewSec._jfOpenFilterRes();
+      }
+    };
     if (inlineReview) hideTabAndAnchor('review');
-    if (inlineMagnet) { hideTabAndAnchor('magnet'); hideTabAndAnchor('agg'); }
+    if (inlineMagnet) hideTabAndAnchor('magnet');
 
     const qsTab = (function () { try { return new URLSearchParams(location.search).get('dtab') || ''; } catch (e) { return ''; } })();
     const hashTab = (location.hash || '').replace('#emby-dtab-', '') || (typeof JF_BOOT_HASH !== 'undefined' ? JF_BOOT_HASH : '');
     let initial = DETAIL_TAB_DEFS.some(function (d) { return d.key === qsTab; }) ? qsTab
       : (DETAIL_TAB_DEFS.some(function (d) { return d.key === hashTab; }) ? hashTab : 'overview');
-    if ((initial === 'review' && inlineReview) || ((initial === 'magnet' || initial === 'agg') && inlineMagnet)) initial = 'overview';
+    if ((initial === 'review' && inlineReview) || (initial === 'magnet' && inlineMagnet)) initial = 'overview';
     switchTab(initial, { noScroll: true });
   }
 
@@ -26733,9 +27297,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return m ? Number(m[1]) : 0;
     } catch (e) { return 0; }
   }
-  // 精准识别 LTX / LXT（兼容常见拼写变体、下划线/中文紧贴，不误伤普通英文单词）
+  // 精准识别 LTX / LXT（兼容常见拼写变体、下划线/中文及画质前后缀紧贴，不误伤普通英文单词）
   function jfIsLtxText(text) {
-    return /(?:^|[^a-z])(?:ltx|lxt)(?:[^a-z]|$)/i.test(String(text || ''));
+    return /(?:^|[^a-z])(?:(?:2160p|1080p|720p|f?hd|uhd|4k|2k|sd|vr)?(?:ltx|lxt)(?:hd|fhd|uhd|c|pro|sub|vr)?)(?:[^a-z]|$)/i.test(String(text || ''));
   }
   // 归一化资源去重键（磁力用 40位/32位 btih；ed2k 用 32位 file hash）
   function jfResourceHashKey(url) {
@@ -26887,7 +27451,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const expanded = inline ? GM_getValue('jf_review_expanded', true) !== false : true;
     let sort = GM_getValue('jf_review_sort', 'recently') === 'hotly' ? 'hotly' : 'recently';
     let filterResOnly = false;
-    let page = 1, loading = false, ended = false, loaded = false;
+    let page = 1, loading = false, ended = false, loaded = false, pendingReloadFilter = false;
     // 页签内：默认按记住的偏好决定是否启用增强排序（默认自动用最新时间排序，用户点「原站」后记住原站模式）
     const preferNative = !inline && GM_getValue('jf_review_native_mode', false) === true;
     let apiMode = inline ? true : !preferNative;
@@ -27031,9 +27595,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         moreBtn.hidden = ended;
         if (!ended) moreBtn.textContent = rows._partial ? '继续抓取并加载更多短评' : '加载更多短评';
         const totalHint = rows._totalFetched ? (rows._totalFetched + ' 条' + (rows._partial ? '+' : '')) : '';
-        setStatus(sort === 'recently'
+        const partialWarn = rows._failedAtPage ? (' · 第 ' + rows._failedAtPage + ' 页抓取受限') : '';
+        setStatus((sort === 'recently'
           ? ('已按最新时间排序' + (totalHint ? ' (' + totalHint + ')' : ''))
-          : ('按点赞热度排序' + (totalHint ? ' (' + totalHint + ')' : '')));
+          : ('按点赞热度排序' + (totalHint ? ' (' + totalHint + ')' : ''))) + partialWarn);
         syncBatch();
       } catch (e) {
         listEl.innerHTML = '<div class="jf-review-error">短评加载失败：' + escapeHtml(e && e.message || '网络错误') +
@@ -27043,6 +27608,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       } finally {
         loading = false;
         moreBtn.disabled = false;
+        if (pendingReloadFilter) {
+          pendingReloadFilter = false;
+          load(true);
+        }
       }
     }
     function switchSort(next) {
@@ -27069,6 +27638,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       body.hidden = !show;
       expandBtn.textContent = show ? '收起' : '展开';
       expandBtn.setAttribute('aria-expanded', show ? 'true' : 'false');
+      try { GM_setValue('jf_review_expanded', show); } catch (err) {}
       if (show && !loaded) load(true);
     });
     if (batchBtn) batchBtn.addEventListener('click', function (e) {
@@ -27120,6 +27690,20 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (!loaded && !loading) load(true);
       }
     };
+    sec._jfOpenFilterRes = function () {
+      filterResOnly = true;
+      if (!inline && !apiMode) enterApi();
+      else {
+        body.hidden = false;
+        if (expandBtn) { expandBtn.textContent = '收起'; expandBtn.setAttribute('aria-expanded', 'true'); }
+        syncSort();
+      }
+      if (loading) {
+        pendingReloadFilter = true;
+        return;
+      }
+      load(true);
+    };
     return sec;
   }
 
@@ -27149,7 +27733,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           const badge = document.createElement('span');
           badge.className = 'jf-mag-ltx-tag';
           badge.textContent = 'LTX';
-          if (tagsWrap === a) badge.style.marginLeft = '6px';
+          if (tagsWrap === a) badge.style.marginRight = '6px';
           tagsWrap.insertBefore(badge, tagsWrap.firstChild);
         }
         const key = jfResourceHashKey(href);
@@ -27290,6 +27874,104 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     return false;
   }
 
+  // 提取短评中不含 LTX 字样但带磁力/ed2k/裸 hash 的其他资源，防止漏看
+  function jfExtractReviewOtherItems(reviews, excludeKeys) {
+    const out = [];
+    const seen = new Set(excludeKeys || []);
+    (reviews || []).forEach(function (r) {
+      const content = String(r && r.content || '');
+      if (!content) return;
+      const isLtxComment = jfIsLtxText(content);
+      const resList = jfExtractReviewResources(content);
+      if (!resList.length) return;
+      const noteClean = content
+        .replace(/ed2k:\/\/\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:\/)?/gi, '')
+        .replace(/magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*/gi, '')
+        .replace(/(?:^|[^a-f0-9])[a-f0-9]{40}(?![a-f0-9])/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      resList.forEach(function (res) {
+        let decodedUrl = res.url;
+        try { decodedUrl = decodeURIComponent(res.url); } catch (e) {}
+        if (isLtxComment || jfIsLtxText(decodedUrl)) return;
+        if (seen.has(res.key)) return;
+        seen.add(res.key);
+        let displayName = '';
+        if (res.type === 'ed2k') {
+          const m = res.url.match(/^ed2k:\/\/\|file\|([^|]+)\|(\d+)\|/i);
+          if (m) {
+            try { displayName = decodeURIComponent(m[1]); } catch (e) { displayName = m[1]; }
+          }
+        } else {
+          const dnM = res.url.match(/[?&]dn=([^&]+)/i);
+          if (dnM) {
+            try { displayName = decodeURIComponent(dnM[1].replace(/\+/g, ' ')); } catch (e) { displayName = dnM[1]; }
+          }
+          if (!displayName) {
+            const hm = res.url.match(/xt=urn:btih:([a-z0-9]+)/i);
+            displayName = '短评磁力 · ' + (hm ? hm[1].slice(0, 12).toUpperCase() : 'MAGNET');
+          }
+        }
+        let edSize = '';
+        if (res.type === 'ed2k') {
+          const sm = res.url.match(/^ed2k:\/\/\|file\|[^|]+\|(\d+)\|/i);
+          if (sm) {
+            const bytes = parseInt(sm[1], 10) || 0;
+            if (bytes > 0) edSize = (bytes / (1024 * 1024 * 1024)).toFixed(2) + 'GB';
+          }
+        }
+        out.push({
+          key: res.key,
+          url: res.url,
+          type: res.type,
+          name: displayName || '短评资源',
+          meta: edSize,
+          date: String(r.created_at || '').slice(0, 10),
+          likes: Number(r.likes_count) || 0,
+          note: noteClean,
+          sources: ['review']
+        });
+      });
+    });
+    return out;
+  }
+
+  const JF_LTX_REV_CACHE_PREFIX = 'jf_ltx_rev_v1:';
+  const JF_LTX_REV_CACHE_IDX = 'jf_ltx_rev_idx_v1';
+  const JF_LTX_REV_CACHE_TTL = 15 * 60 * 1000;
+  const JF_LTX_REV_CACHE_MAX = 60;
+  function jfReadLtxRevCache(slug) {
+    if (!slug) return null;
+    try {
+      const raw = sessionStorage.getItem(JF_LTX_REV_CACHE_PREFIX + slug);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || !obj.ts || (Date.now() - obj.ts) > JF_LTX_REV_CACHE_TTL) {
+        sessionStorage.removeItem(JF_LTX_REV_CACHE_PREFIX + slug);
+        return null;
+      }
+      return obj;
+    } catch (e) { return null; }
+  }
+  function jfWriteLtxRevCache(slug, data) {
+    if (!slug || !data) return;
+    try {
+      const payload = Object.assign({ ts: Date.now(), slug: slug }, data);
+      sessionStorage.setItem(JF_LTX_REV_CACHE_PREFIX + slug, JSON.stringify(payload));
+      let idx = [];
+      try { idx = JSON.parse(sessionStorage.getItem(JF_LTX_REV_CACHE_IDX) || '[]'); } catch (e) { idx = []; }
+      if (!Array.isArray(idx)) idx = [];
+      idx = idx.filter(function (k) { return k !== slug; });
+      idx.push(slug);
+      while (idx.length > JF_LTX_REV_CACHE_MAX) {
+        const oldest = idx.shift();
+        if (oldest) sessionStorage.removeItem(JF_LTX_REV_CACHE_PREFIX + oldest);
+      }
+      sessionStorage.setItem(JF_LTX_REV_CACHE_IDX, JSON.stringify(idx));
+    } catch (e) {}
+  }
+
   function buildLtxMagnetHub(tabBar) {
     const hub = document.createElement('section');
     hub.className = 'jf-ltx-hub';
@@ -27297,17 +27979,55 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     hub.innerHTML =
       '<div class="jf-ltx-hub-head">' +
         '<span class="jf-ltx-hub-title"><span class="jf-ltx-pill">LTX</span> 磁力双源汇总 <span class="jf-ltx-hub-sub"></span></span>' +
-        '<button type="button" class="jf-ltx-hub-scan">扫描短评中的 LTX</button>' +
+        '<span class="jf-ltx-hub-head-btns">' +
+          '<button type="button" class="jf-ltx-hub-tool jf-ltx-hub-stop" hidden>停止</button>' +
+          '<button type="button" class="jf-ltx-hub-scan">扫描短评中的 LTX</button>' +
+        '</span>' +
       '</div>' +
-      '<div class="jf-ltx-hub-list"></div>';
+      '<div class="jf-ltx-hub-warn" hidden><span class="jf-ltx-hub-warn-txt"></span><button type="button" class="jf-ltx-hub-tool jf-ltx-hub-retry">重试</button></div>' +
+      '<div class="jf-ltx-hub-toolbar" hidden>' +
+        '<button type="button" class="jf-ltx-hub-tool" data-act="copy-all">复制全部</button>' +
+        '<button type="button" class="jf-ltx-hub-tool" data-act="push-all">全部推送 115</button>' +
+        '<button type="button" class="jf-ltx-hub-tool" data-act="open-review">查看短评</button>' +
+      '</div>' +
+      '<div class="jf-ltx-hub-list"></div>' +
+      '<div class="jf-ltx-other-sec" hidden>' +
+        '<button type="button" class="jf-ltx-other-toggle" aria-expanded="false">▸ 其他短评磁力 / ed2k（0 条）</button>' +
+        '<div class="jf-ltx-other-list" hidden></div>' +
+      '</div>';
     const subEl = hub.querySelector('.jf-ltx-hub-sub');
     const scanBtn = hub.querySelector('.jf-ltx-hub-scan');
+    const stopBtn = hub.querySelector('.jf-ltx-hub-stop');
+    const warnEl = hub.querySelector('.jf-ltx-hub-warn');
+    const warnTxtEl = hub.querySelector('.jf-ltx-hub-warn-txt');
+    const retryBtn = hub.querySelector('.jf-ltx-hub-retry');
+    const toolbarEl = hub.querySelector('.jf-ltx-hub-toolbar');
+    const copyAllBtn = hub.querySelector('[data-act="copy-all"]');
+    const pushAllBtn = hub.querySelector('[data-act="push-all"]');
+    const openReviewBtn = hub.querySelector('[data-act="open-review"]');
     const listEl = hub.querySelector('.jf-ltx-hub-list');
+    const otherSec = hub.querySelector('.jf-ltx-other-sec');
+    const otherToggle = hub.querySelector('.jf-ltx-other-toggle');
+    const otherListEl = hub.querySelector('.jf-ltx-other-list');
 
+    const slug = jfReviewSlug();
     let panelHits = [];
     let reviewHits = [];
+    let otherReviewHits = [];
     let reviewScanned = false;
+    let fromCache = false;
     let scanning = false;
+    let pagesFetched = 0;
+    let hasMore = true;
+    let partialFail = false;
+    let failedAtPage = 0;
+    let scanErrorMsg = '';
+    let userAborted = false;
+    let activeAbort = null;
+    let otherExpanded = false;
+    let lastListSig = '';
+    let lastOtherSig = '';
+    let lastMerged = [];
 
     function syncTabBadge(count) {
       if (!tabBar) return;
@@ -27326,86 +28046,321 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
     }
 
+    function renderHubItemHtml(it, isOther) {
+      const isBoth = !isOther && it.sources.length >= 2;
+      const isReviewOnly = !isBoth && it.sources[0] === 'review';
+      const srcLabel = isOther ? '短评其他资源' : (isBoth ? '磁力面板 + 短评' : (isReviewOnly ? '短评提取' : '磁力面板'));
+      const srcCls = isBoth ? 'is-both' : ((isReviewOnly || isOther) ? 'is-review' : '');
+      const metaParts = [];
+      if (it.meta) metaParts.push(it.meta);
+      if (it.date) metaParts.push(it.date);
+      if (it.likes > 0) metaParts.push('👍 ' + it.likes);
+      const checkBtnHtml = it.type === 'magnet'
+        ? '<button type="button" class="jf-ltx-hub-check" data-check-link="' + escapeAttr(it.url) + '">验车</button>'
+        : '';
+      return '<div class="jf-ltx-hub-item">' +
+        '<div class="jf-ltx-hub-row">' +
+          '<a class="jf-ltx-hub-name" href="' + escapeAttr(safeHref(it.url, '#')) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(it.name) + '</a>' +
+          '<span class="jf-ltx-hub-actions">' +
+            '<button type="button" class="jf-review-copy" data-link="' + escapeAttr(it.url) + '">复制</button>' +
+            '<button type="button" class="jf-review-115" data-link="' + escapeAttr(it.url) + '" data-ed2k="' + escapeAttr(it.url) + '">推送 115</button>' +
+            checkBtnHtml +
+          '</span>' +
+        '</div>' +
+        '<div class="jf-ltx-hub-badges">' +
+          '<span class="jf-ltx-src ' + srcCls + '">' + srcLabel + '</span>' +
+          '<span class="jf-ltx-proto">' + (it.type === 'ed2k' ? 'ED2K' : 'MAGNET') + '</span>' +
+          (metaParts.length ? '<span class="jf-ltx-hub-sub">' + escapeHtml(metaParts.join(' · ')) + '</span>' : '') +
+        '</div>' +
+        (it.note ? '<div class="jf-ltx-hub-note">' + escapeHtml(it.note) + '</div>' : '') +
+      '</div>';
+    }
+
     function render() {
       const merged = jfMergeLtxResources(panelHits, reviewHits);
+      lastMerged = merged;
       syncTabBadge(merged.length);
+
+      const usedKeys = new Set(merged.map(function (x) { return x.key; }));
+      const otherFiltered = (otherReviewHits || []).filter(function (x) { return x && x.key && !usedKeys.has(x.key); });
+
+      // 签名防抖：数据未变更时不覆盖 innerHTML，彻底保护「推送中… / 已推送 / 已复制」按钮状态
+      const listSig = merged.map(function (x) {
+        return x.key + ':' + x.sources.join(',') + ':' + (x.meta || '') + ':' + (x.likes || 0);
+      }).join('|');
+      if (listSig !== lastListSig) {
+        lastListSig = listSig;
+        listEl.innerHTML = merged.length ? merged.map(function (it) { return renderHubItemHtml(it, false); }).join('') : '';
+      }
+
+      const otherSig = otherFiltered.map(function (x) { return x.key + ':' + (x.likes || 0); }).join('|');
+      if (otherFiltered.length) {
+        otherSec.hidden = false;
+        otherToggle.textContent = (otherExpanded ? '▾ ' : '▸ ') + '其他短评磁力 / ed2k（' + otherFiltered.length + ' 条）';
+        otherToggle.setAttribute('aria-expanded', otherExpanded ? 'true' : 'false');
+        otherListEl.hidden = !otherExpanded;
+        if (otherSig !== lastOtherSig) {
+          lastOtherSig = otherSig;
+          otherListEl.innerHTML = otherFiltered.map(function (it) { return renderHubItemHtml(it, true); }).join('');
+        }
+      } else {
+        otherSec.hidden = true;
+        if (lastOtherSig !== '') {
+          lastOtherSig = '';
+          otherListEl.innerHTML = '';
+        }
+      }
+
+      toolbarEl.hidden = merged.length === 0;
       if (merged.length) {
         const pCnt = panelHits.length, rCnt = reviewHits.length;
-        subEl.textContent = '共 ' + merged.length + ' 条（面板 ' + pCnt + (reviewScanned ? (' · 短评 ' + rCnt) : '') + '，已去重）';
-        listEl.innerHTML = merged.map(function (it) {
-          const isBoth = it.sources.length >= 2;
-          const isReviewOnly = !isBoth && it.sources[0] === 'review';
-          const srcLabel = isBoth ? '磁力面板 + 短评' : (isReviewOnly ? '短评提取' : '磁力面板');
-          const srcCls = isBoth ? 'is-both' : (isReviewOnly ? 'is-review' : '');
-          const metaParts = [];
-          if (it.meta) metaParts.push(it.meta);
-          if (it.date) metaParts.push(it.date);
-          if (it.likes > 0) metaParts.push('👍 ' + it.likes);
-          return '<div class="jf-ltx-hub-item">' +
-            '<div class="jf-ltx-hub-row">' +
-              '<a class="jf-ltx-hub-name" href="' + escapeAttr(safeHref(it.url, '#')) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(it.name) + '</a>' +
-              '<span class="jf-ltx-hub-actions">' +
-                '<button type="button" class="jf-review-copy" data-link="' + escapeAttr(it.url) + '">复制</button>' +
-                '<button type="button" class="jf-review-115" data-link="' + escapeAttr(it.url) + '" data-ed2k="' + escapeAttr(it.url) + '">推送 115</button>' +
-              '</span>' +
-            '</div>' +
-            '<div class="jf-ltx-hub-badges">' +
-              '<span class="jf-ltx-src ' + srcCls + '">' + srcLabel + '</span>' +
-              '<span class="jf-ltx-proto">' + (it.type === 'ed2k' ? 'ED2K' : 'MAGNET') + '</span>' +
-              (metaParts.length ? '<span class="jf-ltx-hub-sub">' + escapeHtml(metaParts.join(' · ')) + '</span>' : '') +
-            '</div>' +
-            (it.note ? '<div class="jf-ltx-hub-note">' + escapeHtml(it.note) + '</div>' : '') +
-          '</div>';
-        }).join('');
+        const cacheTag = fromCache ? ' · 缓存' : '';
+        const pageTag = reviewScanned ? (' · 已扫' + pagesFetched + '页' + (hasMore ? '+' : '')) : '';
+        subEl.textContent = '共 ' + merged.length + ' 条（面板 ' + pCnt + (reviewScanned ? (' · 短评 ' + rCnt) : '') + '，已去重' + pageTag + cacheTag + '）';
+      } else if (partialFail) {
+        subEl.textContent = scanErrorMsg || ('部分短评抓取失败（第 ' + (failedAtPage || 1) + ' 页起），可点击重试');
+      } else if (userAborted) {
+        subEl.textContent = '已停止（已扫 ' + pagesFetched + ' 页），可点击继续深扫';
+      } else if (reviewScanned) {
+        subEl.textContent = hasMore
+          ? ('第 ' + pagesFetched + ' 页快探完成，未见 LTX（点击深度扫描全部短评）')
+          : '磁力面板与短评均未发现 LTX 资源';
       } else {
-        subEl.textContent = reviewScanned ? '磁力面板与短评均未发现 LTX 资源' : '磁力面板暂未发现，可点右侧扫描短评';
-        listEl.innerHTML = '';
+        subEl.textContent = '磁力面板暂未发现，切入本页签将自动快探短评';
       }
+
+      if (partialFail) {
+        warnEl.hidden = false;
+        warnTxtEl.textContent = scanErrorMsg || ('部分短评抓取失败（第 ' + (failedAtPage || 1) + ' 页起），已保留前面结果');
+      } else {
+        warnEl.hidden = true;
+      }
+
+      stopBtn.hidden = !scanning;
       if (!scanning) {
-        scanBtn.textContent = reviewScanned ? '重新扫描短评' : '扫描短评中的 LTX';
+        scanBtn.disabled = false;
+        if (partialFail) scanBtn.textContent = '重试扫描';
+        else if (reviewScanned && hasMore && pagesFetched < 30) scanBtn.textContent = (merged.length || jfPageHasLtxSignal(panelHits)) ? '继续深扫' : '深度扫描短评';
+        else if (reviewScanned) scanBtn.textContent = '重新扫描短评';
+        else scanBtn.textContent = '扫描短评中的 LTX';
       }
     }
 
-    async function scanReviews(force) {
+    function applyReviews(allRows) {
+      reviewHits = jfExtractReviewLtxItems(allRows);
+      const exclude = new Set(panelHits.map(function (x) { return x.key; }));
+      reviewHits.forEach(function (x) { exclude.add(x.key); });
+      otherReviewHits = jfExtractReviewOtherItems(allRows, exclude);
+    }
+
+    function saveCache() {
+      if (!slug || !reviewScanned) return;
+      jfWriteLtxRevCache(slug, {
+        hits: reviewHits,
+        otherHits: otherReviewHits,
+        pagesFetched: pagesFetched,
+        hasMore: hasMore,
+        partial: partialFail,
+        failedAtPage: failedAtPage
+      });
+    }
+
+    async function runScan(targetMaxPages, force) {
       if (scanning) return;
-      const slug = jfReviewSlug();
       if (!slug || !ReviewListInfiniteManager || typeof ReviewListInfiniteManager.fetchAllReviews !== 'function') return;
       scanning = true;
+      fromCache = false;
+      userAborted = false;
+      partialFail = false;
+      failedAtPage = 0;
+      scanErrorMsg = '';
       scanBtn.disabled = true;
+      stopBtn.hidden = false;
       scanBtn.textContent = '扫描短评中…';
+      activeAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const sig = activeAbort ? activeAbort.signal : null;
+      const cap = Math.max(1, Math.min(30, parseInt(targetMaxPages, 10) || 10));
       try {
-        const allReviews = await ReviewListInfiniteManager.fetchAllReviews(slug, {
-          maxPages: 15,
+        const res = await ReviewListInfiniteManager.fetchAllReviews(slug, {
+          maxPages: cap,
+          concurrency: 2,
           forceRefresh: !!force,
+          signal: sig,
           onProgress: function (p, total) {
+            pagesFetched = p;
             scanBtn.textContent = '扫描短评 ' + p + '页(' + total + '条)…';
+          },
+          onPage: function (_rows, p) {
+            pagesFetched = p;
           }
         });
-        reviewHits = jfExtractReviewLtxItems(allReviews);
+        applyReviews(res);
+        pagesFetched = res._pagesFetched || pagesFetched || 1;
+        hasMore = !!res._hasMore;
+        partialFail = !!(res._partial && !res._aborted);
+        failedAtPage = res._failedAtPage || 0;
+        userAborted = !!res._aborted;
         reviewScanned = true;
+        if (!partialFail && !userAborted) saveCache();
       } catch (e) {
-        subEl.textContent = '短评扫描失败：' + (e && e.message || '网络错误');
+        if (e && e.name === 'AbortError') {
+          userAborted = true;
+        } else {
+          partialFail = true;
+          failedAtPage = Math.max(1, pagesFetched + 1);
+          scanErrorMsg = '短评扫描失败：' + ((e && e.message) || '网络错误');
+        }
       } finally {
         scanning = false;
+        activeAbort = null;
+        stopBtn.hidden = true;
         scanBtn.disabled = false;
         render();
       }
     }
 
+    // 三级低开销扫描入口：缓存优先 → 第 1 页快探 → 有 LTX 信号才自动增量扫至 10 页
+    async function onEnterMagnetTab() {
+      panelHits = jfScanPanelLtxMagnets(document);
+      render();
+      if (scanning || reviewScanned) return;
+      if (!slug || !ReviewListInfiniteManager || typeof ReviewListInfiniteManager.fetchAllReviews !== 'function') return;
+
+      // Stage 0：命中 sessionStorage 轻量缓存（0 网络请求）
+      const cached = jfReadLtxRevCache(slug);
+      if (cached) {
+        reviewHits = Array.isArray(cached.hits) ? cached.hits : [];
+        otherReviewHits = Array.isArray(cached.otherHits) ? cached.otherHits : [];
+        pagesFetched = Number(cached.pagesFetched) || 1;
+        hasMore = !!cached.hasMore;
+        partialFail = !!cached.partial;
+        failedAtPage = Number(cached.failedAtPage) || 0;
+        reviewScanned = true;
+        fromCache = true;
+        render();
+        return;
+      }
+
+      // Stage A：第 1 页快探（仅 1 次请求，命中即刻渲染）
+      await runScan(1, false);
+      if (!hub.isConnected || userAborted || partialFail) return;
+
+      // Stage B：若第 1 页命中 LTX 或影片本身有 LTX 信号且仍有下一页，增量续扫至 10 页（concurrency: 2）
+      const hasSignal = reviewHits.length > 0 || jfPageHasLtxSignal(panelHits);
+      if (hasSignal && hasMore && pagesFetched < 10) {
+        await runScan(10, false);
+      }
+    }
+
+    stopBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeAbort) {
+        userAborted = true;
+        try { activeAbort.abort(); } catch (err) {}
+      }
+    });
+    retryBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      panelHits = jfScanPanelLtxMagnets(document);
+      runScan(Math.max(10, pagesFetched + 5), false);
+    });
     scanBtn.addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
       panelHits = jfScanPanelLtxMagnets(document);
-      scanReviews(reviewScanned);
+      if (partialFail) {
+        runScan(Math.max(10, pagesFetched + 5), false);
+      } else if (reviewScanned && hasMore && pagesFetched < 30) {
+        runScan(Math.min(30, pagesFetched + 10), false);
+      } else {
+        runScan(10, reviewScanned);
+      }
+    });
+    copyAllBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const urls = lastMerged.map(function (x) { return x.url; }).filter(Boolean);
+      if (!urls.length) return;
+      try { GM_setClipboard(urls.join('\n'), 'text'); } catch (err) {}
+      const old = copyAllBtn.textContent;
+      copyAllBtn.textContent = '已复制 ' + urls.length + ' 条';
+      setTimeout(function () { copyAllBtn.textContent = old; }, 2000);
+    });
+    pushAllBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const urls = lastMerged.map(function (x) { return x.url; }).filter(Boolean);
+      if (!urls.length) return;
+      if (typeof FUSION === 'undefined' || !FUSION || typeof FUSION.push115Batch !== 'function') {
+        try { showToast('115 批量推送未就绪，请刷新页面'); } catch (err) {}
+        return;
+      }
+      pushAllBtn.disabled = true;
+      const total = urls.length;
+      pushAllBtn.textContent = '推送中 0/' + total;
+      FUSION.push115Batch(urls, function (done) { pushAllBtn.textContent = '推送中 ' + done + '/' + total; })
+        .then(function (res) {
+          pushAllBtn.disabled = false;
+          pushAllBtn.textContent = '已推送 ' + res.ok + '/' + res.total;
+          try { FUSION.toast('批量推送完成：成功 ' + res.ok + ' / 失败 ' + res.fail, res.fail === 0); } catch (err) {}
+          setTimeout(function () { pushAllBtn.textContent = '全部推送 115'; }, 4000);
+        })
+        .catch(function () {
+          pushAllBtn.disabled = false;
+          pushAllBtn.textContent = '全部推送 115';
+          try { FUSION.toast('批量推送失败', false); } catch (err) {}
+        });
+    });
+    openReviewBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (tabBar && typeof tabBar._jfOpenReviewFilter === 'function') {
+        tabBar._jfOpenReviewFilter();
+      }
+    });
+    otherToggle.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      otherExpanded = !otherExpanded;
+      render();
+    });
+    hub.addEventListener('click', function (e) {
+      const ck = e.target.closest && e.target.closest('.jf-ltx-hub-check');
+      if (!ck) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const link = ck.getAttribute('data-check-link') || '';
+      if (!link) return;
+      if (typeof FUSION !== 'undefined' && FUSION && typeof FUSION.checkCar === 'function') {
+        FUSION.checkCar(link, ck);
+      } else {
+        try { showToast('验车模块未就绪，请刷新页面'); } catch (err) {}
+      }
     });
 
+    // 首屏初始化：仅同步扫描原站 DOM + 读 sessionStorage 轻量缓存点亮角标（0 短评网络请求）
     panelHits = jfScanPanelLtxMagnets(document);
+    const bootCached = jfReadLtxRevCache(slug);
+    if (bootCached) {
+      reviewHits = Array.isArray(bootCached.hits) ? bootCached.hits : [];
+      otherReviewHits = Array.isArray(bootCached.otherHits) ? bootCached.otherHits : [];
+      pagesFetched = Number(bootCached.pagesFetched) || 1;
+      hasMore = !!bootCached.hasMore;
+      partialFail = !!bootCached.partial;
+      failedAtPage = Number(bootCached.failedAtPage) || 0;
+      reviewScanned = true;
+      fromCache = true;
+    }
     render();
-    // 影片带 LTX 信号（LTX破解标签 / 命中 LTX 索引 / 磁力面板已有 LTX）时自动扫描短评，复用短评缓存零重复请求
-    if (jfPageHasLtxSignal(panelHits)) {
-      setTimeout(function () { if (hub.isConnected && !reviewScanned) scanReviews(false); }, 450);
+
+    // 可选开关：仅用户显式开启「概览页后台快探短评 LTX」时才静默发 1 页快探
+    if (!reviewScanned && GM_getValue('jf_ltx_auto_scan_overview', false) && jfPageHasLtxSignal(panelHits)) {
+      setTimeout(function () { if (hub.isConnected && !reviewScanned && !scanning) runScan(1, false); }, 600);
     }
 
+    hub._onEnterMagnetTab = onEnterMagnetTab;
     hub._jfRefreshPanel = function () {
       panelHits = jfScanPanelLtxMagnets(document);
       render();
@@ -27575,9 +28530,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     if (typeof GfriendsAvatarService !== 'undefined') {
       finalAvatar = GfriendsAvatarService.getAvatarUrl(a.name, safeAvatar);
     }
-    const cleanAvatar = finalAvatar ? encodeURI(finalAvatar).replace(/['"()]/g, '') : '';
-    const cleanOfficial = safeAvatar ? encodeURI(safeAvatar).replace(/['"()]/g, '') : '';
-    const avStyle = cleanAvatar ? ' style="background-image:url(\'' + cleanAvatar + '\')' + (a.isCustom ? ';border-color:rgba(34,197,94,0.6);' : '') + '"' : (a.isCustom ? ' style="border-color:rgba(34,197,94,0.6);"' : '');
+    const cleanAvatar = finalAvatar ? safeCssUrl(finalAvatar) : '';
+    const cleanImgAvatar = finalAvatar ? safeImgUrl(finalAvatar) : '';
+    const cleanOfficial = safeAvatar ? safeImgUrl(safeAvatar) : '';
+    const avStyle = cleanAvatar ? ' style="background-image:url(\'' + escapeAttr(cleanAvatar) + '\')' + (a.isCustom ? ';border-color:rgba(34,197,94,0.6);' : '') + '"' : (a.isCustom ? ' style="border-color:rgba(34,197,94,0.6);"' : '');
     const delCls = a.isDeleted ? ' is-deleted' : '';
     const customCls = a.isCustom ? ' is-custom-actor' : '';
     const nameCls = a.isCustom ? 'nm highlighter-green' : 'nm';
@@ -27592,7 +28548,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '</div>';
     }
 
-    const imgTag = finalAvatar ? '<img loading="lazy" referrerpolicy="no-referrer" data-gfriends-actress="' + escapeAttr(a.name) + '" data-official-avatar="' + escapeAttr(cleanOfficial) + '" src="' + escapeAttr(cleanAvatar) + '" alt="" />' : '';
+    const imgTag = finalAvatar ? '<img loading="lazy" referrerpolicy="no-referrer" data-gfriends-actress="' + escapeAttr(a.name) + '" data-official-avatar="' + escapeAttr(cleanOfficial) + '" src="' + escapeAttr(cleanImgAvatar) + '" alt="" />' : '';
 
     return '<a class="emby-actor-chip' + favCls + delCls + customCls + (a.isCustom ? ' has-custom-tooltip' : '') + '" href="' + escapeAttr(safeHref(a.href, '#')) + '" rel="noopener" data-actor-name="' + escapeAttr(a.name) + '">' +
       customTooltip +
@@ -28982,9 +29938,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         };
         const onAbort = function () {
           try { if (request && request.abort) request.abort(); } catch (e) {}
-          finish(reject, new Error('aborted'));
+          finish(reject, __embyNetMakeAbortError ? __embyNetMakeAbortError() : new Error('aborted'));
         };
-        if (signal && signal.aborted) { finish(reject, new Error('aborted')); return; }
+        if (signal && signal.aborted) { finish(reject, __embyNetMakeAbortError ? __embyNetMakeAbortError() : new Error('aborted')); return; }
         request = GM_xmlhttpRequest({
           method: opt.method || 'GET',
           url: opt.url,
@@ -28992,10 +29948,21 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           data: opt.data != null ? opt.data : undefined,
           timeout: opt.timeout || 15000,
           anonymous: opt.anonymous === true,
-          onload: function (r) { finish(resolve, r); },
+          bypassCache: opt.bypassCache === true,
+          validateCache: opt.validateCache,
+          onload: function (r) {
+            if (!opt.rawStatus && r && (r.status === 429 || r.status === 503)) {
+              const rateErr = new Error('HTTP ' + r.status + (r.statusText ? (' ' + r.statusText) : ''));
+              rateErr.status = r.status;
+              rateErr.response = r;
+              finish(reject, rateErr);
+              return;
+            }
+            finish(resolve, r);
+          },
           onerror: function () { finish(reject, new Error('network')); },
           ontimeout: function () { finish(reject, new Error('timeout')); },
-          onabort: function () { finish(reject, new Error('aborted')); }
+          onabort: function () { finish(reject, __embyNetMakeAbortError ? __embyNetMakeAbortError() : new Error('aborted')); }
         });
         if (signal) {
           if (signal.aborted) onAbort();
@@ -29005,10 +29972,40 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
     function gmReq(opt) {
       const o = opt || {};
-      const key = __buildNetDedupeKey(o);
-      const run = function () { return netTimeoutRace(gmReqRaw(o), o.timeout || 15000); };
+      const key = o.bypassCache ? null : __buildNetDedupeKey(o);
+      const timeoutMs = o.timeout || 15000;
+      const run = function () {
+        const innerCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+        const outerSignal = o.signal || null;
+        let onOuterAbort = null;
+        if (innerCtrl && outerSignal) {
+          if (outerSignal.aborted) { try { innerCtrl.abort(); } catch (e) {} }
+          else {
+            onOuterAbort = function () { try { innerCtrl.abort(); } catch (e) {} };
+            try { outerSignal.addEventListener('abort', onOuterAbort, { once: true }); } catch (e) {}
+          }
+        }
+        const reqOpts = innerCtrl ? Object.assign({}, o, { signal: innerCtrl.signal }) : o;
+        return netTimeoutRace(gmReqRaw(reqOpts), timeoutMs, function () {
+          if (innerCtrl) innerCtrl.abort();
+        }).finally(function () {
+          if (outerSignal && onOuterAbort) {
+            try { outerSignal.removeEventListener('abort', onOuterAbort); } catch (e) {}
+          }
+        });
+      };
       try {
-        if (typeof embyNetRun === 'function') return embyNetRun(key, run);
+        if (typeof embyNetRun === 'function') {
+          return embyNetRun(key, run, {
+            url: o.url,
+            bucket: o.bucket,
+            priority: o.priority,
+            signal: o.signal,
+            pauseWhenHidden: o.pauseWhenHidden,
+            group: o.group,
+            maxTries: o.maxTries
+          });
+        }
       } catch (e) {}
       return run();
     }
@@ -29212,6 +30209,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const listCacheLookups = new Map();
     const listLookupResults = new Map();
     const listLookupPending = new Map();
+    const checkExistsInflight = new Map();
     const listLookupQueue = [];
     let listLookupActive = 0;
     let listLookupObserver = null;
@@ -29228,7 +30226,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const key = String(s && s.id || '');
       if (listIndexLookups.has(key)) return listIndexLookups.get(key);
       const idx = readIndex(s);
-      const lookup = { entries: Object.create(null), compactEntries: Object.create(null) };
+      const lookup = { ts: idx ? idx.ts : 0, entries: Object.create(null), compactEntries: Object.create(null) };
       if (idx && idx.entries) {
         lookup.entries = idx.entries;
         Object.keys(idx.entries).forEach(function (code) {
@@ -29401,27 +30399,39 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         try { window.open(button.dataset.href || url, '_blank', 'noopener'); } catch (err) {}
       };
     }
-    // 入库查询：索引 → 条目缓存 → 实时 API（结果写缓存）
+    // 入库查询：内存索引 → 内存缓存 → 在途合并实时 API（杜绝详情页连续 3 遍同步 JSON.parse 全库）
     async function checkExists(s, code) {
       const norm = normalizeCode(code);
       if (!norm) return { hit: false };
-      const idx = readIndex(s);
-      if (idx && (Date.now() - idx.ts) < INDEX_TTL && idx.entries[norm]) {
+      const idx = getListIndexLookup(s);
+      if (idx && idx.ts && (Date.now() - idx.ts) < INDEX_TTL && idx.entries[norm]) {
         const e = idx.entries[norm];
         return { hit: true, item: { Id: e.id, ServerId: e.sid }, via: 'index' };
       }
-      const cache = readCache(s);
-      const c0 = cache[norm];
+      const cacheLookup = getListCacheLookup(s);
+      const c0 = cacheLookup[norm];
       if (c0 && (Date.now() - c0.ts) < CACHE_TTL) {
         return { hit: true, item: { Id: c0.id, ServerId: c0.sid }, via: 'cache' };
       }
-      const item = await searchItemsApi(s, code);
-      if (item && item.Id) {
-        cache[norm] = { id: item.Id, sid: item.ServerId || '', ts: Date.now() };
-        writeCache(s, cache);
-        return { hit: true, item: item, via: 'api' };
+      const inflightKey = String(s && s.id || '') + '|' + norm;
+      if (checkExistsInflight.has(inflightKey)) {
+        return checkExistsInflight.get(inflightKey);
       }
-      return { hit: false };
+      const p = (async function () {
+        const item = await searchItemsApi(s, code);
+        if (item && item.Id) {
+          const entry = { id: item.Id, sid: item.ServerId || '', ts: Date.now() };
+          cacheLookup[norm] = entry;
+          const cache = readCache(s);
+          cache[norm] = entry;
+          writeCache(s, cache);
+          return { hit: true, item: item, via: 'api' };
+        }
+        return { hit: false };
+      })();
+      checkExistsInflight.set(inflightKey, p);
+      p.finally(function () { checkExistsInflight.delete(inflightKey); });
+      return p;
     }
     // 跳转 URL：命中 → 详情深链；否则按模式（搜索页 / 自定义模板）。
     function buildJumpUrl(s, code, item) {
@@ -29642,7 +30652,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       // 厂牌段全等，或仅相差开头一个数字（1STAR ←→ STAR 这类厂牌前缀形态）
       return a.maker === b.maker || a.maker === b.lead + b.maker || (a.lead + a.maker) === b.maker;
     }
-    async function searchDmmContentIds(id, signal) {
+    async function searchDmmContentIds(id, signal, opts) {
+      const o = opts || {};
       const idLower = id.toLowerCase();
       const idNoHyphen = id.replace(/-/g, '').toLowerCase();
       const attempts = [
@@ -29660,7 +30671,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           try {
             r = await gmReq({
               url: 'https://api.dmm.com/affiliate/v3/ItemList?' + params.toString(),
-              headers: { Accept: 'application/json,text/plain,*/*' }, timeout: 4500, signal: signal
+              headers: { Accept: 'application/json,text/plain,*/*' },
+              timeout: 4500,
+              signal: signal,
+              bucket: 'dmm',
+              priority: (typeof o.priority === 'number') ? o.priority : NET_PRIORITY.HIGH,
+              pauseWhenHidden: o.pauseWhenHidden === true,
+              bypassCache: o.bypassCache === true
             });
           } catch (e) {
             TrailerDiag.note('dmm-search', 'DMM ItemList', 0, 'network:' + (e && e.message ? e.message : 'error'));
@@ -29763,27 +30780,127 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     //   https://<cdn>/litevideo/freepv/<cid[0]>/<cid 前3位>/<cid>/<cid>_<画质>.mp4
     // 域名说明：cc3001.dmm.com 与 cc3001.dmm.co.jp 经重复实测均返回 206 video/mp4，等价可用。
     // 早期注释曾断言 .com 不可用（源于单次 DNS 抖动误判），此处保持 .com 与竞品一致。
+    /* ---------- 跨标签页视频协调与严格销毁工具 (MediaTabCoordinator) ---------- */
+    function teardownVideoElement(v) {
+      if (!v) return;
+      try {
+        if (typeof document !== 'undefined' && document.pictureInPictureElement === v && document.exitPictureInPicture) {
+          document.exitPictureInPicture().catch(function () {});
+        }
+      } catch (e) {}
+      try { v.pause(); } catch (e) {}
+      try {
+        v.removeAttribute('src');
+        v.removeAttribute('data-jf-src');
+        if (typeof v.querySelectorAll === 'function') {
+          v.querySelectorAll('source').forEach(function (s) { s.remove(); });
+        }
+        v.load();
+      } catch (e) {}
+    }
+    const MediaTabCoordinator = (function () {
+      const tabId = 'mt_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+      const claimListeners = new Set();
+      let bc = null;
+      const notify = function (msg) {
+        claimListeners.forEach(function (fn) {
+          try { fn(msg); } catch (e) {}
+        });
+      };
+      try {
+        if (typeof BroadcastChannel === 'function') {
+          bc = new BroadcastChannel('jf_media_coord_v1');
+          bc.onmessage = function (ev) {
+            const msg = ev && ev.data;
+            if (!msg || msg.type !== 'media-claim' || msg.tabId === tabId) return;
+            notify(msg);
+          };
+        }
+      } catch (e) { bc = null; }
+      return {
+        tabId: tabId,
+        claim: function (reason) {
+          const msg = { type: 'media-claim', tabId: tabId, ts: Date.now(), reason: reason || 'trailer-play' };
+          try { if (bc) bc.postMessage(msg); } catch (e) {}
+        },
+        onClaim: function (fn) {
+          if (typeof fn !== 'function') return function () {};
+          claimListeners.add(fn);
+          return function () { claimListeners.delete(fn); };
+        }
+      };
+    })();
+
+    let __nativeHlsCap = null;
+    function canPlayNativeHls() {
+      if (__nativeHlsCap !== null) return __nativeHlsCap;
+      try {
+        const v = document.createElement('video');
+        __nativeHlsCap = Boolean(v && typeof v.canPlayType === 'function' && v.canPlayType('application/vnd.apple.mpegurl'));
+      } catch (e) { __nativeHlsCap = false; }
+      return __nativeHlsCap;
+    }
+
+    // DMM 节点双向互备：tencc3001.dmm.co.jp ↔ cc3001.dmm.co.jp ↔ cc3001.dmm.com
+    function buildDmmAltUrl(url) {
+      const u = String(url || '');
+      if (!u) return '';
+      if (/:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i.test(u)) {
+        return u.replace(/:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i, '://cc3001.dmm.co.jp/');
+      }
+      if (/:\/\/cc3001\.dmm\.com\//i.test(u)) {
+        return u.replace(/:\/\/cc3001\.dmm\.com\//i, '://cc3001.dmm.co.jp/');
+      }
+      if (/:\/\/cc3001\.dmm\.co\.jp\//i.test(u)) {
+        return u.replace(/:\/\/cc3001\.dmm\.co\.jp\//i, '://cc3001.dmm.com/');
+      }
+      return '';
+    }
+
+    // 短时域错误计数：cc3001.dmm.* 连续报 error/ORB 时自动降权猜测直链
+    const dmmHostErrors = new Map();
+    const DMM_HOST_ERR_TTL = 5 * 60 * 1000;
+    function urlHostOf(u) {
+      try { return new URL(String(u || '')).hostname.toLowerCase(); } catch (e) { return ''; }
+    }
+    function recordDmmHostError(url) {
+      const h = urlHostOf(url);
+      if (!h || h.indexOf('dmm.') < 0) return;
+      const now = Date.now();
+      const prev = dmmHostErrors.get(h);
+      const count = (prev && (now - prev.ts) < DMM_HOST_ERR_TTL) ? (prev.count + 1) : 1;
+      dmmHostErrors.set(h, { count: count, ts: now });
+    }
+    function recordDmmHostOk(url) {
+      const h = urlHostOf(url);
+      if (h) dmmHostErrors.delete(h);
+    }
+    function getDmmHostErrorCount(url) {
+      const h = urlHostOf(url);
+      if (!h) return 0;
+      const prev = dmmHostErrors.get(h);
+      if (!prev || (Date.now() - prev.ts) >= DMM_HOST_ERR_TTL) return 0;
+      return prev.count;
+    }
+
     function buildDmmDirectCandidates(hit) {
       const cid = String(hit && hit.contentId || '').toLowerCase();
       if (!/^[a-z0-9]{4,18}$/.test(cid)) return [];
       const prefix = cid.slice(0, 3);
       const out = [];
-      // 画质后缀 → 人类可读分辨率。原来的 '_dm_w' 这类内部键名直接出现在下拉里，
-      // 用户根本看不出是多少画质。
       const SUFFIX_TEXT = { '_dm_w': '480p', '_sm_w': '360p', '_dmb_w': '720p', '_mhb_w': '1080p' };
-      // 多个画质后缀依次回退；不做 HEAD 探测，避免每个番号额外并发请求。
-      // 实测并非所有画质都存在（如 lulu00095 仅 sm_w/dm_w/dmb_w/mhb_w，hhb 返回 404），
-      // 因此按「低画质优先」排列，让播放器尽快命中可用的那一档。
-      // 同画质的 .com / .co.jp 合并成一条（另一域名作为 alt 备用），
-      // 否则下拉里会出现两份一模一样的 480p/360p/720p/1080p。
+      const comErr = getDmmHostErrorCount('https://cc3001.dmm.com/');
+      const jpErr = getDmmHostErrorCount('https://cc3001.dmm.co.jp/');
+      const primaryHost = (comErr > jpErr) ? 'cc3001.dmm.co.jp' : 'cc3001.dmm.com';
+      const altHost = (primaryHost === 'cc3001.dmm.com') ? 'cc3001.dmm.co.jp' : 'cc3001.dmm.com';
       ['_dm_w', '_sm_w', '_dmb_w', '_mhb_w'].forEach(function (suffix) {
         const q = SUFFIX_TEXT[suffix] || suffix.replace('_', '');
         const mk = function (host) {
           return 'https://' + host + '/litevideo/freepv/' + cid[0] + '/' + prefix + '/' + cid + '/' + cid + suffix + '.mp4';
         };
         out.push({
-          url: mk('cc3001.dmm.com'),
-          alt: mk('cc3001.dmm.co.jp'),
+          url: mk(primaryHost),
+          alt: mk(altHost),
           label: 'DMM 直链 ' + q,
           quality: '',
           source: 'dmm',
@@ -29792,40 +30909,44 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       });
       return out;
     }
-    // HLS（m3u8）兜底：mp4 直链往往只存在部分画质档位，实测 lulu00095 的 mp4
-    // 仅 sm_w/dm_w/dmb_w/mhb_w 四档（mmb/mhb/hmb/hhb 全 404），而 hlsvideo 的
-    // master playlist 稳定返回多码率清单，可在 mp4 全失败时提升成功率与画质上限。
-    // 播放路径：hlsvideo/freepv/<cid[0]>/<cid 前3位>/<cid>/playlist.m3u8
-    // 浏览器原生支持 HLS，无需引入 hls.js（仅 Safari 原生、Chrome 需 MSE，但可直接播放 m3u8）。
+    // HLS（m3u8）兜底：桌面 Chrome/Edge 不支持原生 m3u8，排序中自动降权避免作为默认首播报错。
     function buildDmmHlsCandidate(hit) {
       const cid = String(hit && hit.contentId || '').toLowerCase();
       if (!/^[a-z0-9]{4,18}$/.test(cid)) return [];
       const prefix = cid.slice(0, 3);
+      const nativeHls = canPlayNativeHls();
+      const url = 'https://cc3001.dmm.com/hlsvideo/freepv/' + cid[0] + '/' + prefix + '/' + cid + '/playlist.m3u8';
       return [{
-        url: 'https://cc3001.dmm.com/hlsvideo/freepv/' + cid[0] + '/' + prefix + '/' + cid + '/playlist.m3u8',
-        label: 'DMM HLS 多码率 (m3u8)',
+        url: url,
+        alt: buildDmmAltUrl(url),
+        label: nativeHls ? 'DMM HLS 多码率 (m3u8)' : 'DMM HLS (需 Safari)',
         quality: '',
         source: 'dmm',
-        unverified: true
+        unverified: true,
+        isHls: true,
+        hlsUnsupported: !nativeHls
       }];
     }
-    async function extractDmmTrailerLinks(hit, signal, timeoutMs) {
+    async function extractDmmTrailerLinks(hit, signal, timeoutMs, opts) {
       if (!hit || !hit.contentId) return null;
+      const o = opts || {};
       try {
-        // serviceCode / floorCode 只有 ItemList 搜索接口能给，而该接口在部分网络下
-        // 直接返回 HTML 错误页（实测 api.dmm.com/affiliate/v3/ItemList 返回 <!doctype ...），
-        // 于是「按番号猜 cid」这条路径永远拿不到真实画质。
-        // 实测 html5_player 端点在只有 cid 时同样返回 bitrates
-        // （ssis00457 → 4k / mhb_w / dmb_w），故这两个参数改为可选。
+        // 移除每秒变化的 v=<unix秒> 击穿缓存参数；仅显式 bypassCache 时追加防缓存参数
+        const bust = o.bypassCache ? ('/v=' + Math.floor(Date.now() / 1000)) : '';
         const playerUrl = (hit.serviceCode && hit.floorCode)
           ? ('https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=' + hit.contentId +
-             '/mtype=AhRVShI_/service=' + hit.serviceCode + '/floor=' + hit.floorCode + '/mode=/')
-          : ('https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=' + hit.contentId +
-             '/v=' + Math.floor(Date.now() / 1000));
+             '/mtype=AhRVShI_/service=' + hit.serviceCode + '/floor=' + hit.floorCode + '/mode=/' + bust)
+          : ('https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=' + hit.contentId + '/' + bust);
         let r;
         try {
           r = await gmReq({
-            url: playerUrl, timeout: timeoutMs || 5000, signal: signal,
+            url: playerUrl,
+            timeout: timeoutMs || 5000,
+            signal: signal,
+            bucket: 'dmm',
+            priority: (typeof o.priority === 'number') ? o.priority : NET_PRIORITY.HIGH,
+            pauseWhenHidden: o.pauseWhenHidden === true,
+            bypassCache: o.bypassCache === true,
             headers: { 'accept-language': 'ja-JP,ja;q=0.9', Cookie: 'age_check_done=1' }
           });
         } catch (e) {
@@ -29895,10 +31016,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       if (th) return 'https://my.cdn.tokyo-hot.com/media/samples/' + th[1].toLowerCase() + th[2].padStart(4, '0') + '.mp4';
       return null;
     }
-    async function queryJavSpylVideoURL(avID, signal, timeoutMs) {
+    async function queryJavSpylVideoURL(avID, signal, timeoutMs, opts) {
+      const o = opts || {};
       try {
         const r = await gmReq({
           url: 'https://api.javspyl.eu.org/api/', method: 'POST', timeout: timeoutMs || 1200, signal: signal,
+          bucket: 'ext_probe',
+          priority: (typeof o.priority === 'number') ? o.priority : NET_PRIORITY.NORMAL,
+          pauseWhenHidden: o.pauseWhenHidden === true,
           headers: { origin: 'https://api.javspyl.eu.org', 'Content-Type': 'application/x-www-form-urlencoded' },
           data: 'ID=' + encodeURIComponent(avID)
         });
@@ -29914,67 +31039,176 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     // 同一番号正在解析中的共享 Promise：悬停预取和随后点击打开播放器命中同一番号时，
     // 复用同一次网络请求，避免并发重复打接口（DMM API / ItemList 搜索都限流敏感）。
     const trailerInFlight = new Map();
-    // 汇总解析：DMM/FANZA 高清源优先，其次 JAVDB 官方/厂商直链，最后 javspyl。
-    // 只保留「片源本身」的字段：_dead/_probe/_altTried 是播放器运行期状态，
-    // 一旦跟着 cache/in-flight 复用，第二次打开会把上次探测的失败状态当成片源结论（误判无源）。
+    // 汇总解析：订阅者引用计数隔离 signal（悬停取消绝不误杀前台弹窗），支持 bypassCache 与优先级升级
     function cleanTrailerSource(s) {
+      const isHls = Boolean(s.isHls || /\.m3u8(\?|#|$)/i.test(s.url || ''));
       return {
         url: s.url, label: s.label, quality: s.quality || '', source: s.source || '',
-        unverified: !!s.unverified, alt: s.alt || ''
+        unverified: !!s.unverified, alt: s.alt || buildDmmAltUrl(s.url),
+        isHls: isHls, hlsUnsupported: isHls && !canPlayNativeHls()
       };
     }
-    function resolveTrailer(code, onUpdate, signal) {
+    function resolveTrailer(code, onUpdate, signal, opts) {
+      const o = opts || {};
+      const bypassCache = o.bypassCache === true;
+      const reqPriority = (typeof o.priority === 'number')
+        ? o.priority
+        : (onUpdate && !signal ? NET_PRIORITY.CRITICAL : NET_PRIORITY.NORMAL);
       const cacheKey = (normalizeCode(code) || String(code || '').toUpperCase()) + '|' +
         [TrConf.useOfficial, TrConf.useDmm, TrConf.useDirect, TrConf.useJavspyl].map(function (v) { return v ? '1' : '0'; }).join('');
-      const cached = trailerResolveCache.get(cacheKey);
-      if (cached && cached.expires > Date.now()) {
-        const copy = cached.sources.map(cleanTrailerSource);
-        if (onUpdate && copy.length) onUpdate(copy);
-        return Promise.resolve(copy);
+      if (!bypassCache) {
+        const cached = trailerResolveCache.get(cacheKey);
+        if (cached && cached.expires > Date.now()) {
+          const copy = cached.sources.map(cleanTrailerSource);
+          if (onUpdate && copy.length) onUpdate(copy);
+          return Promise.resolve(copy);
+        }
       }
-      const inflight = trailerInFlight.get(cacheKey);
-      if (inflight) {
-        // 已有同番号解析在跑（多半是悬停/后台预热触发的）：挂到同一个任务的监听器上，
-        // 这样播放器也能立刻收到「猜测直链」这批渐进候选，不用干等最终结果。
-        // 旧逻辑只把最终结果回调给第二个调用方 → 预热先跑时，播放器要空转 6~8 秒才出线路。
-        if (onUpdate && typeof inflight._jfAddListener === 'function') inflight._jfAddListener(onUpdate);
-        return inflight.then(function (result) { return result.map(cleanTrailerSource); });
+      if (signal && signal.aborted) return Promise.reject(__embyNetMakeAbortError());
+
+      const makeSubscriberPromise = function (entry, subListener, subSignal, subPriority) {
+        const sub = {
+          aborted: false,
+          priority: subPriority,
+          listener: subListener || null,
+          signal: subSignal || null,
+          onAbort: null
+        };
+        if (subPriority < entry.priority) entry.priority = subPriority;
+        if (sub.listener) entry.listeners.add(sub.listener);
+        entry.subscribers.add(sub);
+        return new Promise(function (resolve, reject) {
+          let settled = false;
+          const cleanupSub = function () {
+            if (sub.listener) entry.listeners.delete(sub.listener);
+            entry.subscribers.delete(sub);
+            if (sub.signal && sub.onAbort) {
+              try { sub.signal.removeEventListener('abort', sub.onAbort); } catch (e) {}
+              sub.onAbort = null;
+            }
+          };
+          if (sub.signal) {
+            sub.onAbort = function () {
+              if (settled) return;
+              sub.aborted = true;
+              settled = true;
+              cleanupSub();
+              // 仅当全部订阅者都已取消且任务非前台 CRITICAL 时，才 abort 底层 sharedCtrl
+              const anyAlive = Array.from(entry.subscribers).some(function (s) { return !s.aborted; });
+              if (!anyAlive && entry.priority > NET_PRIORITY.CRITICAL && entry.sharedCtrl) {
+                try { entry.sharedCtrl.abort(); } catch (e) {}
+              }
+              reject(__embyNetMakeAbortError());
+            };
+            try { sub.signal.addEventListener('abort', sub.onAbort, { once: true }); } catch (e) {}
+          }
+          entry.promise.then(function (result) {
+            if (settled) return;
+            settled = true;
+            cleanupSub();
+            resolve((result || []).map(cleanTrailerSource));
+          }, function (err) {
+            if (settled) return;
+            settled = true;
+            cleanupSub();
+            reject(err);
+          });
+        });
+      };
+
+      const existing = (!bypassCache) ? trailerInFlight.get(cacheKey) : null;
+      if (existing) {
+        if (existing.lastSources && existing.lastSources.length && onUpdate) {
+          try { onUpdate(existing.lastSources.map(cleanTrailerSource)); } catch (e) {}
+        }
+        return makeSubscriberPromise(existing, onUpdate, signal, reqPriority);
       }
-      const listeners = [];
-      if (onUpdate) listeners.push(onUpdate);
+
+      const sharedCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+      const entry = {
+        listeners: new Set(),
+        subscribers: new Set(),
+        sharedCtrl: sharedCtrl,
+        priority: reqPriority,
+        lastSources: null,
+        promise: null
+      };
       const notify = function (list) {
         const clean = list.map(cleanTrailerSource);
-        listeners.forEach(function (fn) {
+        entry.lastSources = clean;
+        entry.listeners.forEach(function (fn) {
           try { fn(clean); } catch (e) {}
         });
       };
-      const task = doResolveTrailer(code, cacheKey, notify, signal).finally(function () {
-        trailerInFlight.delete(cacheKey);
+      const taskOpts = {
+        priority: reqPriority,
+        pauseWhenHidden: o.pauseWhenHidden === true && reqPriority >= NET_PRIORITY.LOW,
+        bypassCache: bypassCache
+      };
+      entry.promise = doResolveTrailer(code, cacheKey, notify, sharedCtrl ? sharedCtrl.signal : null, taskOpts).finally(function () {
+        if (trailerInFlight.get(cacheKey) === entry) trailerInFlight.delete(cacheKey);
       });
-      task._jfAddListener = function (fn) { if (typeof fn === 'function') listeners.push(fn); };
-      trailerInFlight.set(cacheKey, task);
-      return task;
+      if (!bypassCache) trailerInFlight.set(cacheKey, entry);
+      return makeSubscriberPromise(entry, onUpdate, signal, reqPriority);
     }
-    async function doResolveTrailer(code, cacheKey, onUpdate, signal) {
+    // CID 分批早停：并发试探一批候选，任一命中 bitrates 立即中止其余猜测请求
+    function raceFirstDmmHit(hits, outerSignal, timeoutMs, opts) {
+      if (!hits || !hits.length) return Promise.resolve(null);
+      const batchCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+      let onOuter = null;
+      if (batchCtrl && outerSignal) {
+        if (outerSignal.aborted) return Promise.resolve(null);
+        onOuter = function () { try { batchCtrl.abort(); } catch (e) {} };
+        try { outerSignal.addEventListener('abort', onOuter, { once: true }); } catch (e) {}
+      }
+      return new Promise(function (resolve) {
+        let done = false;
+        let remaining = hits.length;
+        const finish = function (val) {
+          if (done) return;
+          done = true;
+          if (outerSignal && onOuter) {
+            try { outerSignal.removeEventListener('abort', onOuter); } catch (e) {}
+          }
+          if (val && batchCtrl) { try { batchCtrl.abort(); } catch (e) {} }
+          resolve(val);
+        };
+        hits.forEach(function (hit) {
+          extractDmmTrailerLinks(hit, batchCtrl ? batchCtrl.signal : outerSignal, timeoutMs, opts).then(function (m) {
+            if (m && Object.keys(m).length) { finish(m); return; }
+            remaining--;
+            if (remaining <= 0) finish(null);
+          }, function () {
+            remaining--;
+            if (remaining <= 0) finish(null);
+          });
+        });
+      });
+    }
+    async function doResolveTrailer(code, cacheKey, onUpdate, signal, opts) {
+      const o = opts || {};
       TrailerDiag.reset();
       const sources = [];
       const seen = new Set();
       const push = function (url, label, quality, source, alt) {
         if (!url || seen.has(url)) return;
         seen.add(url);
-        const autoAlt = alt || (/:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i.test(url)
-          ? url.replace(/:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i, '://cc3001.dmm.co.jp/')
-          : '');
-        sources.push({ url: url, alt: autoAlt, label: label, quality: quality || '', source: source });
+        const autoAlt = alt || buildDmmAltUrl(url);
+        const isHls = /\.m3u8(\?|#|$)/i.test(url);
+        sources.push({
+          url: url,
+          alt: autoAlt,
+          label: label,
+          quality: quality || '',
+          source: source,
+          isHls: isHls,
+          hlsUnsupported: isHls && !canPlayNativeHls()
+        });
       };
       if (TrConf.useDmm && /^[A-Z]{2,10}-\d{2,6}$/i.test(code) && !/^FC2-/i.test(code) && code.indexOf('VR-') < 0) {
         try {
           let qualityMaps = [];
           const inferredHits = inferDmmHitsFromCode(code);
-          // 直链快速路径：先把规则候选交给播放器尝试，不等 DMM 商品搜索。
-          // 播放页/API 随后提供真实地址，追加在候选之后，播放失败时继续回退。
-          // HLS 候选放在最后（垫底）：mp4 全档位 404 时它仍可能给出多码率，
-          // 但 m3u8 在部分环境（需 MSE 的 Chrome 某些版本）不一定能播，故不抢前面。
           const directCandidates = buildDmmDirectCandidates(inferredHits[0])
             .concat(buildDmmHlsCandidate(inferredHits[0]));
           directCandidates.forEach(function (s) {
@@ -29982,22 +31216,22 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           });
           if (directCandidates.length && onUpdate) onUpdate(sources.slice());
           const aborted = function () { return !!(signal && signal.aborted); };
+          // CID 分批早停：先并发前 3 个高概率 CID，命中即停，不再打剩余候选与 ItemList 搜索
           if (inferredHits.length && !aborted()) {
-            // 速度优化①：多候选 CID 并发试探（实测单候选命中率仅 52%，并发后显著提升），
-            // 且任一命中即可立即采用，不再「一个猜不中就整体回退到搜索 API」。
-            // 旧实现是 infer(2000) → extract → 才 ItemList(4500) → extract(5000) 串行等待，
-            // 最坏累计 12s+ 会撞上播放器 12s 超时，导致兜底源刚要查就被 abort。
-            const maps = await Promise.all(inferredHits.map(function (hit) {
-              return extractDmmTrailerLinks(hit, signal, 2600);
-            }));
-            maps.forEach(function (m) { if (m) qualityMaps.push(m); });
+            const firstHit = await raceFirstDmmHit(inferredHits.slice(0, 3), signal, 2600, o);
+            if (firstHit) qualityMaps.push(firstHit);
+            if (!qualityMaps.length && inferredHits.length > 3 && !aborted()) {
+              const secondHit = await raceFirstDmmHit(inferredHits.slice(3), signal, 2600, o);
+              if (secondHit) qualityMaps.push(secondHit);
+            }
           }
           // CID 不符合 DMM 实际商品编号时，保留搜索回退以兼容特殊番号/发行商。
           if (!qualityMaps.length && !aborted()) {
-            const hits = await searchDmmContentIds(code, signal);
-            qualityMaps = await Promise.all(hits.slice(0, 3).map(function (hit) {
-              return aborted() ? Promise.resolve(null) : extractDmmTrailerLinks(hit, signal, 3500);
-            }));
+            const hits = await searchDmmContentIds(code, signal, o);
+            if (hits.length && !aborted()) {
+              const found = await raceFirstDmmHit(hits.slice(0, 3), signal, 3500, o);
+              if (found) qualityMaps.push(found);
+            }
           }
           const dmmSources = [];
           const dmmSeen = new Set();
@@ -30016,7 +31250,6 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           dmmSources.forEach(function (s) { push(s.url, s.label, s.quality, s.source); });
         } catch (e) {}
       }
-      // DMM 先解析完成并排在首位；不可用时才追加其他可用源作回退。
       if (TrConf.useOfficial) {
         const official = getOfficialTrailerUrl(code);
         if (official) push(official, 'JAVDB 官方预告片', '', 'official');
@@ -30025,19 +31258,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const direct = queryDirectTrailerUrl(code);
         if (direct) push(direct, '厂商直链 480p', '480p', 'direct');
       }
-      // 注意：不能用 !sources.length 判断"是否已有可用源"——DMM 猜测直链（unverified）
-      // 一开始就无条件塞进了 sources，导致这里永远非空，javspyl 兜底实际从未被触发过。
-      // 应该看有没有任何"已验证"的源（DMM 已验证画质 / 官方预告片 / 厂商直链都不算 unverified）。
       const hasAnyVerifiedSource = sources.some(function (s) { return !s.unverified; });
       if (TrConf.useJavspyl && !hasAnyVerifiedSource && !(signal && signal.aborted)) {
-        // 速度优化②：javspyl 接口实测已是连接层失败（fetch failed，非超时），
-        // 旧代码仍给它 3500ms 预算 → 每次「无源」场景都白等 3.5s 才告诉用户没源。
-        // 这里压缩到 1200ms：接口真活着时足够返回，真挂了则快速失败不再拖慢整体解析。
-        const spyl = await queryJavSpylVideoURL(code, signal, 1200);
+        const spyl = await queryJavSpylVideoURL(code, signal, 1200, o);
         if (spyl) push(spyl, 'javspyl 兜底源', '', 'javspyl');
       }
       const result = sources.slice();
-      // 仅有按模板猜出的 DMM 地址时不缓存，避免一次错误规则让后续点击跳过搜索回退。
       if (result.length && result.some(function (s) { return !s.unverified; })) {
         trailerResolveCache.set(cacheKey, { sources: result.map(cleanTrailerSource), expires: Date.now() + TRAILER_CACHE_TTL });
         if (trailerResolveCache.size > 80) trailerResolveCache.delete(trailerResolveCache.keys().next().value);
@@ -30045,88 +31271,127 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       if (onUpdate && result.length) onUpdate(result.slice());
       return result;
     }
-    // 悬停即预取：鼠标移到预告片入口（封面按钮/圆按钮/榜单预览按钮）时提前发起解析，
-    // 等真正点击时若已解析完成可直接命中缓存瞬间播放；未完成则复用同一个 in-flight 请求。
+    // 悬停即预取：加 180ms 防抖，后台标签页跳过，以 NORMAL 优先级发起
     function prefetchTrailerOnHover(el, getCode) {
       if (!el || el.dataset.jfPrefetchBound) return;
       el.dataset.jfPrefetchBound = '1';
+      let hoverPreTimer = 0;
       el.addEventListener('mouseenter', function () {
-        const code = (typeof getCode === 'function' ? getCode() : getCode) || '';
-        if (!code) return;
-        resolveTrailer(code, null, null).catch(function () {});
+        if (typeof document !== 'undefined' && document.hidden) return;
+        clearTimeout(hoverPreTimer);
+        hoverPreTimer = setTimeout(function () {
+          hoverPreTimer = 0;
+          if (typeof document !== 'undefined' && document.hidden) return;
+          const code = (typeof getCode === 'function' ? getCode() : getCode) || '';
+          if (!code) return;
+          resolveTrailer(code, null, null, { priority: NET_PRIORITY.NORMAL, pauseWhenHidden: true }).catch(function () {});
+        }, 180);
+      }, { passive: true });
+      el.addEventListener('mouseleave', function () {
+        if (hoverPreTimer) { clearTimeout(hoverPreTimer); hoverPreTimer = 0; }
       }, { passive: true });
     }
-    // 详情页空闲预热：用户还在看封面/信息时就把片源解析好（不播放、不出声），
-    // 点开播放器直接「线路已就绪」。关闭播放器也不会取消解析。
+    // 详情页空闲预热：后台标签页绝不触发，保存 timer ID 供隐藏/切路由取消，使用 LOW 优先级
+    let __jfPrefetchBgTimer = 0;
+    function cancelTrailerPrefetch() {
+      if (__jfPrefetchBgTimer) { clearTimeout(__jfPrefetchBgTimer); __jfPrefetchBgTimer = 0; }
+    }
     function prefetchTrailerInBackground(code) {
+      cancelTrailerPrefetch();
       if (!code || !TrConf.prefetch) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       try { if (typeof isPluginEnabled === 'function' && !isPluginEnabled('fusionTrailer')) return; } catch (e) {}
-      setTimeout(function () {
-        try { resolveTrailer(code, null, null).catch(function () {}); } catch (e) {}
+      __jfPrefetchBgTimer = setTimeout(function () {
+        __jfPrefetchBgTimer = 0;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        try {
+          resolveTrailer(code, null, null, { priority: NET_PRIORITY.LOW, pauseWhenHidden: true }).catch(function () {});
+        } catch (e) {}
       }, 1500);
     }
+    try {
+      if (typeof document !== 'undefined' && document.addEventListener) {
+        document.addEventListener('visibilitychange', function () {
+          if (document.hidden) cancelTrailerPrefetch();
+        });
+      }
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('pagehide', function () {
+          cancelTrailerPrefetch();
+          try { if (activeTrailerSession) activeTrailerSession.close(); } catch (e) {}
+          try { if (typeof InlineHoverTrailer !== 'undefined' && InlineHoverTrailer.stop) InlineHoverTrailer.stop(); } catch (e) {}
+        });
+      }
+    } catch (e) {}
 
-    /* ---------- 预告片播放器弹窗（多线路 / 默认暂停 / 后台解析） ---------- */
-    /**
-     * 对候选线路做 1 字节 Range 探测：不真正播放，就能知道哪条线路可用。
-     * 「多路」不是把 7 个 URL 丢给用户盲试，而是后台先验一遍，界面上直接标可用/失效。
-     */
-    function probeTrailerUrl(url, attempt) {
-      const tries = attempt || 0;
-      const shouldRetryOnReset = tries < 1 && /:\/\/(?:ten)?cc3001\.dmm\.(?:co\.jp|com)\//i.test(url || '');
-      return new Promise(function (resolve) {
-        let done = false, req = null, timer = 0;
-        const abortRaw = function () {
-          try { if (req && req.abort) req.abort(); } catch (e) {}
-        };
-        const finish = function (ok) {
-          if (done) return; done = true;
-          clearTimeout(timer);
-          resolve(ok);
-        };
-        const failOrRetry = function () {
-          if (done) return;
-          if (shouldRetryOnReset) {
-            done = true;
+    /* ---------- 预告片播放器弹窗（多线路 / 默认暂停 / 后台解析 / Seek 恢复） ---------- */
+    const __probeHostLocks = new Map();
+    function probeTrailerUrl(url, signal) {
+      const host = urlHostOf(url) || 'default';
+      const runOne = function () {
+        return new Promise(function (resolve) {
+          if (signal && signal.aborted) { resolve('timeout'); return; }
+          let done = false, req = null, timer = 0;
+          const abortRaw = function () {
+            try { if (req && req.abort) req.abort(); } catch (e) {}
+          };
+          const onSigAbort = function () { finish('timeout'); abortRaw(); };
+          const finish = function (ok) {
+            if (done) return; done = true;
             clearTimeout(timer);
-            setTimeout(function () {
-              probeTrailerUrl(url, tries + 1).then(resolve);
-            }, 260);
-            return;
-          }
-          finish(false);
-        };
-        timer = setTimeout(function () { finish(null); abortRaw(); }, 6000);
-        try {
-          const isHls = /\.m3u8(\?|#|$)/i.test(url);
-          const headers = { 'Range': 'bytes=0-0', 'Accept': '*/*' };
-          // 与 <video> 的 referrerPolicy 保持一致：HLS 走 origin，mp4 走 no-referrer
-          if (isHls) headers['Referer'] = location.origin + '/';
-          req = GM_xmlhttpRequest({
-            method: 'GET', url: url, headers: headers, timeout: 6000, anonymous: true,
-            onreadystatechange: function (r) {
-              // 一旦拿到响应头即判定可用性并立刻 abort 断流，防止忽略 Range 的源站在后台偷跑整部 MP4
-              if (done || !r || r.readyState < 2 || !r.status) return;
-              if (r.status === 200 || r.status === 206) {
-                finish(true);
-                if (!isHls) abortRaw();
-              } else if (r.status >= 400) {
-                finish(false);
-                abortRaw();
-              }
-            },
-            onprogress: function (r) {
-              if (!done && r && (r.status === 200 || r.status === 206 || r.loaded > 0)) {
-                finish(true);
-                abortRaw();
-              }
-            },
-            onload: function (r) { finish(r.status === 200 || r.status === 206); },
-            onerror: failOrRetry,
-            ontimeout: failOrRetry,
-            onabort: function () { finish(null); }
-          });
-        } catch (e) { finish(false); }
+            if (signal) { try { signal.removeEventListener('abort', onSigAbort); } catch (e) {} }
+            if (ok === true) recordDmmHostOk(url);
+            else if (ok === false) recordDmmHostError(url);
+            resolve(ok);
+          };
+          if (signal) { try { signal.addEventListener('abort', onSigAbort, { once: true }); } catch (e) {} }
+          timer = setTimeout(function () { finish('timeout'); abortRaw(); }, 4500);
+          try {
+            const isHls = /\.m3u8(\?|#|$)/i.test(url);
+            const headers = { 'Range': 'bytes=0-0', 'Accept': '*/*' };
+            if (isHls) headers['Referer'] = location.origin + '/';
+            req = GM_xmlhttpRequest({
+              method: 'GET', url: url, headers: headers, timeout: 4500, anonymous: true,
+              onreadystatechange: function (r) {
+                if (done || !r || r.readyState < 2 || !r.status) return;
+                if (r.status === 200 || r.status === 206) {
+                  finish(true);
+                  abortRaw();
+                } else if (r.status >= 400) {
+                  finish(false);
+                  abortRaw();
+                }
+              },
+              onprogress: function (r) {
+                if (!done && r && (r.status === 200 || r.status === 206 || r.loaded > 0)) {
+                  finish(true);
+                  abortRaw();
+                }
+              },
+              onload: function (r) { finish(r.status === 200 || r.status === 206); },
+              onerror: function () { finish(false); },
+              ontimeout: function () { finish('timeout'); },
+              onabort: function () { finish('timeout'); }
+            });
+          } catch (e) { finish(false); }
+        });
+      };
+      // 接入 NetScheduler LOW 优先级 + 同域名严格串行 1 路
+      const prev = __probeHostLocks.get(host) || Promise.resolve();
+      const next = prev.catch(function () {}).then(function () {
+        if (signal && signal.aborted) return 'timeout';
+        return embyNetRun(null, runOne, {
+          url: url,
+          bucket: __embyNetInferBucket(url),
+          priority: NET_PRIORITY.LOW,
+          pauseWhenHidden: true,
+          signal: signal,
+          maxTries: 1
+        }).catch(function () { return 'timeout'; });
+      });
+      __probeHostLocks.set(host, next);
+      return next.finally(function () {
+        if (__probeHostLocks.get(host) === next) __probeHostLocks.delete(host);
       });
     }
     function trailerPosterUrl() {
@@ -30163,7 +31428,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '</div>' +
           '<div class="jf-trailer-routes" id="jfTrailerRoutes" aria-label="线路"></div>' +
           '<div class="jf-trailer-body">' +
-            '<video class="jf-trailer-video" id="jfTrailerVideo" controls playsinline preload="auto" referrerpolicy="no-referrer" style="display:none;"></video>' +
+            '<video class="jf-trailer-video" id="jfTrailerVideo" controls playsinline preload="metadata" referrerpolicy="no-referrer" style="display:none;"></video>' +
+            '<div class="jf-trailer-buffering" id="jfTrailerBuffering" hidden>缓冲中 / 自动重连…</div>' +
             '<button type="button" class="jf-trailer-playbtn" id="jfTrailerPlayBtn" aria-label="播放">' +
               '<span class="material-symbols-outlined">play_arrow</span><span>播放</span>' +
             '</button>' +
@@ -30175,10 +31441,22 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '</div>' +
         '</div>';
       document.body.appendChild(overlay);
+      MediaTabCoordinator.claim('trailer-open');
 
       let closed = false;
       let started = false;
       let sourceLoaded = false;
+      let userInteracted = false;
+      let resumeTime = 0;
+      let bypassRefreshTried = false;
+      let pendingSeekTime = null;
+      let stallTimer = 0;
+      let stallRetryCount = 0;
+      let unverifiedLoadTimer = 0;
+      let lastTimeUpdateVal = -1;
+      let isVideoBusy = false;
+      let probeDeferredTimer = 0;
+      let probeCtrl = null;
       let sources = [];
       let idx = 0;
       let failCount = 0;
@@ -30186,9 +31464,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       let resolveTimedOut = false;
       let deadlineTimer = 0;
       let probeToken = 0;
+      let unsubClaim = null;
 
       const video = overlay.querySelector('#jfTrailerVideo');
       const loading = overlay.querySelector('#jfTrailerLoading');
+      const bufferingEl = overlay.querySelector('#jfTrailerBuffering');
       const srcTag = overlay.querySelector('#jfTrailerSrc');
       const routesEl = overlay.querySelector('#jfTrailerRoutes');
       const hintEl = overlay.querySelector('#jfTrailerHint');
@@ -30199,35 +31479,76 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       video.volume = TrConf.volume;
       video.muted = false;
 
+      const setBuffering = function (on, text) {
+        if (!bufferingEl) return;
+        bufferingEl.hidden = !on;
+        if (on && text) bufferingEl.textContent = text;
+      };
+      const clearStallTimer = function () {
+        if (stallTimer) { clearTimeout(stallTimer); stallTimer = 0; }
+      };
+      const clearUnverifiedTimer = function () {
+        if (unverifiedLoadTimer) { clearTimeout(unverifiedLoadTimer); unverifiedLoadTimer = 0; }
+      };
+      const abortProbes = function () {
+        probeToken++;
+        if (probeDeferredTimer) { clearTimeout(probeDeferredTimer); probeDeferredTimer = 0; }
+        if (probeCtrl) { try { probeCtrl.abort(); } catch (e) {} probeCtrl = null; }
+      };
+
       const close = function () {
         if (closed) return;
         closed = true;
         clearTimeout(deadlineTimer);
-        probeToken++;
-        try { video.pause(); } catch (e) {}
-        try {
-          if (document.pictureInPictureElement === video && document.exitPictureInPicture) document.exitPictureInPicture().catch(function () {});
-          video.removeAttribute('src'); video.load();
-        } catch (e) {}
+        clearStallTimer();
+        clearUnverifiedTimer();
+        abortProbes();
+        if (unsubClaim) { try { unsubClaim(); } catch (e) {} unsubClaim = null; }
+        teardownVideoElement(video);
         overlay.remove();
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('visibilitychange', onVisibility, true);
         if (activeTrailerSession && activeTrailerSession.overlay === overlay) activeTrailerSession = null;
       };
+      const suspendForBackground = function (msg) {
+        if (closed) return;
+        clearStallTimer();
+        clearUnverifiedTimer();
+        abortProbes();
+        setBuffering(false);
+        const curT = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : 0;
+        if (curT > 0) resumeTime = curT;
+        teardownVideoElement(video);
+        video.controls = false;
+        sourceLoaded = false;
+        isVideoBusy = false;
+        playBtn.hidden = !sources.length;
+        hintEl.textContent = msg || ('已暂停并释放连接；点击播放可从 ' + Math.round(resumeTime) + 's 恢复。');
+      };
+      unsubClaim = MediaTabCoordinator.onClaim(function () {
+        if (closed) return;
+        const curT = Math.round((isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
+        suspendForBackground('已在其他标签页播放，点击可从 ' + curT + 's 恢复。');
+      });
       const onKey = function (e) {
         if (e.key === 'Escape') { e.stopPropagation(); close(); return; }
         if (e.key === ' ' || e.key === 'Spacebar') {
           const t = e.target;
-          if (t && /^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(t.tagName || '')) return;
+          if ((sourceLoaded && t === video) || (t && /^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(t.tagName || ''))) return;
           e.preventDefault();
-          if (video.paused) playCurrent(); else { try { video.pause(); } catch (err) {} }
+          if (!sourceLoaded || video.paused) playCurrent(); else { try { video.pause(); } catch (err) {} }
         }
       };
       const onVisibility = function () {
-        // 默认停止播放：页面切到后台立即暂停；但解析继续在后台跑（resolveTrailer 不绑定弹窗）。
-        if (document.hidden && !video.paused) {
-          try { video.pause(); } catch (e) {}
-          hintEl.textContent = '已暂停（页面在后台）；片源解析仍在后台继续。';
+        if (closed) return;
+        if (document.hidden) {
+          abortProbes();
+          if (document.pictureInPictureElement !== video && (video.getAttribute('src') || !video.paused)) {
+            const curT = Math.round((isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
+            suspendForBackground('已在后台释放连接；切回后点击播放可从 ' + curT + 's 恢复。');
+          }
+        } else if (sources.length && !isVideoBusy) {
+          runProbe();
         }
       };
       document.addEventListener('keydown', onKey, true);
@@ -30244,10 +31565,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         } catch (e) { ftoast('当前浏览器无法进入画中画'); }
       });
 
-      // 画质优先级：已验证的 DMM 档位（画质越高分越高）> 官方/厂商直链等已知源 > 未验证的猜测直链（垫底）
+      // 画质优先级：已验证 DMM 档位 > 官方/厂商直链 > 未验证猜测直链 > 降权出错域名 > 不支持原生 HLS
       const qualityRankMap = new Map(dmmQualityOptions.map(function (q) { return [q.quality, q.rank]; }));
       const sourceScore = function (s) {
-        if (s.unverified) return -1;
+        if (s.hlsUnsupported || (s.isHls && !canPlayNativeHls())) return -10;
+        if (s.unverified) {
+          return getDmmHostErrorCount(s.url) >= 2 ? -5 : -1;
+        }
         const r = qualityRankMap.get(s.quality);
         return typeof r === 'number' ? r : 5;
       };
@@ -30257,7 +31581,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const isHlsUrl = function (u) { return /\.m3u8(\?|#|$)/i.test(u || ''); };
       const rememberQuality = function (label) { try { GM_setValue('jf_tr_quality', label || ''); } catch (e) {} };
       const firstAlive = function (pred) {
-        for (let i = 0; i < sources.length; i++) { if (!sources[i]._dead && (!pred || pred(sources[i]))) return i; }
+        for (let i = 0; i < sources.length; i++) {
+          if (!sources[i]._dead && !sources[i].hlsUnsupported && (!pred || pred(sources[i]))) return i;
+        }
+        for (let i = 0; i < sources.length; i++) {
+          if (!sources[i]._dead && (!pred || pred(sources[i]))) return i;
+        }
         return -1;
       };
       const preferredIndex = function () {
@@ -30265,18 +31594,45 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         try { last = GM_getValue('jf_tr_quality', ''); } catch (e) { last = ''; }
         if (last) {
           for (let i = 0; i < sources.length; i++) {
-            if (!sources[i]._dead && sources[i].label === last) return i;
+            if (!sources[i]._dead && !sources[i].hlsUnsupported && sources[i].label === last) return i;
           }
         }
-        // 优先选「已验证且未失效」的线路；没有时再退到任意未失效线路
         const verified = firstAlive(function (s) { return !s.unverified; });
         return verified >= 0 ? verified : Math.max(0, firstAlive(null));
       };
 
+      const dotHtmlFor = function (s) {
+        if (s._probe === true) return '<span class="jf-route-dot ok" title="后台探测可用"></span>';
+        if (s._probe === false) return '<span class="jf-route-dot bad" title="后台探测不可用"></span>';
+        if (s._probe === null) return '<span class="jf-route-dot wait" title="探测中"></span>';
+        if (s._probe === 'timeout') return '<span class="jf-route-dot" title="探测超时（仍可手动点击尝试）"></span>';
+        return '';
+      };
+      const updateSrcTag = function () {
+        if (!sources.length) {
+          srcTag.textContent = resolutionComplete ? '无源' : '解析中…';
+          return;
+        }
+        const verified = sources.filter(function (s) { return !s.unverified; }).length;
+        srcTag.textContent = sources.length + ' 条线路' + (verified ? ' · ' + verified + ' 条已验证' : '') +
+          (resolutionComplete ? '' : ' · 解析中');
+      };
+      const updateRouteDot = function (i) {
+        const s = sources[i];
+        if (!s) return;
+        const btn = routesEl.querySelector('.jf-route[data-idx="' + i + '"]');
+        if (!btn) { renderRoutes(); return; }
+        btn.classList.toggle('is-active', i === idx);
+        btn.classList.toggle('is-dead', !!s._dead);
+        const oldDot = btn.querySelector('.jf-route-dot');
+        if (oldDot) oldDot.remove();
+        const dh = dotHtmlFor(s);
+        if (dh) btn.insertAdjacentHTML('afterbegin', dh);
+      };
       const renderRoutes = function () {
         if (!sources.length) {
           routesEl.innerHTML = '<span class="jf-route-empty">正在聚合线路…</span>';
-          srcTag.textContent = resolutionComplete ? '无源' : '解析中…';
+          updateSrcTag();
           return;
         }
         routesEl.innerHTML = '';
@@ -30286,23 +31642,27 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           b.className = 'jf-route' + (i === idx ? ' is-active' : '') + (s._dead ? ' is-dead' : '');
           b.dataset.idx = String(i);
           b.title = s.url;
-          const tag = s.source === 'dmm' ? 'DMM' : s.source === 'official' ? '官方' : s.source === 'direct' ? '直链' : s.source === 'javspyl' ? 'javspyl' : '源';
-          let dot = '';
-          if (s._probe === true) dot = '<span class="jf-route-dot ok" title="后台探测可用"></span>';
-          else if (s._probe === false) dot = '<span class="jf-route-dot bad" title="后台探测不可用"></span>';
-          else if (s._probe === null) dot = '<span class="jf-route-dot wait" title="探测中"></span>';
-          b.innerHTML = dot + '<span class="jf-route-label">' + escapeHtml(s.label || ('线路 ' + (i + 1))) + '</span>' +
+          const tag = s.source === 'dmm' ? (s.hlsUnsupported ? 'HLS' : 'DMM') : s.source === 'official' ? '官方' : s.source === 'direct' ? '直链' : s.source === 'javspyl' ? 'javspyl' : '源';
+          b.innerHTML = dotHtmlFor(s) + '<span class="jf-route-label">' + escapeHtml(s.label || ('线路 ' + (i + 1))) + '</span>' +
             '<span class="jf-route-tag">' + tag + '</span>';
-          b.addEventListener('click', function () { selectSource(i, { play: true, manual: true }); });
+          b.addEventListener('click', function () {
+            userInteracted = true;
+            const curT = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime;
+            selectSource(i, { play: true, manual: true, seekTo: curT > 0 ? curT : 0 });
+          });
           routesEl.appendChild(b);
         });
-        const verified = sources.filter(function (s) { return !s.unverified; }).length;
-        srcTag.textContent = sources.length + ' 条线路' + (verified ? ' · ' + verified + ' 条已验证' : '') +
-          (resolutionComplete ? '' : ' · 解析中');
+        updateSrcTag();
       };
 
       const playCurrent = function () {
-        if (closed || !sourceLoaded) return;
+        if (closed) return;
+        if (!sourceLoaded && sources[idx]) {
+          selectSource(idx, { play: true, seekTo: resumeTime > 0 ? resumeTime : 0 });
+          return;
+        }
+        if (!sourceLoaded) return;
+        MediaTabCoordinator.claim('trailer-play');
         try {
           const p = video.play();
           if (p && p.catch) p.catch(function () {
@@ -30310,99 +31670,272 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           });
         } catch (e) {}
       };
+      const applyPendingSeek = function () {
+        if (pendingSeekTime === null || pendingSeekTime <= 0) return;
+        const target = pendingSeekTime;
+        pendingSeekTime = null;
+        try {
+          if (isFinite(video.duration) && video.duration > 0) {
+            video.currentTime = Math.min(target, Math.max(0, video.duration - 0.2));
+          } else {
+            video.currentTime = target;
+          }
+        } catch (e) {}
+      };
       const selectSource = function (i, opts) {
         opts = opts || {};
         const s = sources[i];
         if (!s || closed) return;
+        clearStallTimer();
+        clearUnverifiedTimer();
+        const prevTime = (typeof opts.seekTo === 'number')
+          ? opts.seekTo
+          : ((started && isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
         idx = i;
-        // 用户手动点线路 = 明确要重试这条，清掉之前的失效标记
-        if (opts.manual || opts.resetFail) { s._dead = false; failCount = 0; }
-        if (video.dataset.jfSrc !== s.url) {
+        if (opts.manual || opts.resetFail) {
+          s._dead = false;
+          if (opts.manual) failCount = 0;
+        }
+        const needReload = !sourceLoaded || video.dataset.jfSrc !== s.url || opts.forceReload === true;
+        if (needReload) {
+          try { video.pause(); } catch (e) {}
+          if (prevTime > 0) {
+            pendingSeekTime = prevTime;
+            resumeTime = prevTime;
+          }
+          isVideoBusy = true;
+          video.controls = true;
           video.dataset.jfSrc = s.url;
           video.referrerPolicy = isHlsUrl(s.url) ? 'origin' : 'no-referrer';
+          video.preload = opts.play ? 'auto' : 'metadata';
           video.src = s.url;
           video.load();
+          // 未验证猜测直链快速切换：仅在用户主动播放中 4.5s 无元数据才切下一条，不误杀慢源且不计入域名错误
+          if (s.unverified && opts.play === true) {
+            unverifiedLoadTimer = setTimeout(function () {
+              unverifiedLoadTimer = 0;
+              if (closed || sources[idx] !== s || video.readyState >= 1) return;
+              onSourceError('unverified-timeout');
+            }, 4500);
+          }
+        } else {
+          video.controls = true;
         }
         sourceLoaded = true;
         video.style.display = '';
         loading.style.display = 'none';
-        playBtn.hidden = false;
+        playBtn.hidden = !!opts.play;
         renderRoutes();
         if (opts.manual) rememberQuality(s.label);
         if (opts.play) playCurrent();
-        else hintEl.textContent = '线路已就绪（默认暂停），点「播放」开始。';
+        else hintEl.textContent = prevTime > 0
+          ? ('线路已就绪，点击「播放」从 ' + Math.round(prevTime) + 's 恢复。')
+          : '线路已就绪（默认暂停），点「播放」开始。';
       };
       const showDiag = function (kind) {
+        clearStallTimer();
+        clearUnverifiedTimer();
+        setBuffering(false);
         video.style.display = 'none';
         loading.style.display = '';
         loading.innerHTML = renderTrailerDiagHtml(kind, sources);
         playBtn.hidden = true;
       };
-      const onSourceError = function () {
-        if (closed) return;
+      const triggerBypassRefresh = function (targetTime) {
+        if (bypassRefreshTried || closed) return false;
+        bypassRefreshTried = true;
+        hintEl.textContent = '片源签名可能过期，正在强制刷新解析…';
+        resolveTrailer(code, receiveSources, null, { bypassCache: true, priority: NET_PRIORITY.CRITICAL }).then(function (resolved) {
+          if (closed) return;
+          resolutionComplete = true;
+          if (resolved && resolved.length) {
+            sources = sortSourcesByQuality(resolved);
+            const prefer = preferredIndex();
+            selectSource(prefer >= 0 ? prefer : 0, { play: true, seekTo: targetTime > 0 ? targetTime : 0, forceReload: true, resetFail: true });
+          } else {
+            showDiag('play-failed');
+          }
+        }).catch(function () {
+          if (!closed && !sources.some(function (x) { return !x._dead; })) showDiag('play-failed');
+        });
+        return true;
+      };
+      const recoverFromStall = function (reason) {
+        clearStallTimer();
+        if (closed || document.hidden || (reason !== 'seeking' && video.paused)) return;
         const cur = sources[idx];
-        // tencc3001.dmm.co.jp 在 Tailscale/OpenWrt 出口下偶发 ECONNRESET：先自动重试 1 次，再无缝切到 cc3001.dmm.co.jp 备用节点
+        const targetTime = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : (resumeTime || 0);
+        resumeTime = targetTime;
+        setBuffering(true, '缓冲中 / 自动重连…');
+        hintEl.textContent = '缓冲停滞，正在重连恢复至 ' + Math.round(targetTime) + 's…';
+        teardownVideoElement(video);
+        sourceLoaded = false;
+        isVideoBusy = true;
+        if (cur && cur.alt && !cur._altTried) {
+          cur._altTried = true;
+          recordDmmHostError(cur.url);
+          if (!cur._origUrl) cur._origUrl = cur.url;
+          cur.url = cur.alt;
+          selectSource(idx, { play: true, seekTo: targetTime, forceReload: true });
+          return;
+        }
+        if (cur && stallRetryCount < 1) {
+          stallRetryCount++;
+          selectSource(idx, { play: true, seekTo: targetTime, forceReload: true });
+          return;
+        }
+        if (triggerBypassRefresh(targetTime)) return;
+        if (cur) { cur._dead = true; updateRouteDot(idx); }
+        let next = -1;
+        for (let i = idx + 1; i < sources.length; i++) { if (!sources[i]._dead && !sources[i].hlsUnsupported) { next = i; break; } }
+        if (next < 0) {
+          for (let i = 0; i < idx; i++) { if (!sources[i]._dead && !sources[i].hlsUnsupported) { next = i; break; } }
+        }
+        if (next >= 0) {
+          stallRetryCount = 0;
+          hintEl.textContent = '当前线路缓冲超时，已自动切换线路并恢复至 ' + Math.round(targetTime) + 's。';
+          selectSource(next, { play: true, seekTo: targetTime, forceReload: true });
+        } else {
+          setBuffering(false);
+          showDiag('play-failed');
+        }
+      };
+      const onSourceError = function (reason) {
+        if (closed) return;
+        clearStallTimer();
+        clearUnverifiedTimer();
+        setBuffering(false);
+        const cur = sources[idx];
+        const targetTime = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : (resumeTime || 0);
+        const keepPlay = started || TrConf.autoplay || reason === 'unverified-timeout';
+        if (reason !== 'unverified-timeout' && cur && cur.url) recordDmmHostError(cur.url);
         if (cur && /:\/\/tencc3001\.dmm\.(?:co\.jp|com)\//i.test(cur.url || '') && !cur._netRetried) {
           cur._netRetried = true;
           hintEl.textContent = '主节点连接重置，正在自动重试…';
           setTimeout(function () {
             if (closed || sources[idx] !== cur) return;
-            video.dataset.jfSrc = '';
-            selectSource(idx, { play: started || TrConf.autoplay });
+            selectSource(idx, { play: keepPlay, seekTo: targetTime, forceReload: true });
           }, 300);
           return;
         }
         if (cur && cur.alt && !cur._altTried) {
           cur._altTried = true;
+          if (!cur._origUrl) cur._origUrl = cur.url;
           cur.url = cur.alt;
-          hintEl.textContent = '已自动切换至 DMM 备用 CDN（cc3001）…';
-          video.dataset.jfSrc = '';
-          selectSource(idx, { play: started || TrConf.autoplay });
+          hintEl.textContent = '已自动切换至 DMM 备用 CDN…';
+          selectSource(idx, { play: keepPlay, seekTo: targetTime, forceReload: true });
           return;
         }
-        if (cur) { cur._dead = true; renderRoutes(); }
+        if (cur) { cur._dead = true; updateRouteDot(idx); }
         failCount++;
         if (failCount > sources.length + 1) {
-          if (resolutionComplete) showDiag('play-failed');
+          if (resolutionComplete && !triggerBypassRefresh(targetTime)) showDiag('play-failed');
           return;
         }
         let next = -1;
-        for (let i = idx + 1; i < sources.length; i++) { if (!sources[i]._dead) { next = i; break; } }
+        for (let i = idx + 1; i < sources.length; i++) { if (!sources[i]._dead && !sources[i].hlsUnsupported) { next = i; break; } }
         if (next < 0) {
-          for (let i = 0; i < idx; i++) { if (!sources[i]._dead) { next = i; break; } }
+          for (let i = 0; i < idx; i++) { if (!sources[i]._dead && !sources[i].hlsUnsupported) { next = i; break; } }
         }
         if (next >= 0) {
-          // 已经在播时失败 → 自动切下一条继续播；只是预载元数据失败 → 只标死，不自动播放
-          selectSource(next, { play: started || TrConf.autoplay });
+          selectSource(next, { play: keepPlay, seekTo: targetTime });
         } else if (!resolutionComplete) {
           video.style.display = 'none';
           loading.style.display = '';
           loading.innerHTML = '<div style="opacity:.85;">当前线路不可用，后台继续寻找其他线路…</div>';
-        } else {
+        } else if (!triggerBypassRefresh(targetTime)) {
           showDiag('play-failed');
         }
       };
 
+      const onRecovered = function () {
+        if (closed) return;
+        clearStallTimer();
+        clearUnverifiedTimer();
+        setBuffering(false);
+        stallRetryCount = 0;
+        isVideoBusy = false;
+        if (sources[idx] && sources[idx].url) recordDmmHostOk(sources[idx].url);
+      };
       video.addEventListener('loadedmetadata', function () {
         if (closed) return;
+        clearUnverifiedTimer();
+        isVideoBusy = false;
         loading.style.display = 'none';
         video.style.display = '';
-        playBtn.hidden = false;
+        playBtn.hidden = !video.paused;
         sourceLoaded = true;
+        applyPendingSeek();
+        if (sources[idx] && sources[idx].url) recordDmmHostOk(sources[idx].url);
         const dur = isFinite(video.duration) ? Math.round(video.duration) + 's' : '';
         const res = video.videoWidth ? (video.videoWidth + '×' + video.videoHeight) : '';
         hintEl.textContent = [res, dur].filter(Boolean).join(' · ') || '片源已就绪（默认暂停）';
       });
+      video.addEventListener('canplay', function () {
+        if (closed) return;
+        applyPendingSeek();
+        onRecovered();
+      });
+      video.addEventListener('playing', function () {
+        if (closed) return;
+        started = true;
+        playBtn.hidden = true;
+        loading.style.display = 'none';
+        onRecovered();
+        hintEl.textContent = '正在播放 · 关闭弹窗不会中断后台解析';
+      });
       video.addEventListener('play', function () {
         started = true;
+        MediaTabCoordinator.claim('trailer-play');
         playBtn.hidden = true;
         loading.style.display = 'none';
         hintEl.textContent = '正在播放 · 关闭弹窗不会中断后台解析';
       });
       video.addEventListener('pause', function () {
+        clearStallTimer();
+        setBuffering(false);
+        isVideoBusy = false;
         if (!closed) playBtn.hidden = !sourceLoaded;
       });
+      video.addEventListener('seeking', function () {
+        if (closed) return;
+        userInteracted = true;
+        isVideoBusy = true;
+        if (isFinite(video.currentTime) && video.currentTime > 0) resumeTime = video.currentTime;
+        setBuffering(true, '缓冲中…');
+        clearStallTimer();
+        stallTimer = setTimeout(function () { recoverFromStall('seeking'); }, 4500);
+      });
+      video.addEventListener('seeked', onRecovered);
+      video.addEventListener('waiting', function () {
+        if (closed || video.paused || video.ended) return;
+        isVideoBusy = true;
+        setBuffering(true, '缓冲中…');
+        if (!stallTimer) {
+          stallTimer = setTimeout(function () { recoverFromStall('waiting'); }, 6000);
+        }
+      });
+      video.addEventListener('stalled', function () {
+        if (closed || video.paused || video.ended) return;
+        isVideoBusy = true;
+        setBuffering(true, '缓冲中…');
+        if (!stallTimer) {
+          stallTimer = setTimeout(function () { recoverFromStall('stalled'); }, 6000);
+        }
+      });
+      video.addEventListener('timeupdate', function () {
+        if (closed) return;
+        const ct = isFinite(video.currentTime) ? video.currentTime : 0;
+        if (ct > 0) resumeTime = ct;
+        if (Math.abs(ct - lastTimeUpdateVal) > 0.05) {
+          lastTimeUpdateVal = ct;
+          if (stallTimer || (bufferingEl && !bufferingEl.hidden)) onRecovered();
+        }
+      });
       video.addEventListener('error', onSourceError);
+      video.addEventListener('click', function () {
+        if (!closed && !sourceLoaded && sources.length) playCurrent();
+      });
       playBtn.addEventListener('click', playCurrent);
       autoBox.addEventListener('change', function () {
         const on = !!autoBox.checked;
@@ -30412,35 +31945,54 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       });
 
       const runProbe = function () {
-        if (!TrConf.probe || closed) return;
+        if (!TrConf.probe || closed || document.hidden) return;
+        if (isVideoBusy) {
+          if (!probeDeferredTimer) {
+            probeDeferredTimer = setTimeout(function () {
+              probeDeferredTimer = 0;
+              if (!closed && !document.hidden) runProbe();
+            }, 1200);
+          }
+          return;
+        }
         const token = ++probeToken;
-        const queue = sources.slice(0, 8).filter(function (s) { return s._probe === undefined; });
+        if (probeCtrl) { try { probeCtrl.abort(); } catch (e) {} }
+        probeCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+        const sig = probeCtrl ? probeCtrl.signal : null;
+        const queue = sources.slice(0, 8).filter(function (s) { return s._probe === undefined && !s.hlsUnsupported; });
         if (!queue.length) return;
         queue.forEach(function (s) { s._probe = null; });
         renderRoutes();
-        let running = 0;
+        const activeHosts = new Set();
         const next = function () {
-          if (running >= 2 || !queue.length || closed || token !== probeToken) return;
-          const s = queue.shift();
-          const i = sources.indexOf(s);
-          running++;
-          probeTrailerUrl(s.url).then(async function (ok) {
-            if (ok === false && s.alt && !s._altTried && !closed && token === probeToken) {
-              const altOk = await probeTrailerUrl(s.alt);
-              if (altOk === true) {
-                s._altTried = true;
-                s.url = s.alt;
-                ok = true;
-              }
+          if (closed || document.hidden || token !== probeToken || !queue.length) return;
+          if (isVideoBusy) {
+            if (!probeDeferredTimer) {
+              probeDeferredTimer = setTimeout(function () { probeDeferredTimer = 0; runProbe(); }, 1200);
             }
-            running--;
+            return;
+          }
+          if (activeHosts.size >= 2) return;
+          let pick = -1;
+          for (let k = 0; k < queue.length; k++) {
+            const h = urlHostOf(queue[k].url) || 'default';
+            if (!activeHosts.has(h)) { pick = k; break; }
+          }
+          if (pick < 0) return;
+          const s = queue.splice(pick, 1)[0];
+          const host = urlHostOf(s.url) || 'default';
+          const i = sources.indexOf(s);
+          activeHosts.add(host);
+          probeTrailerUrl(s.url, sig).then(function (ok) {
+            activeHosts.delete(host);
             if (closed || token !== probeToken) return;
-            s._probe = ok === null ? undefined : ok;
-            // 只让「猜测直链」因探测失败标死；DMM/FANZA 已验证的真实地址即使 1 字节探测
-            // 被 CDN 拒绝（403/Range 不支持），也不能判死 —— 视频元素本身仍可能正常播放。
-            // 旧逻辑会把验证源标死，播放失败后自动跳线直接跳过它们，表现为「点开没源，重开才有」。
-            if (ok === false && s.unverified && i !== idx) s._dead = true;
-            renderRoutes();
+            if (ok === 'timeout') {
+              s._probe = 'timeout';
+            } else {
+              s._probe = ok;
+              if (ok === false && s.unverified && i !== idx) s._dead = true;
+            }
+            updateRouteDot(i);
             next();
           });
           next();
@@ -30452,6 +32004,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (closed || !Array.isArray(next)) return;
         const currentUrl = sources[idx] && sources[idx].url;
         const hadFailed = failCount > 0;
+        const prevVerifiedUrls = new Set(sources.filter(function (x) { return !x.unverified; }).map(function (x) { return x.url; }));
         sources = sortSourcesByQuality(next);
         if (currentUrl) {
           const ni = sources.findIndex(function (s) { return s.url === currentUrl; });
@@ -30460,16 +32013,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const cur = sources[idx];
         const currentDead = !cur || !!cur._dead;
         const hasVerifiedAlive = sources.some(function (s) { return !s.unverified && !s._dead; });
-        // 关键修复：首批「猜测直链」先到、播放/加载失败后，后续真正的 DMM 验证源才到；
-        // 旧逻辑只在 !sourceLoaded 时选源，失败过的线路一旦加载过就再也不会切到新源，
-        // 用户看到的就是「明明有预告片，但要点关闭再重开/手动选线路」。
-        // 还没开始播时，若当前只是「猜测直链」而后到的验证源可用，静默升级到验证源；
-        // 已经开始播则不动，避免打断用户。
-        const needUpgrade = !started && cur && cur.unverified && hasVerifiedAlive;
-        if (sources.length && (!sourceLoaded || currentDead || needUpgrade || (hadFailed && hasVerifiedAlive))) {
+        const hasNewVerified = sources.some(function (s) { return !s.unverified && !prevVerifiedUrls.has(s.url); });
+        // 用户已主动拖动过进度条/操作后，不再强行覆盖当前 video.src
+        const needUpgrade = !started && !userInteracted && cur && cur.unverified && hasVerifiedAlive;
+        if (sources.length && (!sourceLoaded || currentDead || needUpgrade || (hadFailed && hasNewVerified))) {
           const prefer = preferredIndex();
           const target = prefer >= 0 ? prefer : 0;
-          selectSource(target, { play: started || TrConf.autoplay, resetFail: true });
+          selectSource(target, { play: started || TrConf.autoplay, resetFail: hasNewVerified });
         }
         renderRoutes();
         if (sources.length && !resolutionComplete) {
@@ -30491,7 +32041,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
 
       activeTrailerSession = { overlay: overlay, close: close, selectSource: selectSource };
 
-      resolveTrailer(code, receiveSources, null).then(function (resolved) {
+      resolveTrailer(code, receiveSources, null, { priority: NET_PRIORITY.CRITICAL }).then(function (resolved) {
         if (closed) return;
         clearTimeout(deadlineTimer);
         resolutionComplete = true;
@@ -30605,8 +32155,21 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const DEF_FILE_TPL = '${code}';
       const DEF_FOLDER_TPL = '${code}';
       const videoHitMem = new Map();
+      const videoHitInFlight = new Map();
       const streamUrlMem = new Map();
+      const dirCache = new Map();
+      const SIGN_CACHE_KEY = 'jf_115_sign_cache_v1';
+      const SIGN_CACHE_TTL = 120 * 1000;
+      const ARCHIVE_LOCK_KEY = 'jf_115_archive_lock_v1';
+      const ARCHIVE_LOCK_TTL = 30 * 1000;
+      const __pan115TabId = 'p115_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+      let signMemCache = null;
+      let signInFlight = null;
       let hitCodeSetCache = null;
+      const sleep115 = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+      const nowMs115 = function () {
+        try { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); } catch (e) { return Date.now(); }
+      };
 
       try {
         if (!GM_getValue('jf_115_tpl_migrated_v741', false)) {
@@ -30709,17 +32272,78 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         };
       }
 
-      // 115 签名（离线接口与部分 webapi 都需要）
-      async function sign() {
-        const r = await gmReq({
-          url: 'https://115.com/?ct=offline&ac=space&_=' + Date.now(), timeout: 12000,
-          headers: { 'Accept': 'application/json, text/plain, */*', 'Referer': 'https://115.com/?tab=offline&mode=wangpan' }
+      // 115 签名（跨页签共享 120s 缓存 + 在途请求合并 + CRITICAL 优先级）
+      function readSignCache() {
+        const now = Date.now();
+        if (signMemCache && signMemCache.sign && signMemCache.time && (now - signMemCache.ts) < SIGN_CACHE_TTL) {
+          return signMemCache;
+        }
+        try {
+          const raw = GM_getValue(SIGN_CACHE_KEY, '');
+          if (raw) {
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (parsed && parsed.sign && parsed.time && (now - Number(parsed.ts || 0)) < SIGN_CACHE_TTL) {
+              signMemCache = parsed;
+              return parsed;
+            }
+          }
+        } catch (e) {}
+        return null;
+      }
+      function invalidateSignCache() {
+        signMemCache = null;
+        try { GM_setValue(SIGN_CACHE_KEY, ''); } catch (e) {}
+      }
+      async function sign(force) {
+        const t0 = nowMs115();
+        if (!force) {
+          const cached = readSignCache();
+          if (cached) {
+            return { sign: cached.sign, time: cached.time, uid: cached.uid, cached: true, elapsedMs: Math.round(nowMs115() - t0) };
+          }
+          if (signInFlight) return signInFlight;
+        } else {
+          invalidateSignCache();
+        }
+        const task = (async function () {
+          const r = await gmReq({
+            url: 'https://115.com/?ct=offline&ac=space&_=' + Date.now(),
+            timeout: 8000,
+            bucket: 'pan115',
+            priority: NET_PRIORITY.CRITICAL,
+            pauseWhenHidden: false,
+            rawStatus: true,
+            headers: { 'Accept': 'application/json, text/plain, */*', 'Origin': 'https://115.com', 'Referer': 'https://115.com/?tab=offline&mode=wangpan' }
+          });
+          if (r && (r.status === 429 || r.status === 503 || r.status === 405)) {
+            __jfNetCooldown('pan115', r.status === 405 ? 20000 : 12000, 'sign_http_' + r.status);
+            const re = new Error('115 签名接口限流（HTTP ' + r.status + '）');
+            re.status = r.status;
+            re.retryable = true;
+            throw re;
+          }
+          const txt = String((r && r.responseText) || '');
+          if (txt.trim().indexOf('<') === 0) {
+            const e = new Error('请先登录 115 账户');
+            e.code = 'PAN115_AUTH';
+            throw e;
+          }
+          let j = null;
+          try { j = JSON.parse(txt); } catch (e) { throw new Error('115 签名响应异常（非 JSON）'); }
+          if (!j || j.state === false || !j.sign || !j.time) {
+            const e = new Error('115 登录失效或签名获取失败');
+            e.code = 'PAN115_AUTH';
+            throw e;
+          }
+          const entry = { sign: j.sign, time: j.time, uid: j.user_id, ts: Date.now() };
+          signMemCache = entry;
+          try { GM_setValue(SIGN_CACHE_KEY, JSON.stringify(entry)); } catch (e) {}
+          return { sign: entry.sign, time: entry.time, uid: entry.uid, cached: false, elapsedMs: Math.round(nowMs115() - t0) };
+        })().finally(function () {
+          if (signInFlight === task) signInFlight = null;
         });
-        const txt = r.responseText || '';
-        if (txt.indexOf('<') === 0) { const e = new Error('请先登录 115 账户'); e.code = 'PAN115_AUTH'; throw e; }
-        const j = JSON.parse(txt);
-        if (!j || !j.sign || !j.time) throw new Error('115 签名获取失败');
-        return { sign: j.sign, time: j.time, uid: j.user_id };
+        if (!force) signInFlight = task;
+        return task;
       }
 
       function postForm(url, params, label) {
@@ -30736,17 +32360,20 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         });
       }
 
-      // 列目录（支持跨分页全量读取，突破单次 500 条截断；保留真实 fid、parentCid、size、pickcode、isVideo）
+      // 列目录（支持跨分页全量读取，页间 160ms 节流防风控；保留真实 fid、parentCid、size、pickcode、isVideo）
       async function listDir(cid, maxItems) {
         const targetCid = String(cid || '0').trim() || '0';
         const limit = 500;
         const cap = maxItems || 5000;
         let offset = 0;
         let all = [];
+        let pageIdx = 0;
         while (offset < cap) {
+          if (pageIdx > 0) await sleep115(160);
+          pageIdx++;
           const url = 'https://webapi.115.com/files?aid=1&cid=' + encodeURIComponent(targetCid) +
             '&offset=' + offset + '&limit=' + limit + '&show_dir=1&o=file_name&asc=1&natsort=1&format=json';
-          const r = await gmReq({ url: url, timeout: 15000, headers: { 'Accept': 'application/json', 'Referer': 'https://115.com/' } });
+          const r = await gmReq({ url: url, timeout: 15000, bucket: 'pan115', headers: { 'Accept': 'application/json', 'Referer': 'https://115.com/' } });
           const txt = r.responseText || '{}';
           if (txt.trim().indexOf('<') === 0) throw new Error('115 未登录或会话已过期');
           let j;
@@ -30765,31 +32392,51 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       async function mkdir(parentCid, name) {
         return postForm('https://webapi.115.com/files/add', { pid: parentCid || '0', cname: name }, '新建目录');
       }
-      // 幂等创建/查找多级目录路径（如「云下载/博多彩葉」），存在同名目录时直接复用，绝不报错或重复创建
+      // 幂等创建/查找多级目录路径（带 dirCache 复用目录映射，避免逐级重复 listDir）
       async function ensureDirPath(baseCid, rawPath) {
         const segs = String(rawPath || '').split(/[\/\\]+/).map(function (s) {
           return s.replace(/[:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim();
         }).filter(Boolean);
         let curCid = String(baseCid || '0').trim() || '0';
+        const DIR_CACHE_TTL = 5 * 60 * 1000;
         for (const seg of segs) {
-          let children = await listDir(curCid);
-          let existing = children.find(function (c) { return c.dir && c.name === seg; });
-          if (existing && existing.cid) {
-            curCid = existing.cid;
-          } else {
-            let nextCid = '';
+          const segKey = curCid + '::' + seg;
+          const cachedSeg = dirCache.get(segKey);
+          if (cachedSeg && (Date.now() - cachedSeg.ts) < DIR_CACHE_TTL && cachedSeg.cid) {
+            curCid = cachedSeg.cid;
+            continue;
+          }
+          const mapKey = '__dirmap::' + curCid;
+          let dirMapEntry = dirCache.get(mapKey);
+          let dirMap = (dirMapEntry && (Date.now() - dirMapEntry.ts) < DIR_CACHE_TTL) ? dirMapEntry.map : null;
+          if (!dirMap) {
+            const children = await listDir(curCid);
+            dirMap = new Map();
+            children.forEach(function (c) {
+              if (c.dir && c.cid && c.name) dirMap.set(c.name, c.cid);
+            });
+            memCacheSetCapped(dirCache, mapKey, { ts: Date.now(), map: dirMap }, 100);
+          }
+          let nextCid = dirMap.get(seg) || '';
+          if (!nextCid) {
             try {
               const mk = await mkdir(curCid, seg);
               nextCid = String((mk && (mk.cid || mk.file_id || mk.category_id || mk.id)) || '');
             } catch (e) {
-              children = await listDir(curCid);
-              existing = children.find(function (c) { return c.dir && c.name === seg; });
-              if (existing && existing.cid) nextCid = existing.cid;
-              else throw e;
+              const children = await listDir(curCid);
+              dirMap = new Map();
+              children.forEach(function (c) {
+                if (c.dir && c.cid && c.name) dirMap.set(c.name, c.cid);
+              });
+              memCacheSetCapped(dirCache, mapKey, { ts: Date.now(), map: dirMap }, 100);
+              nextCid = dirMap.get(seg) || '';
+              if (!nextCid) throw e;
             }
             if (!nextCid || nextCid === '0') throw new Error('无法创建目录：' + seg);
-            curCid = nextCid;
+            dirMap.set(seg, nextCid);
           }
+          memCacheSetCapped(dirCache, segKey, { ts: Date.now(), cid: nextCid }, 300);
+          curCid = nextCid;
         }
         return curCid;
       }
@@ -30797,7 +32444,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       async function rename(fid, name) {
         return postForm('https://webapi.115.com/files/edit', { fid: fid, file_name: name }, '改名');
       }
-      // 移动（修复 115 接口目标目录参数名必须为 pid，旧写 to_cid 会被 115 默认移入 pid=0 根目录！）
+      // 移动（按 50 项分片并间隔 220ms 防风控；严格校验目标 pid 非 0）
       async function move(fids, cid) {
         const list = (fids || []).filter(Boolean);
         if (!list.length) return null;
@@ -30805,33 +32452,47 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (!targetPid || targetPid === '0' || !/^\d+$/.test(targetPid)) {
           throw new Error('安全拦截：目标目录 CID 无效，已拒绝移动到根目录');
         }
-        const body = list.map(function (id, idx) {
-          return encodeURIComponent('fid[' + idx + ']') + '=' + encodeURIComponent(id);
-        }).concat(['pid=' + encodeURIComponent(targetPid)]).join('&');
-        const r = await gmReq({
-          url: 'https://webapi.115.com/files/move', method: 'POST', timeout: 15000,
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': 'https://115.com', 'Referer': 'https://115.com/' },
-          data: body
-        });
-        const j = JSON.parse(r.responseText || '{}');
-        if (j.state === false) throw new Error('移动失败: ' + (j.error_msg || j.error || j.msg || '未知'));
-        return j;
+        let lastRes = null;
+        const CHUNK = 50;
+        for (let i = 0; i < list.length; i += CHUNK) {
+          if (i > 0) await sleep115(220);
+          const part = list.slice(i, i + CHUNK);
+          const body = part.map(function (id, idx) {
+            return encodeURIComponent('fid[' + idx + ']') + '=' + encodeURIComponent(id);
+          }).concat(['pid=' + encodeURIComponent(targetPid)]).join('&');
+          const r = await gmReq({
+            url: 'https://webapi.115.com/files/move', method: 'POST', timeout: 15000, bucket: 'pan115',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': 'https://115.com', 'Referer': 'https://115.com/' },
+            data: body
+          });
+          const j = JSON.parse(r.responseText || '{}');
+          if (j.state === false) throw new Error('移动失败: ' + (j.error_msg || j.error || j.msg || '未知'));
+          lastRes = j;
+        }
+        return lastRes;
       }
-      // 删除进回收站
+      // 删除进回收站（按 50 项分片并间隔 220ms 防风控）
       async function remove(fids, parentCid) {
         const list = (fids || []).filter(Boolean);
         if (!list.length) return null;
-        const body = list.map(function (id, idx) {
-          return encodeURIComponent('fid[' + idx + ']') + '=' + encodeURIComponent(id);
-        }).concat(parentCid ? ['pid=' + encodeURIComponent(parentCid)] : []).concat(['ignore_warn=1']).join('&');
-        const r = await gmReq({
-          url: 'https://webapi.115.com/rb/delete', method: 'POST', timeout: 15000,
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': 'https://115.com', 'Referer': 'https://115.com/' },
-          data: body
-        });
-        const j = JSON.parse(r.responseText || '{}');
-        if (j.state === false) throw new Error('删除失败: ' + (j.error_msg || j.error || j.msg || '未知'));
-        return j;
+        let lastRes = null;
+        const CHUNK = 50;
+        for (let i = 0; i < list.length; i += CHUNK) {
+          if (i > 0) await sleep115(220);
+          const part = list.slice(i, i + CHUNK);
+          const body = part.map(function (id, idx) {
+            return encodeURIComponent('fid[' + idx + ']') + '=' + encodeURIComponent(id);
+          }).concat(parentCid ? ['pid=' + encodeURIComponent(parentCid)] : []).concat(['ignore_warn=1']).join('&');
+          const r = await gmReq({
+            url: 'https://webapi.115.com/rb/delete', method: 'POST', timeout: 15000, bucket: 'pan115',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': 'https://115.com', 'Referer': 'https://115.com/' },
+            data: body
+          });
+          const j = JSON.parse(r.responseText || '{}');
+          if (j.state === false) throw new Error('删除失败: ' + (j.error_msg || j.error || j.msg || '未知'));
+          lastRes = j;
+        }
+        return lastRes;
       }
       // 搜索（按番号找已存在的文件与文件夹）
       async function search(kw) {
@@ -30868,7 +32529,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return false;
       }
 
-      // 按番号在 115 云盘精准查找视频文件（直接命中文件 + 自动下钻匹配番号文件夹）
+      // 按番号在 115 云盘精准查找视频文件（在途合并去重，根治详情页双发 files/search + 双倍下钻 listDir）
       async function findVideosByCode(code, force) {
         const norm = normalizeCode(code);
         if (!norm) return [];
@@ -30876,34 +32537,40 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           const cached = videoHitMem.get(norm);
           if (Date.now() - cached.ts < 5 * 60 * 1000) return cached.items;
         }
-        const items = await search(norm);
-        const videos = [];
-        const seenFid = new Set();
-        const addVideo = function (v) {
-          if (!v || !v.isVideo || !v.pickcode || seenFid.has(v.fid)) return;
-          // 排除 < 40MB 的样片预告，保留正片
-          if (v.size > 0 && v.size < 40 * 1048576 && /sample|preview|trailer/i.test(v.name)) return;
-          seenFid.add(v.fid);
-          videos.push(v);
-        };
-        items.forEach(function (it) {
-          if (it.isVideo && matchesMovieCode(it.name, norm)) addVideo(it);
+        if (!force && videoHitInFlight.has(norm)) return videoHitInFlight.get(norm);
+        const task = (async function () {
+          const items = await search(norm);
+          const videos = [];
+          const seenFid = new Set();
+          const addVideo = function (v) {
+            if (!v || !v.isVideo || !v.pickcode || seenFid.has(v.fid)) return;
+            if (v.size > 0 && v.size < 40 * 1048576 && /sample|preview|trailer/i.test(v.name)) return;
+            seenFid.add(v.fid);
+            videos.push(v);
+          };
+          items.forEach(function (it) {
+            if (it.isVideo && matchesMovieCode(it.name, norm)) addVideo(it);
+          });
+          const matchedDirs = items.filter(function (it) {
+            return it.dir && it.cid && matchesMovieCode(it.name, norm);
+          }).slice(0, 3);
+          for (const dir of matchedDirs) {
+            try {
+              const sub = await listDir(dir.cid);
+              sub.forEach(function (f) {
+                if (f.isVideo && (matchesMovieCode(f.name, norm) || f.size >= 150 * 1048576)) addVideo(f);
+              });
+            } catch (e) {}
+          }
+          videos.sort(function (a, b) { return (b.size || 0) - (a.size || 0); });
+          memCacheSetCapped(videoHitMem, norm, { ts: Date.now(), items: videos }, 300);
+          markCodeHit115(norm, videos.length > 0);
+          return videos;
+        })().finally(function () {
+          if (videoHitInFlight.get(norm) === task) videoHitInFlight.delete(norm);
         });
-        const matchedDirs = items.filter(function (it) {
-          return it.dir && it.cid && matchesMovieCode(it.name, norm);
-        }).slice(0, 3);
-        for (const dir of matchedDirs) {
-          try {
-            const sub = await listDir(dir.cid);
-            sub.forEach(function (f) {
-              if (f.isVideo && (matchesMovieCode(f.name, norm) || f.size >= 150 * 1048576)) addVideo(f);
-            });
-          } catch (e) {}
-        }
-        videos.sort(function (a, b) { return (b.size || 0) - (a.size || 0); });
-        memCacheSetCapped(videoHitMem, norm, { ts: Date.now(), items: videos }, 300);
-        markCodeHit115(norm, videos.length > 0);
-        return videos;
+        if (!force) videoHitInFlight.set(norm, task);
+        return task;
       }
 
       function uaForPlayer(player) {
@@ -31254,57 +32921,163 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return { ok: true, cleaned: cleaned, renamed: renamed, moved: moved, path: fullRelPath, destCid: destCid };
       }
 
-      // 离线推送后静默轮询秒传并自动归档（3.5s / 8s / 15s 三次轻量探测）
-      function scheduleSilentArchiveAfterPush(link, targetCid) {
-        const code = (typeof currentPageCode === 'function' ? currentPageCode() : '') || codeOf(link);
-        const metaSnapshot = extractPageMeta();
-        const btihMatch = String(link || '').match(/xt=urn:btih:([a-f0-9]{40})/i);
-        const btih = btihMatch ? btihMatch[1].toLowerCase() : '';
-        const delays = [3500, 8500, 16000];
-        let done = false;
-        delays.forEach(function (ms) {
-          setTimeout(async function () {
-            if (done) return;
-            try {
-              const r = await gmReq({
-                url: 'https://115.com/web/lixian/?ct=lixian&ac=task_lists&page=1&_=' + Date.now(),
-                headers: { 'Accept': 'application/json, text/plain, */*', 'Referer': 'https://115.com/' }, timeout: 9000
-              });
-              const j = JSON.parse(r.responseText || '{}');
-              const tasks = j.tasks || j.data || [];
+      // 单一全局合并轮询静默归档调度器（每任务独立 3s → 7s → 15s + 跨页签租约锁防并发归档）
+      const silentArchivePending = [];
+      const SILENT_ARCHIVE_DELAYS = [3000, 7000, 15000];
+      let silentArchiveTimer = 0;
+      function extractArchiveHashKey(link) {
+        const s = String(link || '');
+        const ed = s.match(/^ed2k:\/\/\|file\|[^|]+\|\d+\|([a-f0-9]{32})\|/i);
+        if (ed) return { hashKey: 'ed2k:' + ed[1].toLowerCase(), btih: '' };
+        const bt = s.match(/xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})/i);
+        if (bt) return { hashKey: 'btih:' + bt[1].toLowerCase(), btih: bt[1].toLowerCase() };
+        return { hashKey: '', btih: '' };
+      }
+      function acquireArchiveLease() {
+        const now = Date.now();
+        try {
+          const raw = GM_getValue(ARCHIVE_LOCK_KEY, '');
+          if (raw) {
+            const lock = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (lock && lock.tabId !== __pan115TabId && Number(lock.until || 0) > now) return false;
+          }
+          GM_setValue(ARCHIVE_LOCK_KEY, JSON.stringify({ tabId: __pan115TabId, until: now + ARCHIVE_LOCK_TTL }));
+          return true;
+        } catch (e) { return true; }
+      }
+      function releaseArchiveLease() {
+        try {
+          const raw = GM_getValue(ARCHIVE_LOCK_KEY, '');
+          if (raw) {
+            const lock = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (lock && lock.tabId === __pan115TabId) GM_setValue(ARCHIVE_LOCK_KEY, '');
+          }
+        } catch (e) {}
+      }
+      function stopSilentArchiveTimer() {
+        if (silentArchiveTimer) { clearTimeout(silentArchiveTimer); silentArchiveTimer = 0; }
+      }
+      function bumpPendingArchiveAttempts(pollNow) {
+        for (let i = silentArchivePending.length - 1; i >= 0; i--) {
+          const entry = silentArchivePending[i];
+          if (Number(entry.nextAt || 0) > pollNow + 50) continue;
+          entry.attempts = Number(entry.attempts || 0) + 1;
+          if (entry.attempts >= Number(entry.maxAttempts || 3)) {
+            silentArchivePending.splice(i, 1);
+          } else {
+            const stepIdx = Math.min(entry.attempts, SILENT_ARCHIVE_DELAYS.length - 1);
+            entry.nextAt = Date.now() + SILENT_ARCHIVE_DELAYS[stepIdx];
+          }
+        }
+      }
+      function scheduleNextSilentArchivePoll(forceDelayMs) {
+        stopSilentArchiveTimer();
+        if (!silentArchivePending.length) return;
+        const now = Date.now();
+        let nextAt = Infinity;
+        if (typeof forceDelayMs === 'number' && forceDelayMs >= 0) {
+          nextAt = now + forceDelayMs;
+        } else {
+          for (let i = 0; i < silentArchivePending.length; i++) {
+            const at = Number(silentArchivePending[i].nextAt || 0);
+            if (at < nextAt) nextAt = at;
+          }
+        }
+        const waitMs = Math.max(0, nextAt - now);
+        silentArchiveTimer = setTimeout(async function () {
+          silentArchiveTimer = 0;
+          if (!silentArchivePending.length) return;
+          const pollNow = Date.now();
+          const hasDue = silentArchivePending.some(function (x) { return Number(x.nextAt || 0) <= pollNow + 50; });
+          if (!hasDue) {
+            scheduleNextSilentArchivePoll();
+            return;
+          }
+          if (!acquireArchiveLease()) {
+            // 锁被其他标签页占用：3s 后重探，不递增任何任务的 attempts
+            scheduleNextSilentArchivePoll(3000);
+            return;
+          }
+          try {
+            const r = await gmReq({
+              url: 'https://115.com/web/lixian/?ct=lixian&ac=task_lists&page=1&_=' + Date.now(),
+              headers: { 'Accept': 'application/json, text/plain, */*', 'Referer': 'https://115.com/' },
+              timeout: 9000,
+              bucket: 'pan115',
+              priority: NET_PRIORITY.NORMAL
+            });
+            const j = JSON.parse(r.responseText || '{}');
+            const tasks = j.tasks || j.data || [];
+            for (let i = silentArchivePending.length - 1; i >= 0; i--) {
+              const entry = silentArchivePending[i];
+              if (Number(entry.nextAt || 0) > pollNow + 50) continue;
               const hit = tasks.find(function (t) {
                 if (!t) return false;
-                if (btih && t.info_hash && String(t.info_hash).toLowerCase() === btih) return true;
-                if (code && matchesMovieCode(t.name || '', code)) return true;
+                if (entry.btih && t.info_hash && String(t.info_hash).toLowerCase() === entry.btih) return true;
+                if (entry.code && matchesMovieCode(t.name || '', entry.code)) return true;
                 return false;
               });
               if (hit && Number(hit.status) === 2) {
-                done = true;
+                silentArchivePending.splice(i, 1);
                 const primaryCid = String(hit.file_id || '').trim();
-                const fallbackCid = String(hit.wp_path_id || targetCid || '0').trim() || '0';
-                // 多文件离线任务 hit.file_id 为生成的子目录 CID；单文件任务（如 ed2k）hit.file_id 为文件 ID，
-                // 直接列目录会失败或为空，必须自动回退至 wp_path_id / targetCid
+                const fallbackCid = String(hit.wp_path_id || entry.targetCid || '0').trim() || '0';
                 let res = null;
                 if (primaryCid && primaryCid !== '0' && primaryCid !== fallbackCid) {
-                  try {
-                    res = await executeAutoArchive(primaryCid, code, metaSnapshot);
-                  } catch (e) { res = null; }
+                  try { res = await executeAutoArchive(primaryCid, entry.code, entry.metaSnapshot); } catch (e) { res = null; }
                 }
                 if (!res || !res.ok) {
-                  res = await executeAutoArchive(fallbackCid, code, metaSnapshot);
+                  res = await executeAutoArchive(fallbackCid, entry.code, entry.metaSnapshot);
                 }
                 if (res && res.ok) {
-                  magToast('✨ 115 秒传并自动归档完成 → ' + (res.path || code), true);
+                  magToast('✨ 115 秒传并自动归档完成 → ' + (res.path || entry.code), true);
                   if (typeof injectPan115PlayButton === 'function') {
                     const oldWrap = document.querySelector('.jf-pan115-play-wrap');
                     if (oldWrap) oldWrap.remove();
                     injectPan115PlayButton();
                   }
                 }
+              } else {
+                entry.attempts = Number(entry.attempts || 0) + 1;
+                if (entry.attempts >= Number(entry.maxAttempts || 3)) {
+                  silentArchivePending.splice(i, 1);
+                } else {
+                  const stepIdx = Math.min(entry.attempts, SILENT_ARCHIVE_DELAYS.length - 1);
+                  entry.nextAt = Date.now() + SILENT_ARCHIVE_DELAYS[stepIdx];
+                }
               }
-            } catch (e) {}
-          }, ms);
+            }
+          } catch (e) {
+            bumpPendingArchiveAttempts(pollNow);
+          } finally {
+            releaseArchiveLease();
+          }
+          if (silentArchivePending.length) scheduleNextSilentArchivePoll();
+          else stopSilentArchiveTimer();
+        }, waitMs);
+      }
+      function scheduleSilentArchiveAfterPush(link, targetCid) {
+        const code = (typeof currentPageCode === 'function' ? currentPageCode() : '') || codeOf(link);
+        const metaSnapshot = extractPageMeta();
+        const hashInfo = extractArchiveHashKey(link);
+        const dup = silentArchivePending.some(function (x) {
+          if (hashInfo.hashKey && x.hashKey) return x.hashKey === hashInfo.hashKey;
+          if (!hashInfo.hashKey && !x.hashKey) return Boolean(code && x.code === code && x.targetCid === targetCid);
+          return false;
         });
+        if (!dup) {
+          silentArchivePending.push({
+            link: link,
+            code: code,
+            hashKey: hashInfo.hashKey,
+            btih: hashInfo.btih,
+            targetCid: targetCid,
+            metaSnapshot: metaSnapshot,
+            attempts: 0,
+            maxAttempts: 3,
+            nextAt: Date.now() + SILENT_ARCHIVE_DELAYS[0]
+          });
+        }
+        scheduleNextSilentArchivePoll();
       }
 
       /* ---- Apple TV 毛玻璃整理面板 ---- */
@@ -31513,7 +33286,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
 
       return {
-        conf: conf, setConf: setConf, sign: sign, listDir: listDir, mkdir: mkdir, ensureDirPath: ensureDirPath,
+        conf: conf, setConf: setConf, sign: sign, invalidateSignCache: invalidateSignCache, listDir: listDir, mkdir: mkdir, ensureDirPath: ensureDirPath,
         rename: rename, move: move, remove: remove, search: search,
         findVideosByCode: findVideosByCode, resolveStreamUrl: resolveStreamUrl,
         launchExternalPlayer: launchExternalPlayer, formatBytes: formatBytes,
@@ -31545,78 +33318,163 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const m = s.match(/^(magnet:\?xt=urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})(?:&[a-z0-9_.-]+=[a-z0-9%._~+:-]*)*)/i);
       return m ? m[1] : null;
     }
+    const pushInFlight115 = new Map();
+    function push115HashKey(target) {
+      const s = String(target || '');
+      const ed = s.match(/^ed2k:\/\/\|file\|[^|]+\|\d+\|([a-f0-9]{32})\|/i);
+      if (ed) return 'ed2k:' + ed[1].toLowerCase();
+      const bt = s.match(/xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})/i);
+      if (bt) return 'btih:' + bt[1].toLowerCase();
+      return s;
+    }
+    function pushNowMs() {
+      try { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); } catch (e) { return Date.now(); }
+    }
     function pushTo115(link, opts) {
       opts = opts || {};
-      return new Promise(function (resolve) {
-        let settled = false;
+      const rawStr = String(link || '').trim();
+      const isEd2k = /^ed2k:\/\//i.test(rawStr);
+      const isMagnet = /^magnet:/i.test(rawStr);
+      const target = isEd2k ? normalizeEd2kLink(rawStr) : (isMagnet ? normalizeMagnetLink(rawStr) : rawStr);
+      if (isEd2k && !target) {
+        const m = '❌ ed2k 链接格式不正确';
+        if (!opts.silent) { try { magToast(m, false); } catch (e) {} }
+        return Promise.resolve({ ok: false, message: m, retryable: false });
+      }
+      if (isMagnet && !target) {
+        const m = '❌ 磁力链接格式不正确';
+        if (!opts.silent) { try { magToast(m, false); } catch (e) {} }
+        return Promise.resolve({ ok: false, message: m, retryable: false });
+      }
+      if (!target) {
+        const m = '❌ 链接为空';
+        if (!opts.silent) { try { magToast(m, false); } catch (e) {} }
+        return Promise.resolve({ ok: false, message: m, retryable: false });
+      }
+      const dedupeKey = push115HashKey(target);
+      const prevEntry = pushInFlight115.get(dedupeKey);
+      if (!opts._signRetried && !opts._bypassDedupe && prevEntry && (Date.now() - prevEntry.ts) < 3000) {
+        return prevEntry.promise;
+      }
+
+      const taskPromise = (async function () {
+        const t0 = pushNowMs();
+        let tSign = Number(opts._accSignMs || 0);
+        let tSubmit = 0;
+        let signCached = false;
         const finish = function (ok, message, extra) {
-          if (settled) return;
-          settled = true;
+          const tTotal = Math.round(pushNowMs() - t0 + Number(opts._accPriorMs || 0));
+          const timing = { tSign: Math.round(tSign), tSubmit: Math.round(tSubmit), tTotal: tTotal, signCached: signCached };
           if (!opts.silent) { try { magToast(message, ok); } catch (e) {} }
-          resolve(Object.assign({ ok: !!ok, message: message }, extra || {}));
+          return Object.assign({ ok: !!ok, message: message, timing: timing }, extra || {});
         };
-        const rawStr = String(link || '').trim();
-        const isEd2k = /^ed2k:\/\//i.test(rawStr);
-        const isMagnet = /^magnet:/i.test(rawStr);
-        const target = isEd2k ? normalizeEd2kLink(rawStr) : (isMagnet ? normalizeMagnetLink(rawStr) : rawStr);
-        if (isEd2k && !target) { finish(false, '❌ ed2k 链接格式不正确'); return; }
-        if (isMagnet && !target) { finish(false, '❌ 磁力链接格式不正确'); return; }
-        if (!target) { finish(false, '❌ 链接为空'); return; }
-        GM_xmlhttpRequest({
-          method: 'GET', url: 'https://115.com/?ct=offline&ac=space&_=' + Date.now(), anonymous: false,
-          headers: { 'Accept': 'application/json, text/plain, */*', 'Origin': 'https://115.com', 'Referer': 'https://115.com/?tab=offline&mode=wangpan' },
-          onload: function (signResponse) {
-            let signInfo = null;
-            try { signInfo = JSON.parse(signResponse.responseText); } catch (e) {}
-            if (!signInfo || !signInfo.state || !signInfo.sign || !signInfo.time) {
-              finish(false, '❌ 115登录失效或签名获取失败', { retryable: false });
-              return;
+
+        let signInfo;
+        const sStart = pushNowMs();
+        try {
+          signInfo = await Pan115.sign(Boolean(opts._forceSign));
+          signCached = Boolean(signInfo.cached && !opts._signRetried);
+          tSign += Math.round(pushNowMs() - sStart);
+        } catch (err) {
+          tSign += Math.round(pushNowMs() - sStart);
+          const msg = (err && err.message) ? err.message : '115 签名获取失败';
+          return finish(false, '❌ ' + msg, { retryable: Boolean(err && err.retryable) || /network|timeout/i.test(msg) });
+        }
+
+        const data = new URLSearchParams();
+        data.set('url', target); data.set('sign', signInfo.sign); data.set('time', signInfo.time);
+        const cid = (MagConf.u115Cid || '').trim();
+        if (cid) data.set('wp_path_id', cid);
+
+        const subStart = pushNowMs();
+        let response;
+        try {
+          response = await gmReq({
+            method: 'POST',
+            url: 'https://115.com/web/lixian/?ct=lixian&ac=add_task_url',
+            timeout: 10000,
+            bucket: 'pan115',
+            priority: NET_PRIORITY.CRITICAL,
+            pauseWhenHidden: false,
+            rawStatus: true,
+            anonymous: false,
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'Accept': 'application/json, text/javascript, */*; q=0.01',
+              'Origin': 'https://115.com', 'Referer': 'https://115.com/?tab=offline&mode=wangpan',
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            data: data.toString()
+          });
+          tSubmit = Math.round(pushNowMs() - subStart);
+        } catch (err) {
+          tSubmit = Math.round(pushNowMs() - subStart);
+          const msg = (err && err.message === 'timeout') ? '❌ 115 推送超时' : '❌ 115 推送请求失败';
+          return finish(false, msg, { retryable: true });
+        }
+
+        const status = Number(response && response.status || 0);
+        const bodyTxt = String((response && response.responseText) || '');
+        if (status === 429 || status === 405 || status === 503 || (/^\s*<(?:!doctype|html)/i.test(bodyTxt))) {
+          __jfNetCooldown('pan115', (status === 405 || /^\s*</i.test(bodyTxt)) ? 20000 : 12000, 'push_http_' + status);
+          return finish(false, '❌ 115 风控/限流（HTTP ' + (status || '?') + '）', { retryable: true, status: status });
+        }
+
+        let res = null;
+        try { res = JSON.parse(bodyTxt); } catch (e) {
+          __jfNetCooldown('pan115', 15000, 'push_non_json');
+          return finish(false, '❌ 115 响应解析失败（可能触发验证）', { retryable: true });
+        }
+        if (res && res.state) {
+          const totalMs = Math.round(pushNowMs() - t0 + Number(opts._accPriorMs || 0));
+          const timingTip = totalMs + 'ms｜签名' + (signCached ? '缓存' : (Math.round(tSign) + 'ms')) + '｜提交' + tSubmit + 'ms';
+          const okMsg = (cid ? '✅ 已推送 115 指定目录' : '✅ 已推送 115') + '（' + timingTip + '）';
+          const out = finish(true, okMsg);
+          try {
+            const pConf = Pan115.conf();
+            if (pConf.autoSilentArchive) {
+              Pan115.scheduleSilentArchiveAfterPush(target, cid);
             }
-            const data = new URLSearchParams();
-            data.set('url', target); data.set('sign', signInfo.sign); data.set('time', signInfo.time);
-            const cid = (MagConf.u115Cid || '').trim();
-            if (cid) data.set('wp_path_id', cid);
-            GM_xmlhttpRequest({
-              method: 'POST', url: 'https://115.com/web/lixian/?ct=lixian&ac=add_task_url', anonymous: false,
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'Accept': 'application/json, text/javascript, */*; q=0.01',
-                'Origin': 'https://115.com', 'Referer': 'https://115.com/?tab=offline&mode=wangpan',
-                'X-Requested-With': 'XMLHttpRequest'
-              },
-              data: data.toString(),
-              onload: function (response) {
-                try {
-                  const res = JSON.parse(response.responseText);
-                  if (res.state) {
-                    finish(true, cid ? '✅ 已发送到 115 指定目录' : '✅ 已发送到 115');
-                    try {
-                      const pConf = Pan115.conf();
-                      if (pConf.autoSilentArchive) {
-                        Pan115.scheduleSilentArchiveAfterPush(target, cid);
-                      }
-                      if (pConf.autoOrganize) {
-                        setTimeout(function () {
-                          try { Pan115.openPanel(currentPageCode ? currentPageCode() : '', cid); } catch (e) {}
-                        }, 400);
-                      }
-                    } catch (e) {}
-                  } else {
-                    const msg = String(res.error_msg || res.msg || '未知错误');
-                    // 115 对重复链接返回的也是 state:false，单独给更明确的提示
-                    if (/任务已存在|重复的链接/.test(msg)) finish(false, '⚠️ 115 里已有这个任务', { retryable: false, duplicate: true });
-                    else finish(false, '❌ 115错误: ' + msg, { retryable: false });
-                  }
-                } catch (e) { finish(false, '❌ 115 响应解析失败', { retryable: false }); }
-              },
-              onerror: function () { finish(false, '❌ 115 推送请求失败', { retryable: true }); },
-              ontimeout: function () { finish(false, '❌ 115 推送超时', { retryable: true }); }
-            });
-          },
-          onerror: function () { finish(false, '❌ 115 签名请求失败', { retryable: true }); },
-          ontimeout: function () { finish(false, '❌ 115 签名请求超时', { retryable: true }); }
+            if (pConf.autoOrganize) {
+              setTimeout(function () {
+                try { Pan115.openPanel(currentPageCode ? currentPageCode() : '', cid); } catch (e) {}
+              }, 400);
+            }
+          } catch (e) {}
+          return out;
+        }
+        const msg = String((res && (res.error_msg || res.msg)) || '未知错误');
+        const errNo = String((res && (res.errNo || res.errno || res.error_code)) || '');
+        if (/任务已存在|重复的链接/.test(msg)) {
+          return finish(false, '⚠️ 115 里已有这个任务', { retryable: false, duplicate: true });
+        }
+        if (!opts._signRetried && /sign|签名|超时|验证|expired/i.test(msg + ' ' + errNo)) {
+          if (Pan115.invalidateSignCache) Pan115.invalidateSignCache();
+          return pushTo115(link, Object.assign({}, opts, {
+            _signRetried: true,
+            _forceSign: true,
+            _accSignMs: tSign,
+            _accPriorMs: Math.round(pushNowMs() - t0 + Number(opts._accPriorMs || 0))
+          }));
+        }
+        return finish(false, '❌ 115错误: ' + msg, { retryable: false });
+      })();
+
+      if (!opts._signRetried) {
+        const entry = { ts: Date.now(), promise: taskPromise };
+        pushInFlight115.set(dedupeKey, entry);
+        taskPromise.then(function (res) {
+          if (!res || (!res.ok && !res.duplicate)) {
+            if (pushInFlight115.get(dedupeKey) === entry) pushInFlight115.delete(dedupeKey);
+          }
+        }, function () {
+          if (pushInFlight115.get(dedupeKey) === entry) pushInFlight115.delete(dedupeKey);
         });
-      });
+        setTimeout(function () {
+          if (pushInFlight115.get(dedupeKey) === entry) pushInFlight115.delete(dedupeKey);
+        }, 3000);
+      }
+      return taskPromise;
     }
     // 115 任务状态回查：按 ed2k 文件名 / magnet dn 匹配最新任务列表
     function push115Name(link) {
@@ -31654,20 +33512,27 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return '';
       } catch (e) { return ''; }
     }
-    // 单条推送的重试版：网络/超时最多重试 2 次，重复/配额/登录错误不重试
+    // 单条推送的重试版：支持 onRetry(attempt, max) 回调与 jitter 退避
     async function push115Retry(link, opts) {
       opts = opts || {};
+      const maxAttempts = 3;
       let res = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        res = await pushTo115(link, { silent: true });
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0 && typeof opts.onRetry === 'function') {
+          try { opts.onRetry(attempt + 1, maxAttempts); } catch (e) {}
+        }
+        res = await pushTo115(link, attempt > 0 ? { silent: true, _bypassDedupe: true } : { silent: true });
         if (res.ok || !res.retryable) break;
-        await new Promise(function (r) { setTimeout(r, 700 * (attempt + 1)); });
+        if (attempt < maxAttempts - 1) {
+          const delay = Math.round(500 * (attempt + 1) + Math.random() * 350);
+          await new Promise(function (r) { setTimeout(r, delay); });
+        }
       }
       if (!res) res = { ok: false, message: '❌ 115 推送失败' };
       if (!opts.silent) { try { magToast(res.message, res.ok); } catch (e) {} }
       return res;
     }
-    // 批量推送：并发 2，网络/超时失败自动重试 2 次；重复/配额/登录错误不重试
+    // 批量推送：批次前预取 1 次 sign + 任务间 260ms 节流防风控
     async function push115Batch(links, onProgress) {
       const list = [];
       (links || []).forEach(function (x) {
@@ -31675,6 +33540,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (v && list.indexOf(v) < 0) list.push(v);
       });
       const total = list.length;
+      if (total > 0) {
+        try { await Pan115.sign(); } catch (e) {}
+      }
       let done = 0, ok = 0, fail = 0;
       const queue = list.slice();
       const worker = async function () {
@@ -31684,6 +33552,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           done++;
           if (res && res.ok) ok++; else fail++;
           if (typeof onProgress === 'function') { try { onProgress(done, total, res, link); } catch (e) {} }
+          if (queue.length) await new Promise(function (r) { setTimeout(r, 260 + Math.round(Math.random() * 120)); });
         }
       };
       const workers = [];
@@ -31833,7 +33702,18 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         btn.onclick = function (e) {
           e.stopPropagation();
           if (type === 'check') action(btn);
-          else { setMagBtnActive(btn, group); action(); }
+          else if (type === '115') {
+            if (btn.dataset.jfBusy === '1') return;
+            btn.dataset.jfBusy = '1';
+            btn.style.opacity = '0.5';
+            btn.style.pointerEvents = 'none';
+            setMagBtnActive(btn, group);
+            Promise.resolve(action(btn)).finally(function () {
+              btn.dataset.jfBusy = '0';
+              btn.style.opacity = '';
+              btn.style.pointerEvents = '';
+            });
+          } else { setMagBtnActive(btn, group); action(btn); }
         };
         group.appendChild(btn);
       };
@@ -31843,23 +33723,32 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         magToast(processed !== link ? '📋 精简链接已复制' : '📋 链接已复制');
       });
       if (MagConf.enableQb && !isEd2k) addBtn('qb', MAG_ICONS.qb, '推送至 qB', function () { pushToQb(link); });
-      if (MagConf.enable115) addBtn('115', MAG_ICONS.u115, '115 离线', function () { pushTo115(link); });
+      if (MagConf.enable115) addBtn('115', MAG_ICONS.u115, '115 离线', function () { return pushTo115(link); });
       if (MagConf.enableCheck && !isEd2k) addBtn('check', MAG_ICONS.car, '验车', function (btn) { handleCheckCar(link, btn); });
       return group;
     }
     // 磁力表格扫描（javdb 详情页磁鏈 tab：#magnets-content .item，同时支持 magnet 与 ed2k；兼容 #magnet-table / 老司机表格）
     function scanMagnetTables() {
       if (!isPluginEnabled('fusionMagnet')) return;
-      document.querySelectorAll('#magnets-content .item').forEach(function (row) {
+      const magRows = document.querySelectorAll('#magnets-content .item');
+      const sigParts = [];
+      magRows.forEach(function (row) {
         const link = row.querySelector('.magnet-name > a[href^="magnet:"], .magnet-name > a[href^="ed2k://"]');
+        if (link && link.href) sigParts.push(link.href);
         const nameCell = link && link.closest('.magnet-name');
         if (!link || !nameCell || nameCell.querySelector(':scope > .jf-mag-btn-group')) return;
         nameCell.appendChild(createMagBtnGroup(link.href));
       });
       try {
-        const hub = document.getElementById('jf-ltx-hub');
-        if (hub && typeof hub._jfRefreshPanel === 'function') hub._jfRefreshPanel();
-        else if (typeof jfScanPanelLtxMagnets === 'function') jfScanPanelLtxMagnets(document);
+        const mc = document.getElementById('magnets-content');
+        const nextSig = magRows.length + '|' + sigParts.join(',');
+        const sigChanged = !mc || mc.dataset.jfLtxPanelSig !== nextSig;
+        if (mc) mc.dataset.jfLtxPanelSig = nextSig;
+        if (sigChanged) {
+          const hub = document.getElementById('jf-ltx-hub');
+          if (hub && typeof hub._jfRefreshPanel === 'function') hub._jfRefreshPanel();
+          else if (typeof jfScanPanelLtxMagnets === 'function') jfScanPanelLtxMagnets(document);
+        }
       } catch (e) {}
       document.querySelectorAll('#magnet-table tr').forEach(function (row) {
         const nameCell = row.querySelector(':scope > td:first-child');
@@ -32230,7 +34119,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         var menuItems = [];
         if (MagConf.enableQb) menuItems.push({ label: '推送到 qB', fn: function () { pushToQb(row.magnet); } });
         if (MagConf.enable115) {
-          if ((MagConf.u115Cid || '').trim()) menuItems.push({ label: '发送到 115', fn: function () { pushTo115(row.magnet); } });
+          if ((MagConf.u115Cid || '').trim()) menuItems.push({ label: '发送到 115', fn: function (mi) {
+            if (mi && mi.disabled) return;
+            if (mi) mi.disabled = true;
+            Promise.resolve(pushTo115(row.magnet)).finally(function () { if (mi) mi.disabled = false; });
+          } });
           else menuItems.push({ label: '设置 115 目录…', fn: function () { openFusionSettings('magnet'); } });
         }
         if (menuItems.length) {
@@ -32250,7 +34143,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             mi.addEventListener('click', function (e) {
               e.stopPropagation();
               menu.classList.remove('open');
-              it.fn();
+              it.fn(mi);
             });
             menu.appendChild(mi);
           });
@@ -32461,9 +34354,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       });
       var best115Btn = panel.querySelector('#jfMagBest115');
       if (best115Btn) best115Btn.addEventListener('click', function () {
+        if (best115Btn.disabled) return;
         var best = preparedRows()[0];
         if (!best) { magToast('暂无可推送的磁力', false); return; }
-        pushTo115(best.magnet);
+        best115Btn.disabled = true;
+        Promise.resolve(pushTo115(best.magnet)).finally(function () { best115Btn.disabled = false; });
       });
       var openSiteBtn = panel.querySelector('#jfMagOpenSite');
       if (openSiteBtn) openSiteBtn.addEventListener('click', function () {
@@ -33358,12 +35253,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             '<button type="button" class="jf-btn" id="jfUiLtxSync" style="margin-left:8px;">立即同步 LTX 索引</button>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfUiOnlyOfficial" ' + (GM_getValue('jf_only_official_play', true) ? 'checked' : '') + '> 只用 JAVDB 官方播放（关闭外部站点探测，VIP 推荐）</label>' +
           '</div>' +
-          '<div class="jf-set-sub">概览下方区块（不想要独立页签时勾选）</div>' +
+          '<div class="jf-set-sub">概览下方区块与短评 LTX 扫描（推荐保持清爽，磁力面板已支持直接扫描短评 LTX）</div>' +
           '<div class="jf-set-grid">' +
-            '<label class="jf-set-row"><input type="checkbox" id="jfUiInlineReview" ' + (GM_getValue('jf_inline_review', false) ? 'checked' : '') + '> 短评放在概览下方</label>' +
-            '<label class="jf-set-row"><input type="checkbox" id="jfUiInlineMagnet" ' + (GM_getValue('jf_inline_magnet', false) ? 'checked' : '') + '> 磁力放在概览下方</label>' +
-            '<label class="jf-set-row"><input type="checkbox" id="jfUiReviewExpanded" ' + (GM_getValue('jf_review_expanded', true) ? 'checked' : '') + '> 短评默认展开</label>' +
+            '<label class="jf-set-row"><input type="checkbox" id="jfUiLtxAutoOverview" ' + (GM_getValue('jf_ltx_auto_scan_overview', false) ? 'checked' : '') + '> 概览页自动后台快探短评 LTX（默认关，省请求）</label>' +
+            '<label class="jf-set-row"><input type="checkbox" id="jfUiInlineMagnet" ' + (GM_getValue('jf_inline_magnet', false) ? 'checked' : '') + '> 磁力放在概览下方（不含站外 5 源聚合）</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfUiMagnetExpanded" ' + (GM_getValue('jf_inline_magnet_expanded', true) ? 'checked' : '') + '> 磁力区块默认展开</label>' +
+            '<label class="jf-set-row"><input type="checkbox" id="jfUiInlineReview" ' + (GM_getValue('jf_inline_review', false) ? 'checked' : '') + '> 短评放在概览下方（磁力面板已支持直接扫描短评 LTX，推荐关闭以保持第一页清爽）</label>' +
+            '<label class="jf-set-row"><input type="checkbox" id="jfUiReviewExpanded" ' + (GM_getValue('jf_review_expanded', true) ? 'checked' : '') + '> 内联短评默认展开</label>' +
           '</div>' +
           '<label class="jf-set-row" style="justify-content:space-between;gap:14px;margin-top:10px;">' +
             '<span>列表卡片按钮位置（预览片 + 媒体库）</span>' +
@@ -33432,12 +35328,17 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const rebuildDetailNow = function () {
           try { if (typeof restructureDetail === 'function') restructureDetail(true); } catch (err) { flog('重建详情页失败: ' + err.message); }
         };
+        const ltxAutoOverviewEl = body.querySelector('#jfUiLtxAutoOverview');
+        if (ltxAutoOverviewEl) ltxAutoOverviewEl.addEventListener('change', function (e) {
+          GM_setValue('jf_ltx_auto_scan_overview', e.target.checked);
+        });
         [['jfUiInlineReview', 'jf_inline_review'], ['jfUiInlineMagnet', 'jf_inline_magnet'],
          ['jfUiReviewExpanded', 'jf_review_expanded'], ['jfUiMagnetExpanded', 'jf_inline_magnet_expanded']].forEach(function (pair) {
           const el = body.querySelector('#' + pair[0]);
           if (!el) return;
           el.addEventListener('change', function () {
             GM_setValue(pair[1], el.checked);
+            if (pair[1] === 'jf_inline_review') GM_setValue('jf_detail_flow_migrated_v745', true);
             rebuildDetailNow();
           });
         });
@@ -33547,6 +35448,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '.jf-trailer-playbtn:hover{transform:scale(1.05);background:rgba(0,164,220,.85);border-color:transparent;}',
         '.jf-trailer-playbtn .material-symbols-outlined{font-size:26px;}',
         '.jf-trailer-playbtn[hidden]{display:none!important;}',
+        '.jf-trailer-buffering{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:4;padding:5px 12px;border-radius:999px;background:rgba(0,0,0,.62);border:1px solid rgba(255,255,255,.18);color:#fff;font-size:12px;font-weight:600;pointer-events:none;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);}',
+        '.jf-trailer-buffering[hidden]{display:none!important;}',
         '.jf-trailer-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;border-top:1px solid rgba(255,255,255,.07);font-size:12px;color:rgba(255,255,255,.66);}',
         '.jf-trailer-foot-hint{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
         '.jf-trailer-auto{display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;color:rgba(255,255,255,.8);}',
@@ -34356,6 +36259,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       let muteBtn = null;
       let loaderEl = null;
 
+      let stallTimer = 0;
+
       function isEnabled() {
         return isPluginEnabled('fusionTrailer') && GM_getValue('jf_inline_hover_trailer', true) !== false;
       }
@@ -34365,7 +36270,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         playerWrap = document.createElement('div');
         playerWrap.className = 'jf-inline-card-player';
         playerWrap.innerHTML =
-          '<video muted loop playsinline preload="auto"></video>' +
+          '<video muted loop playsinline preload="metadata" referrerpolicy="no-referrer"></video>' +
           '<span class="jf-inline-live-pill"><span class="jf-inline-live-dot"></span>PREVIEW</span>' +
           '<button type="button" class="jf-inline-mute-btn" title="切换静音"><span class="material-symbols-outlined" style="font-size:15px;">volume_off</span></button>';
         videoEl = playerWrap.querySelector('video');
@@ -34381,16 +36286,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       function stop() {
         activeToken++;
         if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = 0; }
+        if (stallTimer) { clearTimeout(stallTimer); stallTimer = 0; }
         if (abortCtrl) { try { abortCtrl.abort(); } catch (e) {} abortCtrl = null; }
         if (loaderEl) { loaderEl.remove(); loaderEl = null; }
         if (videoEl) {
           try {
             videoEl.onloadeddata = null;
             videoEl.onerror = null;
-            videoEl.pause();
-            videoEl.removeAttribute('src');
-            videoEl.load();
           } catch (e) {}
+          teardownVideoElement(videoEl);
         }
         if (playerWrap) {
           playerWrap.classList.remove('is-playing');
@@ -34400,7 +36304,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
 
       function start(item) {
-        if (!isEnabled() || !item || isDetailPage()) return false;
+        if (!isEnabled() || !item || isDetailPage() || (typeof document !== 'undefined' && document.hidden)) return false;
         const cover = item.querySelector('.cover');
         if (!cover) return false;
         const titleEl = item.querySelector('.video-title strong, .video-title');
@@ -34414,7 +36318,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
 
         hoverTimer = setTimeout(async function () {
           hoverTimer = 0;
-          if (myToken !== activeToken || !item.isConnected || !cover.isConnected) return;
+          if (myToken !== activeToken || !item.isConnected || !cover.isConnected || (typeof document !== 'undefined' && document.hidden)) return;
           ensureSingleton();
           cover.style.position = 'relative';
           loaderEl = document.createElement('div');
@@ -34429,7 +36333,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           const triedUrls = new Set();
 
           const tryNext = function () {
-            if (myToken !== activeToken || startedPlaying) return;
+            if (stallTimer) { clearTimeout(stallTimer); stallTimer = 0; }
+            if (myToken !== activeToken || startedPlaying || (typeof document !== 'undefined' && document.hidden)) return;
             if (!candidateQueue.length) {
               trying = false;
               if (resolvedDone && loaderEl) { loaderEl.remove(); loaderEl = null; }
@@ -34441,8 +36346,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             triedUrls.add(nextUrl);
             if (playerWrap.parentNode !== cover) cover.appendChild(playerWrap);
             videoEl.muted = sessionMuted;
+            videoEl.referrerPolicy = 'no-referrer';
             muteBtn.querySelector('.material-symbols-outlined').textContent = sessionMuted ? 'volume_off' : 'volume_up';
             videoEl.onloadeddata = function () {
+              if (stallTimer) { clearTimeout(stallTimer); stallTimer = 0; }
               if (myToken !== activeToken) return;
               startedPlaying = true;
               if (loaderEl) { loaderEl.remove(); loaderEl = null; }
@@ -34459,8 +36366,17 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             };
             videoEl.onerror = function () {
               if (myToken !== activeToken) return;
+              recordDmmHostError(nextUrl);
               tryNext();
             };
+            stallTimer = setTimeout(function () {
+              stallTimer = 0;
+              if (myToken !== activeToken || startedPlaying) return;
+              videoEl.onerror = null;
+              videoEl.onloadeddata = null;
+              teardownVideoElement(videoEl);
+              tryNext();
+            }, 4500);
             videoEl.src = nextUrl;
           };
 
@@ -34475,7 +36391,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           };
 
           try {
-            const finalSources = await resolveTrailer(code, enqueueSources, abortCtrl ? abortCtrl.signal : undefined);
+            const finalSources = await resolveTrailer(code, enqueueSources, abortCtrl ? abortCtrl.signal : undefined, { priority: NET_PRIORITY.NORMAL, pauseWhenHidden: true });
             resolvedDone = true;
             enqueueSources(finalSources);
             if (myToken === activeToken && !startedPlaying && !candidateQueue.length && !trying) {
@@ -34489,9 +36405,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return true;
       }
 
+      MediaTabCoordinator.onClaim(function () { stop(); });
       window.addEventListener('scroll', function () {
         if (activeItem) stop();
       }, { passive: true, capture: true });
+      window.addEventListener('pagehide', function () { stop(); });
       document.addEventListener('visibilitychange', function () {
         if (document.hidden) stop();
       });
@@ -34604,7 +36522,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       startObserver();
       flog('融合模块已加载（媒体库跳转 / 预告片 / 磁力与 115 云播归档 / 多维净化）');
     }
-    return { init: init, openSettings: openFusionSettings, openTrailer: openTrailerPlayer, prefetch: prefetchTrailerInBackground, push115: push115Retry, push115Batch: push115Batch, query115Status: query115Status, pan115: Pan115, purity: PurityFilter, inlineTrailer: InlineHoverTrailer, toast: magToast };
+    return { init: init, openSettings: openFusionSettings, openTrailer: openTrailerPlayer, prefetch: prefetchTrailerInBackground, push115: push115Retry, push115Batch: push115Batch, query115Status: query115Status, checkCar: handleCheckCar, teardownVideo: teardownVideoElement, pan115: Pan115, purity: PurityFilter, inlineTrailer: InlineHoverTrailer, toast: magToast };
   })();
 
 

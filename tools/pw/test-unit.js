@@ -656,6 +656,437 @@ async function runAll() {
     assert.deepStrictEqual(Array.from(merged[1].sources), ['review']);
   });
 
+  // === JavdbFusion v7.450 ===
+  await test('[JavdbFusion/v7.450] NetScheduler: 域名分桶隔离 + CRITICAL 优先级插队 + 槽位外 429 退避 + AbortSignal 排队剔除 + hidden 暂停 LOW', async () => {
+    const env = createMockEnv({ pathname: '/v/net' });
+    vm.runInNewContext(instrumentJavdb('window.__NS = { embyNetRun, NET_PRIORITY };'), env.sandbox);
+    const { embyNetRun, NET_PRIORITY } = env.sandbox.__NS;
+    const defer = () => {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+    const tick = (ms = 10) => new Promise(r => setTimeout(r, ms));
+
+    // 1. 域名分桶隔离：magnet 占满（limit=2）不会阻塞 pan115 与 dmm
+    const m1 = defer();
+    const m2 = defer();
+    let m3Started = false;
+    let panStarted = false;
+    let dmmStarted = false;
+    const pm1 = embyNetRun(null, () => m1.promise, { url: 'https://sukebei.nyaa.si/a' });
+    const pm2 = embyNetRun(null, () => m2.promise, { url: 'https://sukebei.nyaa.si/b' });
+    const pm3 = embyNetRun(null, () => { m3Started = true; return Promise.resolve('m3'); }, { url: 'https://sukebei.nyaa.si/c' });
+    const pPan = embyNetRun(null, () => { panStarted = true; return Promise.resolve('pan'); }, { url: 'https://webapi.115.com/files' });
+    const pDmm = embyNetRun(null, () => { dmmStarted = true; return Promise.resolve('dmm'); }, { url: 'https://www.dmm.co.jp/mono/' });
+    await tick(15);
+    assert.strictEqual(m3Started, false);
+    assert.strictEqual(panStarted, true);
+    assert.strictEqual(dmmStarted, true);
+    assert.strictEqual(await pPan, 'pan');
+    assert.strictEqual(await pDmm, 'dmm');
+    m1.resolve('m1');
+    m2.resolve('m2');
+    await Promise.all([pm1, pm2, pm3]);
+    assert.strictEqual(m3Started, true);
+
+    // 2. CRITICAL 优先级插队 + 3. AbortSignal 在排队期间剔除（不发请求）
+    const h1 = defer();
+    const h2 = defer();
+    const ph1 = embyNetRun(null, () => h1.promise, { bucket: 'magnet', priority: NET_PRIORITY.HIGH });
+    const ph2 = embyNetRun(null, () => h2.promise, { bucket: 'magnet', priority: NET_PRIORITY.HIGH });
+    await tick(10);
+    const order = [];
+    const pLow = embyNetRun(null, () => { order.push('LOW'); return Promise.resolve('low'); }, { bucket: 'magnet', priority: NET_PRIORITY.LOW });
+    const pNorm = embyNetRun(null, () => { order.push('NORMAL'); return Promise.resolve('norm'); }, { bucket: 'magnet', priority: NET_PRIORITY.NORMAL });
+    const ac = new AbortController();
+    let abortedWorkerRan = false;
+    const pAbort = embyNetRun(null, () => { abortedWorkerRan = true; return Promise.resolve('never'); }, { bucket: 'magnet', priority: NET_PRIORITY.CRITICAL, signal: ac.signal });
+    const pCrit = embyNetRun(null, () => { order.push('CRITICAL'); return Promise.resolve('crit'); }, { bucket: 'magnet', priority: NET_PRIORITY.CRITICAL });
+    ac.abort();
+    let abortErr = null;
+    try { await pAbort; } catch (e) { abortErr = e; }
+    assert.ok(abortErr && abortErr.name === 'AbortError');
+    assert.strictEqual(abortedWorkerRan, false);
+    h1.resolve('h1');
+    await tick(10);
+    assert.strictEqual(order[0], 'CRITICAL');
+    h2.resolve('h2');
+    await Promise.all([ph1, ph2, pCrit, pNorm, pLow]);
+    assert.deepStrictEqual(order, ['CRITICAL', 'NORMAL', 'LOW']);
+
+    // 4. document.hidden === true 时暂停 LOW，恢复可见后继续执行
+    env.sandbox.document.hidden = true;
+    let hiddenLowRan = false;
+    let hiddenNormRan = false;
+    const pHLow = embyNetRun(null, () => { hiddenLowRan = true; return Promise.resolve('hlow'); }, { bucket: 'ext_probe', priority: NET_PRIORITY.LOW });
+    const pHNorm = embyNetRun(null, () => { hiddenNormRan = true; return Promise.resolve('hnorm'); }, { bucket: 'ext_probe', priority: NET_PRIORITY.NORMAL });
+    await tick(15);
+    assert.strictEqual(hiddenNormRan, true);
+    assert.strictEqual(hiddenLowRan, false);
+    assert.strictEqual(await pHNorm, 'hnorm');
+    env.sandbox.document.hidden = false;
+    (env.listeners.doc['visibilitychange'] || []).forEach(fn => fn());
+    await tick(15);
+    assert.strictEqual(hiddenLowRan, true);
+    assert.strictEqual(await pHLow, 'hlow');
+
+    // 5. 429 槽位外退避：遇到 429 立刻释放活跃槽位，不阻塞同桶后续请求
+    const s1 = defer();
+    let tries429 = 0;
+    let peerStartedDuringBackoff = false;
+    const ps1 = embyNetRun(null, () => s1.promise, { bucket: 'magnet', priority: NET_PRIORITY.NORMAL });
+    const p429 = embyNetRun(null, () => {
+      tries429++;
+      if (tries429 === 1) {
+        const err = new Error('HTTP 429 Too Many Requests');
+        err.status = 429;
+        return Promise.reject(err);
+      }
+      return Promise.resolve('retried-ok');
+    }, { bucket: 'magnet', priority: NET_PRIORITY.NORMAL, maxTries: 2 });
+    const pPeer = embyNetRun(null, () => {
+      peerStartedDuringBackoff = true;
+      return Promise.resolve('peer-ok');
+    }, { bucket: 'magnet', priority: NET_PRIORITY.NORMAL });
+    await tick(40);
+    assert.strictEqual(tries429, 1);
+    assert.strictEqual(peerStartedDuringBackoff, true);
+    assert.strictEqual(await pPeer, 'peer-ok');
+    s1.resolve('s1-done');
+    assert.strictEqual(await ps1, 's1-done');
+    assert.strictEqual(await p429, 'retried-ok');
+    assert.strictEqual(tries429, 2);
+  });
+
+  await test('[JavdbFusion/v7.450] __gmWrapped: 防 CF/HTML 缓存毒化 + bypassCache 穿透', async () => {
+    const counts = new Map();
+    const env = createMockEnv({
+      pathname: '/v/memo',
+      xhrHandler(opt) {
+        const n = (counts.get(opt.url) || 0) + 1;
+        counts.set(opt.url, n);
+        let body = '{"ok":true,"n":' + n + '}';
+        if (opt.url.includes('/cf-just-a-moment')) {
+          body = '<html><title>Just a moment...</title><div>cf-browser-verification</div></html>';
+        } else if (opt.url.includes('/cf-challenge-platform')) {
+          body = '<html><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></html>';
+        } else if (opt.url.includes('api.dmm.com/affiliate/v3/ItemList')) {
+          body = '<!DOCTYPE html><html><body>Access Denied</body></html>';
+        }
+        setTimeout(() => {
+          if (opt.onload) opt.onload({ status: 200, statusText: 'OK', responseText: body, finalUrl: opt.url });
+        }, 1);
+        return { abort() {} };
+      }
+    });
+    vm.runInNewContext(javdbSrc, env.sandbox);
+    const callXhr = (opt) => new Promise(resolve => env.sandbox.GM_xmlhttpRequest(Object.assign({}, opt, { onload: resolve })));
+
+    // 1. CF / HTML 挑战页 200 响应不得写入 __gmMemo
+    const cfUrl1 = 'https://example.com/cf-just-a-moment';
+    await callXhr({ method: 'GET', url: cfUrl1 });
+    await callXhr({ method: 'GET', url: cfUrl1 });
+    assert.strictEqual(counts.get(cfUrl1), 2);
+
+    const cfUrl2 = 'https://example.com/cf-challenge-platform';
+    await callXhr({ method: 'GET', url: cfUrl2 });
+    await callXhr({ method: 'GET', url: cfUrl2 });
+    assert.strictEqual(counts.get(cfUrl2), 2);
+
+    const dmmHtmlUrl = 'https://api.dmm.com/affiliate/v3/ItemList?api_id=demo';
+    await callXhr({ method: 'GET', url: dmmHtmlUrl });
+    await callXhr({ method: 'GET', url: dmmHtmlUrl });
+    assert.strictEqual(counts.get(dmmHtmlUrl), 2);
+
+    // 2. 正常响应缓存命中，且 bypassCache: true 真正穿透重发
+    const okUrl = 'https://example.com/ok-json';
+    const r1 = await callXhr({ method: 'GET', url: okUrl });
+    const r2 = await callXhr({ method: 'GET', url: okUrl });
+    const r3 = await callXhr({ method: 'GET', url: okUrl, bypassCache: true });
+    assert.strictEqual(JSON.parse(r1.responseText).n, 1);
+    assert.strictEqual(JSON.parse(r2.responseText).n, 1);
+    assert.strictEqual(JSON.parse(r3.responseText).n, 2);
+    assert.strictEqual(counts.get(okUrl), 2);
+  });
+
+  await test('[JavdbFusion/v7.450] Pan115: sign 120s 跨页签缓存/失效重取 + findVideosByCode 在途去重 + pushTo115 分阶段 timing 与 3s 防连点', async () => {
+    let spaceCalls = 0;
+    let searchCalls = 0;
+    let addTaskCalls = 0;
+    const submittedSigns = [];
+    const makeEnv = (gmStorage) => createMockEnv({
+      pathname: '/v/pan115',
+      gmStorage,
+      xhrHandler(opt) {
+        if (opt.url.includes('115.com/?ct=offline&ac=space')) {
+          spaceCalls++;
+          const body = JSON.stringify({ state: true, sign: 'sig_v' + spaceCalls, time: 1700000000 + spaceCalls, user_id: 9527 });
+          setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 5);
+          return { abort() {} };
+        }
+        if (opt.url.includes('webapi.115.com/files/search')) {
+          searchCalls++;
+          const body = JSON.stringify({
+            state: true,
+            data: [{ fid: 'f_ssis123', cid: '10', n: 'SSIS-123.mp4', s: 2.5e9, pc: 'pc123', iv: 1 }]
+          });
+          setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 20);
+          return { abort() {} };
+        }
+        if (opt.url.includes('ac=add_task_url')) {
+          addTaskCalls++;
+          const params = new URLSearchParams(opt.data || '');
+          submittedSigns.push(params.get('sign'));
+          const body = addTaskCalls === 1
+            ? JSON.stringify({ state: false, error_msg: '签名校验失败 sign expired', errno: 99 })
+            : JSON.stringify({ state: true, info_hash: 'ok' });
+          setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 10);
+          return { abort() {} };
+        }
+        setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: '{"state":true,"data":[]}' }), 2);
+        return { abort() {} };
+      }
+    });
+
+    const env = makeEnv({ jf_115_auto_silent_archive: false, jf_115_auto_organize: false });
+    vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), env.sandbox);
+    const Pan115 = env.sandbox.__F.pan115;
+
+    // 1. 连续并发调用 findVideosByCode('SSIS-123') 只发 1 次 files/search
+    const [v1, v2] = await Promise.all([
+      Pan115.findVideosByCode('SSIS-123'),
+      Pan115.findVideosByCode('SSIS-123')
+    ]);
+    assert.strictEqual(searchCalls, 1);
+    assert.strictEqual(v1.length, 1);
+    assert.strictEqual(v2.length, 1);
+    assert.strictEqual(v1[0].pickcode, 'pc123');
+
+    // 2. Pan115.sign() 命中 120s 缓存（含跨页签 GM_getValue 共享），不重发 GET space
+    const s1 = await Pan115.sign();
+    const s2 = await Pan115.sign();
+    assert.strictEqual(spaceCalls, 1);
+    assert.strictEqual(s1.cached, false);
+    assert.strictEqual(s1.sign, 'sig_v1');
+    assert.strictEqual(s2.cached, true);
+    assert.strictEqual(s2.sign, 'sig_v1');
+    assert.ok(env.gmMap.get('jf_115_sign_cache_v1'));
+
+    const envTab2 = makeEnv(Object.fromEntries(env.gmMap.entries()));
+    vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), envTab2.sandbox);
+    const sTab2 = await envTab2.sandbox.__F.pan115.sign();
+    assert.strictEqual(spaceCalls, 1);
+    assert.strictEqual(sTab2.cached, true);
+    assert.strictEqual(sTab2.sign, 'sig_v1');
+
+    // 3. 推送遇签名错误自动清缓存并重取 1 次，且返回完整 timing
+    const mag1 = 'magnet:?xt=urn:btih:111122223333444455556666777788889999aaaa';
+    const pushRes1 = await env.sandbox.__F.push115(mag1, { silent: true });
+    assert.strictEqual(pushRes1.ok, true);
+    assert.strictEqual(spaceCalls, 2);
+    assert.strictEqual(addTaskCalls, 2);
+    assert.deepStrictEqual(submittedSigns, ['sig_v1', 'sig_v2']);
+    assert.ok(pushRes1.timing && typeof pushRes1.timing === 'object');
+    assert.strictEqual(typeof pushRes1.timing.tSign, 'number');
+    assert.strictEqual(typeof pushRes1.timing.tSubmit, 'number');
+    assert.strictEqual(typeof pushRes1.timing.tTotal, 'number');
+    assert.strictEqual(typeof pushRes1.timing.signCached, 'boolean');
+
+    // 4. 3 秒内连点同一链接不双发 POST add_task_url，且命中新缓存签名
+    const beforeAdd = addTaskCalls;
+    const beforeSpace = spaceCalls;
+    const mag2 = 'magnet:?xt=urn:btih:bbbb22223333444455556666777788889999cccc';
+    const [d1, d2] = await Promise.all([
+      env.sandbox.__F.push115(mag2, { silent: true }),
+      env.sandbox.__F.push115(mag2, { silent: true })
+    ]);
+    const d3 = await env.sandbox.__F.push115(mag2, { silent: true });
+    assert.strictEqual(addTaskCalls - beforeAdd, 1);
+    assert.strictEqual(spaceCalls - beforeSpace, 0);
+    assert.strictEqual(d1.ok, true);
+    assert.strictEqual(d2.ok, true);
+    assert.strictEqual(d3.ok, true);
+    assert.strictEqual(d1.timing.signCached, true);
+
+    // 5. 快速失败（{ ok: false, retryable: true }）立即清除 3s 去重 entry，push115Retry 第 2 次重试必须真正重发 POST 并成功
+    const magRetry = 'magnet:?xt=urn:btih:dddd22223333444455556666777788889999eeee';
+    let retryPostCalls = 0;
+    const envRetry = createMockEnv({
+      pathname: '/v/pan115-retry',
+      gmStorage: { jf_115_auto_silent_archive: false, jf_115_auto_organize: false },
+      xhrHandler(opt) {
+        if (opt.url.includes('115.com/?ct=offline&ac=space')) {
+          setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: JSON.stringify({ state: true, sign: 'sig_r', time: 1700001000, user_id: 9527 }) }), 2);
+          return { abort() {} };
+        }
+        if (opt.url.includes('ac=add_task_url')) {
+          retryPostCalls++;
+          if (retryPostCalls === 1) {
+            setTimeout(() => opt.onerror && opt.onerror(new Error('network')), 2);
+          } else {
+            const body = JSON.stringify({ state: true, info_hash: 'ok_retry' });
+            setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 2);
+          }
+          return { abort() {} };
+        }
+        setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: '{"state":true,"data":[]}' }), 2);
+        return { abort() {} };
+      }
+    });
+    vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), envRetry.sandbox);
+    const retryEvents = [];
+    const retryRes = await envRetry.sandbox.__F.push115(magRetry, {
+      silent: true,
+      onRetry: (attempt, max) => retryEvents.push({ attempt, max })
+    });
+    assert.strictEqual(retryRes.ok, true);
+    assert.strictEqual(retryPostCalls, 2);
+    assert.strictEqual(retryEvents.length, 1);
+    assert.strictEqual(retryEvents[0].attempt, 2);
+  });
+
+  await test('[JavdbFusion/v7.450] ReviewListInfiniteManager: 带 onProgress 时的 in-flight 严格合并去重 + 部分页失败标 _partial', async () => {
+    const env = createMockEnv({ pathname: '/v/rev1' });
+    const makeReviewDoc = (html) => {
+      const hasNext = html.includes('pagination-next');
+      const items = [];
+      const re = /data-id="(\d+)"[^>]*data-user="([^"]*)"[^>]*data-time="([^"]*)"[^>]*>([^<]*)</g;
+      let m;
+      while ((m = re.exec(html))) {
+        const [, id, user, time, content] = m;
+        items.push({
+          getAttribute(k) {
+            if (k === 'id') return 'review_' + id;
+            if (k === 'data-id') return id;
+            return null;
+          },
+          querySelector(sel) {
+            if (sel === '.review-title') {
+              return {
+                textContent: user + ' ' + time,
+                querySelector(sub) {
+                  if (sub === '.time') return { textContent: time };
+                  return null;
+                },
+                querySelectorAll() { return []; },
+                cloneNode() {
+                  return { textContent: user, querySelectorAll() { return []; } };
+                }
+              };
+            }
+            if (sel === '.content') {
+              return {
+                textContent: content,
+                querySelectorAll(sub) {
+                  if (sub === 'p') return [{ textContent: content }];
+                  return [];
+                }
+              };
+            }
+            return null;
+          }
+        });
+      }
+      return {
+        querySelector(sel) { return hasNext && sel.includes('pagination-next') ? {} : null; },
+        querySelectorAll(sel) { return sel.includes('review-item') ? items : []; }
+      };
+    };
+    env.sandbox.DOMParser = class {
+      parseFromString(html) { return makeReviewDoc(String(html || '')); }
+    };
+
+    const pageHits = new Map();
+    env.sandbox.fetch = (url) => new Promise((resolve) => {
+      const u = String(url);
+      const slug = u.includes('slugB') ? 'slugB' : 'slugA';
+      const page = Number((u.match(/[?&]page=(\d+)/) || [0, 1])[1]);
+      const pk = slug + '#' + page;
+      pageHits.set(pk, (pageHits.get(pk) || 0) + 1);
+      setTimeout(() => {
+        if (slug === 'slugA' && page === 1) {
+          resolve({ ok: true, status: 200, url: u, text: async () => '<div data-id="1" data-user="U1" data-time="2026-12-20">p1</div><a class="pagination-next" href="?page=2">next</a>' });
+        } else if (slug === 'slugA' && page === 2) {
+          resolve({ ok: true, status: 200, url: u, text: async () => '<div data-id="2" data-user="U2" data-time="2026-12-21">p2</div>' });
+        } else if (slug === 'slugB' && page === 1) {
+          resolve({ ok: true, status: 200, url: u, text: async () => '<div data-id="10" data-user="UB" data-time="2026-12-22">b1</div><a class="pagination-next" href="?page=2">next</a>' });
+        } else {
+          resolve({ ok: false, status: 429, url: u, text: async () => 'Too Many Requests' });
+        }
+      }, 15);
+    });
+
+    vm.runInNewContext(instrumentJavdb('window.__RM = ReviewListInfiniteManager;'), env.sandbox);
+    const RM = env.sandbox.__RM;
+    assert.strictEqual(typeof RM.fetchAllReviews, 'function');
+
+    // 1. 两个调用方同时带 onProgress 调用：同一页只请求 1 次，且双方均收到回调
+    const progA = [];
+    const progB = [];
+    const [resA, resB] = await Promise.all([
+      RM.fetchAllReviews('slugA', { maxPages: 3, onProgress: (p, t, m) => progA.push({ p, t, m }) }),
+      RM.fetchAllReviews('slugA', { maxPages: 3, onProgress: (p, t, m) => progB.push({ p, t, m }) })
+    ]);
+    assert.strictEqual(pageHits.get('slugA#1'), 1);
+    assert.strictEqual(pageHits.get('slugA#2'), 1);
+    assert.ok(progA.length >= 2 && progA[progA.length - 1].p === 2 && progA[progA.length - 1].t === 2);
+    assert.ok(progB.length >= 2 && progB[progB.length - 1].p === 2 && progB[progB.length - 1].t === 2);
+    assert.deepStrictEqual(Array.from(resA.map(r => r.id)), ['1', '2']);
+    assert.deepStrictEqual(Array.from(resB.map(r => r.id)), ['1', '2']);
+    assert.strictEqual(resA._partial, false);
+    assert.strictEqual(resB._partial, false);
+
+    // 2. 第 2 页返回 429 失败时保留第 1 页并标记 _partial === true
+    const partialRes = await RM.fetchAllReviews('slugB', { maxPages: 3, concurrency: 1 });
+    assert.strictEqual(pageHits.get('slugB#1'), 1);
+    assert.ok(pageHits.get('slugB#2') >= 1);
+    assert.deepStrictEqual(Array.from(partialRes.map(r => r.id)), ['10']);
+    assert.strictEqual(partialRes._partial, true);
+    assert.strictEqual(partialRes._failedAtPage, 2);
+  });
+
+  await test('[JavdbFusion/v7.450] LTX 正则紧贴变体 + safeCssUrl 防 Gfriends 双重 URL 编码', () => {
+    const pickFn = (name) => {
+      const m = javdbSrc.match(new RegExp(`(^|\\n)( +)function ${name}\\([^)]*\\)\\s*\\{`));
+      assert.ok(m, `cannot find ${name}`);
+      const indent = m[2];
+      const start = m.index + m[1].length;
+      const tail = javdbSrc.slice(start);
+      const endMatch = tail.match(new RegExp(`\\n${indent}\\}`));
+      assert.ok(endMatch, `cannot find end of ${name}`);
+      return tail.slice(0, endMatch.index + endMatch[0].length);
+    };
+    const ctx = vm.createContext({ String, encodeURI });
+    ['jfIsLtxText', 'safeImgUrl', 'safeCssUrl'].forEach((fn) => vm.runInContext(pickFn(fn), ctx));
+
+    // LTX 紧贴变体命中
+    for (const s of ['FHDLTX', 'LTXHD', '4KLTX', 'LXT4K', 'SSIS-123lxt破解', '2160pLTX', 'UHDLTXPRO', 'vr_ltx']) {
+      assert.strictEqual(ctx.jfIsLtxText(s), true, `expected LTX hit for: ${s}`);
+    }
+    // 普通英文单词不误杀
+    for (const s of ['voltx', 'defaultX', 'adultex', 'ltxword', 'contextltx']) {
+      assert.strictEqual(ctx.jfIsLtxText(s), false, `expected LTX miss for: ${s}`);
+    }
+
+    // safeCssUrl：已编码 %E5%B0%8F 不二次编码
+    const gfEncoded = 'https://cdn.jsdelivr.net/gh/gfriends/gfriends/Content/z-Derekhsu/%E5%B0%8F%E8%8A%B1.jpg';
+    assert.strictEqual(ctx.safeCssUrl(gfEncoded), gfEncoded);
+    assert.strictEqual(ctx.safeCssUrl(gfEncoded).includes('%25E5%25B0%258F'), false);
+
+    // 未编码中文 / 空格 / 括号 / 引号安全编码与转义
+    assert.strictEqual(
+      ctx.safeCssUrl('https://cdn.example.com/a/小 花(1).jpg'),
+      'https://cdn.example.com/a/%E5%B0%8F%20%E8%8A%B1\\(1\\).jpg'
+    );
+    assert.strictEqual(
+      ctx.safeCssUrl("https://cdn.example.com/a'b(c).jpg"),
+      "https://cdn.example.com/a\\'b\\(c\\).jpg"
+    );
+    assert.strictEqual(ctx.safeCssUrl('   '), '');
+    assert.strictEqual(ctx.safeCssUrl(null), '');
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }
