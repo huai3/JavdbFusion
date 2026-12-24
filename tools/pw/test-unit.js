@@ -1087,6 +1087,142 @@ async function runAll() {
     assert.strictEqual(ctx.safeCssUrl(null), '');
   });
 
+  await test('[JavdbFusion/v7.460] CompanionClient: 本地秒拖流注册 + 115 守护队列优先入队 + no_cookie/离线自动降级 + Token 零泄漏', async () => {
+    const TOKEN = 'tok_secret_123';
+    const makeCompanionEnv = (modeState) => {
+      const reqs = [];
+      const env = createMockEnv({
+        pathname: '/v/companion-test',
+        gmStorage: {
+          jf_115_auto_silent_archive: false,
+          jf_115_auto_organize: false
+        },
+        xhrHandler(opt) {
+          reqs.push({
+            method: opt.method || 'GET',
+            url: String(opt.url || ''),
+            headers: Object.assign({}, opt.headers || {}),
+            data: opt.data,
+            anonymous: Boolean(opt.anonymous)
+          });
+          const url = String(opt.url || '');
+          if (url.includes('127.0.0.1:18755/api/115/enqueue')) {
+            if (modeState.enqueue === 'ok') {
+              const body = JSON.stringify({ ok: true, job: { id: 'j1' }, deduplicated: false });
+              setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 2);
+            } else if (modeState.enqueue === 'no_cookie') {
+              const body = JSON.stringify({ ok: false, error: 'no_cookie' });
+              setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 2);
+            } else {
+              setTimeout(() => opt.onerror && opt.onerror(new Error('ECONNREFUSED')), 2);
+            }
+            return { abort() {} };
+          }
+          if (url.includes('127.0.0.1:18755/api/media/register')) {
+            const body = JSON.stringify({ ok: true, streamUrl: 'http://127.0.0.1:18755/api/media/stream/abc123' });
+            setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 2);
+            return { abort() {} };
+          }
+          if (url.includes('115.com/?ct=offline&ac=space')) {
+            const body = JSON.stringify({ state: true, sign: 'sig_fallback', time: 1700002000, user_id: 9527 });
+            setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 2);
+            return { abort() {} };
+          }
+          if (url.includes('115.com/web/lixian/?ct=lixian&ac=add_task_url')) {
+            const body = JSON.stringify({ state: true, info_hash: 'fallback_ok' });
+            setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: body }), 2);
+            return { abort() {} };
+          }
+          setTimeout(() => opt.onload && opt.onload({ status: 200, responseText: '{"ok":true}' }), 2);
+          return { abort() {} };
+        }
+      });
+      vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), env.sandbox);
+      return { env, reqs, F: env.sandbox.__F };
+    };
+
+    const assertNoTokenInLocalStorage = (lsMap) => {
+      for (const [k, v] of lsMap.entries()) {
+        assert.strictEqual(String(k).includes(TOKEN), false, 'token leaked in localStorage key');
+        assert.strictEqual(String(v).includes(TOKEN), false, 'token leaked in localStorage value');
+        assert.strictEqual(String(k).includes('jf_companion_token'), false, 'jf_companion_token key leaked in localStorage');
+        assert.strictEqual(String(v).includes('jf_companion_token'), false, 'jf_companion_token value leaked in localStorage');
+      }
+    };
+
+    // 1. 默认态 isActive() === false；配置 enabled + token 后为 true，且 localStorage 零泄漏
+    const state = { enqueue: 'ok' };
+    const ctx1 = makeCompanionEnv(state);
+    assert.strictEqual(ctx1.F.companion.isActive(), false);
+    ctx1.F.companion.setConf(ctx1.F.companion.KEYS.enabled, true);
+    ctx1.F.companion.setConf(ctx1.F.companion.KEYS.token, TOKEN);
+    assert.strictEqual(ctx1.F.companion.isActive(), true);
+    assert.strictEqual(ctx1.env.gmMap.get('jf_companion_token'), TOKEN);
+    assertNoTokenInLocalStorage(ctx1.env.lsMap);
+
+    // 2. 伴侣返回 ok 时直接走 /api/115/enqueue（带 X-JF-Token），零请求发往 115.com
+    const magOk = 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111';
+    const resOk = await ctx1.F.push115(magOk, { silent: true });
+    assert.strictEqual(resOk.ok, true);
+    assert.strictEqual(resOk.companion, true);
+    assert.strictEqual(resOk.deduplicated, false);
+    assert.strictEqual(resOk.job && resOk.job.id, 'j1');
+    const enqReqs = ctx1.reqs.filter(r => r.url.includes('/api/115/enqueue'));
+    assert.strictEqual(enqReqs.length, 1);
+    assert.strictEqual(enqReqs[0].method, 'POST');
+    assert.strictEqual(enqReqs[0].headers['X-JF-Token'], TOKEN);
+    assert.strictEqual(ctx1.reqs.some(r => r.url.includes('115.com')), false);
+    assertNoTokenInLocalStorage(ctx1.env.lsMap);
+
+    // 3. 伴侣返回 no_cookie 时自动无缝降级回浏览器原生 115.com（GET space + POST add_task_url）
+    state.enqueue = 'no_cookie';
+    ctx1.reqs.length = 0;
+    const magNoCookie = 'magnet:?xt=urn:btih:2222222222222222222222222222222222222222';
+    const resNoCookie = await ctx1.F.push115(magNoCookie, { silent: true });
+    assert.strictEqual(resNoCookie.ok, true);
+    assert.ok(!resNoCookie.companion);
+    assert.strictEqual(ctx1.reqs.filter(r => r.url.includes('/api/115/enqueue')).length, 1);
+    assert.strictEqual(ctx1.reqs.filter(r => r.method === 'GET' && r.url.includes('115.com/?ct=offline&ac=space')).length, 1);
+    assert.strictEqual(ctx1.reqs.filter(r => r.method === 'POST' && r.url.includes('115.com/web/lixian/?ct=lixian&ac=add_task_url')).length, 1);
+
+    // 4. 伴侣网络失败时触发离线冷却并无缝降级回浏览器原生推送，不抛出未捕获异常
+    const ctxOff = makeCompanionEnv({ enqueue: 'error' });
+    ctxOff.F.companion.setConf(ctxOff.F.companion.KEYS.enabled, true);
+    ctxOff.F.companion.setConf(ctxOff.F.companion.KEYS.token, TOKEN);
+    const magOffline = 'magnet:?xt=urn:btih:3333333333333333333333333333333333333333';
+    const resOffline = await ctxOff.F.push115(magOffline, { silent: true });
+    assert.strictEqual(resOffline.ok, true);
+    assert.ok(!resOffline.companion);
+    assert.strictEqual(ctxOff.F.companion.isActive(), false);
+    assert.strictEqual(ctxOff.reqs.filter(r => r.url.includes('/api/115/enqueue')).length, 1);
+    assert.strictEqual(ctxOff.reqs.filter(r => r.method === 'GET' && r.url.includes('115.com/?ct=offline&ac=space')).length, 1);
+    assert.strictEqual(ctxOff.reqs.filter(r => r.method === 'POST' && r.url.includes('115.com/web/lixian/?ct=lixian&ac=add_task_url')).length, 1);
+    // 冷却期内再次调用 enqueue115 直接返回 offline_cooldown，不再发网络请求
+    const reqCountBeforeCooldown = ctxOff.reqs.length;
+    const coolRes = await ctxOff.F.companion.enqueue115({ link: magOffline });
+    assert.strictEqual(coolRes.ok, false);
+    assert.strictEqual(coolRes.error, 'offline_cooldown');
+    assert.strictEqual(coolRes.offline, true);
+    assert.strictEqual(ctxOff.reqs.length, reqCountBeforeCooldown);
+
+    // 5. registerMedia 正确发送 POST /api/media/register 并返回 streamUrl
+    const ctxReg = makeCompanionEnv({ enqueue: 'ok' });
+    ctxReg.F.companion.setConf(ctxReg.F.companion.KEYS.enabled, true);
+    ctxReg.F.companion.setConf(ctxReg.F.companion.KEYS.token, TOKEN);
+    const regRes = await ctxReg.F.companion.registerMedia({ url: 'https://tencc3001.dmm.co.jp/pv/a.mp4', code: 'SSIS-001' });
+    assert.strictEqual(regRes.ok, true);
+    assert.strictEqual(regRes.streamUrl, 'http://127.0.0.1:18755/api/media/stream/abc123');
+    const regReq = ctxReg.reqs.find(r => r.url.includes('/api/media/register'));
+    assert.ok(regReq, 'expected POST /api/media/register request');
+    assert.strictEqual(regReq.method, 'POST');
+    assert.strictEqual(regReq.headers['X-JF-Token'], TOKEN);
+    const regBody = JSON.parse(regReq.data);
+    assert.strictEqual(regBody.url, 'https://tencc3001.dmm.co.jp/pv/a.mp4');
+    assert.strictEqual(regBody.code, 'SSIS-001');
+    assert.strictEqual(regBody.referer, 'https://www.dmm.co.jp/');
+    assertNoTokenInLocalStorage(ctxReg.env.lsMap);
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }

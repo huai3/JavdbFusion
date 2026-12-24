@@ -1,0 +1,1509 @@
+package media
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// ChunkSize is the fixed disk cache shard size (2 MiB).
+	ChunkSize int64 = 2 * 1024 * 1024
+
+	streamSigTTL       = 6 * time.Hour
+	maxPrefetchWorkers = 3
+	defaultMaxBytes    = 1024 * 1024 * 1024 // 1 GiB
+	defaultContentType = "video/mp4"
+	defaultDMMReferer  = "https://www.dmm.co.jp/"
+	defaultUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	metaFileName       = "meta.json"
+	chunkFetchTimeout  = 60 * time.Second
+	probeTimeout       = 30 * time.Second
+)
+
+var (
+	errInvalidURL     = errors.New("media: invalid video URL")
+	errEngineClosed   = errors.New("media: cache engine closed")
+	errInvalidRange   = errors.New("media: unsatisfiable byte range")
+	errEntryNotFound  = errors.New("media: entry not found")
+	errEntryEvicted   = errors.New("media: entry purged or evicted")
+	errUpstreamStatus = errors.New("media: unexpected upstream status")
+)
+
+// RegisterReq describes a remote video to register for cached range streaming.
+type RegisterReq struct {
+	URL       string `json:"url"`
+	Referer   string `json:"referer"`
+	UserAgent string `json:"userAgent"`
+	Code      string `json:"code"`
+}
+
+// RegisterResp returns the signed local stream path and cache status for a video.
+type RegisterResp struct {
+	ID          string `json:"id"`
+	StreamPath  string `json:"streamPath"`
+	CachedBytes int64  `json:"cachedBytes"`
+	TotalSize   int64  `json:"totalSize"`
+	Ready       bool   `json:"ready"`
+}
+
+// Stats reports cache usage and runtime counters.
+type Stats struct {
+	Entries         int   `json:"entries"`
+	DiskBytes       int64 `json:"diskBytes"`
+	MaxBytes        int64 `json:"maxBytes"`
+	Hits            int64 `json:"hits"`
+	Misses          int64 `json:"misses"`
+	PrefetchRunning int   `json:"prefetchRunning"`
+}
+
+type entryMeta struct {
+	ID           string `json:"id"`
+	URL          string `json:"url"`
+	Referer      string `json:"referer"`
+	UserAgent    string `json:"userAgent"`
+	Code         string `json:"code,omitempty"`
+	TotalSize    int64  `json:"totalSize"`
+	ContentType  string `json:"contentType"`
+	AcceptRanges bool   `json:"acceptRanges"`
+	Probed       bool   `json:"probed"`
+	LastAccess   int64  `json:"lastAccess"`
+}
+
+type entry struct {
+	id          string
+	meta        entryMeta
+	chunks      map[int64]int64 // chunkIdx -> size in bytes
+	cachedBytes int64
+	active      int // protected by Engine.mu
+}
+
+type prefetchJob struct {
+	id       string
+	chunkIdx int64
+	gen      uint64
+	ctx      context.Context
+}
+
+type sfCall struct {
+	done chan struct{}
+	size int64
+	err  error
+}
+
+type probeCall struct {
+	done chan struct{}
+	resp RegisterResp
+	err  error
+}
+
+// Engine manages a disk-backed, range-sharded HTTP video cache with smart prefetching.
+type Engine struct {
+	cacheDir string
+	maxBytes int64
+	token    string
+	client   *http.Client
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu          sync.Mutex
+	entries     map[string]*entry
+	diskBytes   int64
+	gen         uint64
+	accessSeq   int64
+	batchCtx    context.Context
+	batchCancel context.CancelFunc
+	closed      bool
+
+	sfMu    sync.Mutex
+	flights map[string]*sfCall
+
+	probeMu sync.Mutex
+	probes  map[string]*probeCall
+
+	poolMu     sync.Mutex
+	poolCond   *sync.Cond
+	pending    []prefetchJob
+	queued     map[string]struct{}
+	running    int
+	poolClosed bool
+	wg         sync.WaitGroup
+
+	hits            atomic.Int64
+	misses          atomic.Int64
+	prefetchRunning atomic.Int32
+}
+
+// NewEngine creates (or restores from disk) a range-chunked media cache engine.
+func NewEngine(cacheDir string, maxBytes int64, token string, client *http.Client) (*Engine, error) {
+	if cacheDir == "" {
+		return nil, errors.New("media: cacheDir must not be empty")
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxBytes
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return nil, fmt.Errorf("media: create cacheDir: %w", err)
+	}
+	if client == nil {
+		client = &http.Client{
+			Transport: &http.Transport{
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 20 * time.Second,
+			},
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	batchCtx, batchCancel := context.WithCancel(ctx)
+
+	e := &Engine{
+		cacheDir:    cacheDir,
+		maxBytes:    maxBytes,
+		token:       token,
+		client:      client,
+		ctx:         ctx,
+		cancel:      cancel,
+		entries:     make(map[string]*entry),
+		batchCtx:    batchCtx,
+		batchCancel: batchCancel,
+		flights:     make(map[string]*sfCall),
+		probes:      make(map[string]*probeCall),
+		queued:      make(map[string]struct{}),
+	}
+	e.poolCond = sync.NewCond(&e.poolMu)
+
+	if err := e.loadFromDisk(); err != nil {
+		cancel()
+		batchCancel()
+		return nil, err
+	}
+	e.evictLRU("")
+
+	for i := 0; i < maxPrefetchWorkers; i++ {
+		e.wg.Add(1)
+		go e.prefetchWorker()
+	}
+
+	return e, nil
+}
+
+// Register probes (if needed), caches chunk 0, schedules smart prefetching,
+// and returns an HMAC-signed streaming path.
+func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
+	normURL, host, err := normalizeVideoURL(req.URL)
+	if err != nil {
+		return RegisterResp{}, err
+	}
+	id := computeID(normURL)
+
+	referer := strings.TrimSpace(req.Referer)
+	if referer == "" && isDMMHost(host) {
+		referer = defaultDMMReferer
+	}
+	userAgent := strings.TrimSpace(req.UserAgent)
+	if userAgent == "" {
+		userAgent = defaultUserAgent
+	}
+	code := strings.TrimSpace(req.Code)
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return RegisterResp{}, errEngineClosed
+	}
+	if ent, ok := e.entries[id]; ok {
+		changed := false
+		if referer != "" && (ent.meta.Referer == "" || strings.TrimSpace(req.Referer) != "") {
+			if ent.meta.Referer != referer {
+				ent.meta.Referer = referer
+				changed = true
+			}
+		}
+		if userAgent != "" && (ent.meta.UserAgent == "" || strings.TrimSpace(req.UserAgent) != "") {
+			if ent.meta.UserAgent != userAgent {
+				ent.meta.UserAgent = userAgent
+				changed = true
+			}
+		}
+		if code != "" && ent.meta.Code != code {
+			ent.meta.Code = code
+			changed = true
+		}
+		if ent.meta.Probed {
+			ent.meta.LastAccess = e.nextAccessLocked()
+			metaCopy := ent.meta
+			cached := ent.cachedBytes
+			total := ent.meta.TotalSize
+			acceptRanges := ent.meta.AcceptRanges
+			gen := e.gen
+			batchCtx := e.batchCtx
+			var prefetchList []int64
+			if acceptRanges && total > 0 {
+				prefetchList = e.missingInitialPrefetchLocked(ent)
+			}
+			e.mu.Unlock()
+
+			if changed {
+				_ = e.saveMeta(metaCopy)
+			}
+			if len(prefetchList) > 0 {
+				e.enqueuePrefetch(id, prefetchList, gen, batchCtx)
+			}
+			return RegisterResp{
+				ID:          id,
+				StreamPath:  e.signStreamPath(id),
+				CachedBytes: cached,
+				TotalSize:   total,
+				Ready:       true,
+			}, nil
+		}
+	}
+	e.mu.Unlock()
+
+	// Coalesce concurrent probes for the same uncached video ID.
+	e.probeMu.Lock()
+	if call, ok := e.probes[id]; ok {
+		e.probeMu.Unlock()
+		select {
+		case <-call.done:
+			return call.resp, call.err
+		case <-e.ctx.Done():
+			return RegisterResp{}, errEngineClosed
+		}
+	}
+	call := &probeCall{done: make(chan struct{})}
+	e.probes[id] = call
+	e.probeMu.Unlock()
+
+	resp, err := e.probeAndSeed(id, normURL, referer, userAgent, code)
+	call.resp = resp
+	call.err = err
+	close(call.done)
+
+	e.probeMu.Lock()
+	delete(e.probes, id)
+	e.probeMu.Unlock()
+
+	return resp, err
+}
+
+func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (RegisterResp, error) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return RegisterResp{}, errEngineClosed
+	}
+	startGen := e.gen
+	parentCtx := e.ctx
+	e.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(parentCtx, probeTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normURL, nil)
+	if err != nil {
+		return RegisterResp{}, fmt.Errorf("media: build probe request: %w", err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", ChunkSize-1))
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+
+	httpResp, err := e.client.Do(req)
+	if err != nil {
+		return RegisterResp{}, fmt.Errorf("media: probe upstream: %w", err)
+	}
+	defer httpResp.Body.Close()
+
+	contentType := normalizeContentType(httpResp.Header.Get("Content-Type"))
+
+	switch httpResp.StatusCode {
+	case http.StatusPartialContent:
+		start, end, total, ok := parseContentRange(httpResp.Header.Get("Content-Range"))
+		if !ok || start != 0 || total <= 0 || end < 0 || end >= total {
+			// Fallback to non-range proxy if upstream returned an unparseable Content-Range.
+			return e.registerNonRange(id, normURL, referer, userAgent, code, contentType, 0, startGen)
+		}
+		expected := end - start + 1
+		dir := e.entryDir(id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return RegisterResp{}, fmt.Errorf("media: create entry dir: %w", err)
+		}
+
+		// Write chunk 0 atomically while verifying exact size.
+		chunkPath := e.chunkPath(id, 0)
+		written, err := writeChunkAtomic(dir, chunkPath, httpResp.Body, expected, func() bool {
+			e.mu.Lock()
+			ok := !e.closed && e.gen == startGen
+			e.mu.Unlock()
+			return ok
+		})
+		if err != nil {
+			return RegisterResp{}, err
+		}
+
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			_ = os.Remove(chunkPath)
+			return RegisterResp{}, errEngineClosed
+		}
+		if e.gen != startGen {
+			e.mu.Unlock()
+			_ = os.Remove(chunkPath)
+			return RegisterResp{}, errEntryEvicted
+		}
+
+		ent := e.entries[id]
+		if ent == nil {
+			ent = &entry{
+				id:     id,
+				chunks: make(map[int64]int64),
+			}
+			e.entries[id] = ent
+		}
+		ent.meta = entryMeta{
+			ID:           id,
+			URL:          normURL,
+			Referer:      referer,
+			UserAgent:    userAgent,
+			Code:         code,
+			TotalSize:    total,
+			ContentType:  contentType,
+			AcceptRanges: true,
+			Probed:       true,
+			LastAccess:   e.nextAccessLocked(),
+		}
+		e.recordChunkLocked(ent, 0, written)
+		metaCopy := ent.meta
+		cached := ent.cachedBytes
+		batchCtx := e.batchCtx
+		gen := e.gen
+		prefetchList := e.missingInitialPrefetchLocked(ent)
+		e.mu.Unlock()
+
+		if err := e.saveMeta(metaCopy); err != nil {
+			return RegisterResp{}, fmt.Errorf("media: save meta: %w", err)
+		}
+		e.evictLRU(id)
+
+		if len(prefetchList) > 0 {
+			e.enqueuePrefetch(id, prefetchList, gen, batchCtx)
+		}
+
+		return RegisterResp{
+			ID:          id,
+			StreamPath:  e.signStreamPath(id),
+			CachedBytes: cached,
+			TotalSize:   total,
+			Ready:       true,
+		}, nil
+
+	case http.StatusOK:
+		total := httpResp.ContentLength
+		if total < 0 {
+			total = 0
+		}
+		return e.registerNonRange(id, normURL, referer, userAgent, code, contentType, total, startGen)
+
+	default:
+		return RegisterResp{}, fmt.Errorf("%w: %d", errUpstreamStatus, httpResp.StatusCode)
+	}
+}
+
+func (e *Engine) registerNonRange(
+	id, normURL, referer, userAgent, code, contentType string,
+	total int64,
+	startGen uint64,
+) (RegisterResp, error) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return RegisterResp{}, errEngineClosed
+	}
+	if e.gen != startGen {
+		e.mu.Unlock()
+		return RegisterResp{}, errEntryEvicted
+	}
+	ent := e.entries[id]
+	if ent == nil {
+		ent = &entry{
+			id:     id,
+			chunks: make(map[int64]int64),
+		}
+		e.entries[id] = ent
+	}
+	ent.meta = entryMeta{
+		ID:           id,
+		URL:          normURL,
+		Referer:      referer,
+		UserAgent:    userAgent,
+		Code:         code,
+		TotalSize:    total,
+		ContentType:  contentType,
+		AcceptRanges: false,
+		Probed:       true,
+		LastAccess:   e.nextAccessLocked(),
+	}
+	metaCopy := ent.meta
+	e.mu.Unlock()
+
+	if err := e.saveMeta(metaCopy); err != nil {
+		return RegisterResp{}, fmt.Errorf("media: save meta: %w", err)
+	}
+
+	return RegisterResp{
+		ID:          id,
+		StreamPath:  e.signStreamPath(id),
+		CachedBytes: 0,
+		TotalSize:   total,
+		Ready:       true,
+	}, nil
+}
+
+// ServeStream serves an HMAC-verified byte-range stream from the sharded disk cache,
+// fetching missing chunks on demand through singleflight and falling back to direct
+// streaming when the origin does not support HTTP ranges.
+func (e *Engine) ServeStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	q := r.URL.Query()
+	id := q.Get("id")
+	expStr := q.Get("exp")
+	sig := q.Get("sig")
+
+	if !e.verifyStreamSignature(id, expStr, sig) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	ent, meta, ok := e.acquireEntry(id)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer e.releaseEntry(ent)
+
+	// Origin does not support HTTP Range requests: stream-proxy directly.
+	if !meta.AcceptRanges || meta.TotalSize <= 0 {
+		e.serveDirectProxy(w, r, meta)
+		return
+	}
+
+	rangeHeader := r.Header.Get("Range")
+	hasRange := false
+	start := int64(0)
+	end := meta.TotalSize - 1
+	if rangeHeader != "" {
+		s, en, isRange, err := parseRequestRange(rangeHeader, meta.TotalSize)
+		if err != nil {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.TotalSize))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if isRange {
+			hasRange = true
+			start = s
+			end = en
+		}
+	}
+
+	length := end - start + 1
+	contentType := meta.ContentType
+	if contentType == "" {
+		contentType = defaultContentType
+	}
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		if hasRange {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.TotalSize))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		return
+	}
+
+	startChunk := start / ChunkSize
+	endChunk := end / ChunkSize
+	flusher, _ := w.(http.Flusher)
+	headersSent := false
+
+	for chunkIdx := startChunk; chunkIdx <= endChunk; chunkIdx++ {
+		if r.Context().Err() != nil {
+			return
+		}
+
+		chunkStart := chunkIdx * ChunkSize
+		expectedLen := expectedChunkSize(meta.TotalSize, chunkIdx)
+		readOffset := int64(0)
+		if chunkIdx == startChunk {
+			readOffset = start - chunkStart
+		}
+		chunkEndInFile := expectedLen
+		if chunkIdx == endChunk {
+			chunkEndInFile = (end - chunkStart) + 1
+		}
+		toCopy := chunkEndInFile - readOffset
+		if toCopy <= 0 {
+			continue
+		}
+
+		f, err := e.openCachedChunk(ent, chunkIdx, expectedLen)
+		if err == nil {
+			e.hits.Add(1)
+		} else {
+			e.misses.Add(1)
+			e.triggerMissPrefetch(id, chunkIdx, meta.TotalSize)
+			if err := e.fetchChunkSingleflight(r.Context(), id, chunkIdx, meta, false); err != nil {
+				if !headersSent {
+					if r.Context().Err() != nil {
+						return
+					}
+					http.Error(w, "upstream error", http.StatusBadGateway)
+				}
+				return
+			}
+			f, err = os.Open(e.chunkPath(id, chunkIdx))
+			if err != nil {
+				if !headersSent {
+					http.Error(w, "cache read error", http.StatusInternalServerError)
+				}
+				return
+			}
+		}
+
+		if !headersSent {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Cache-Control", "private, max-age=3600")
+			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+			if hasRange {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.TotalSize))
+				w.WriteHeader(http.StatusPartialContent)
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
+			headersSent = true
+		}
+
+		if readOffset > 0 {
+			if _, err := f.Seek(readOffset, io.SeekStart); err != nil {
+				_ = f.Close()
+				return
+			}
+		}
+		_, copyErr := io.CopyN(w, f, toCopy)
+		_ = f.Close()
+		if copyErr != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+}
+
+func (e *Engine) serveDirectProxy(w http.ResponseWriter, r *http.Request, meta entryMeta) {
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, meta.URL, nil)
+	if err != nil {
+		http.Error(w, "bad upstream url", http.StatusBadGateway)
+		return
+	}
+	if meta.Referer != "" {
+		req.Header.Set("Referer", meta.Referer)
+	}
+	if meta.UserAgent != "" {
+		req.Header.Set("User-Agent", meta.UserAgent)
+	}
+	if rng := r.Header.Get("Range"); rng != "" {
+		req.Header.Set("Range", rng)
+	}
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "upstream error", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	ct := normalizeContentType(resp.Header.Get("Content-Type"))
+	if ct == defaultContentType && meta.ContentType != "" {
+		ct = meta.ContentType
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		w.Header().Set("Content-Range", cr)
+	}
+	if ar := resp.Header.Get("Accept-Ranges"); ar != "" {
+		w.Header().Set("Accept-Ranges", ar)
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (e *Engine) openCachedChunk(ent *entry, chunkIdx, expectedLen int64) (*os.File, error) {
+	e.mu.Lock()
+	recordedSize, ok := ent.chunks[chunkIdx]
+	e.mu.Unlock()
+	if !ok || recordedSize != expectedLen {
+		return nil, os.ErrNotExist
+	}
+
+	path := e.chunkPath(ent.id, chunkIdx)
+	f, err := os.Open(path)
+	if err != nil {
+		e.dropChunkRecord(ent, chunkIdx)
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() != expectedLen {
+		_ = f.Close()
+		_ = os.Remove(path)
+		e.dropChunkRecord(ent, chunkIdx)
+		return nil, os.ErrNotExist
+	}
+	return f, nil
+}
+
+func (e *Engine) dropChunkRecord(ent *entry, chunkIdx int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cur, ok := e.entries[ent.id]
+	if !ok || cur != ent {
+		return
+	}
+	if old, exists := cur.chunks[chunkIdx]; exists {
+		delete(cur.chunks, chunkIdx)
+		cur.cachedBytes -= old
+		e.diskBytes -= old
+		if cur.cachedBytes < 0 {
+			cur.cachedBytes = 0
+		}
+		if e.diskBytes < 0 {
+			e.diskBytes = 0
+		}
+	}
+}
+
+func (e *Engine) fetchChunkSingleflight(
+	waitCtx context.Context,
+	id string,
+	chunkIdx int64,
+	meta entryMeta,
+	isPrefetch bool,
+) error {
+	key := fmt.Sprintf("%s:%d", id, chunkIdx)
+
+	e.sfMu.Lock()
+	if call, ok := e.flights[key]; ok {
+		e.sfMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-waitCtx.Done():
+			return waitCtx.Err()
+		}
+	}
+	call := &sfCall{done: make(chan struct{})}
+	e.flights[key] = call
+	e.sfMu.Unlock()
+
+	e.mu.Lock()
+	startGen := e.gen
+	parentCtx := e.ctx
+	if isPrefetch {
+		parentCtx = e.batchCtx
+	}
+	closed := e.closed
+	e.mu.Unlock()
+
+	var fetchErr error
+	var fetchSize int64
+	if closed {
+		fetchErr = errEngineClosed
+	} else {
+		fetchSize, fetchErr = e.downloadChunk(parentCtx, id, chunkIdx, meta, startGen)
+	}
+
+	call.size = fetchSize
+	call.err = fetchErr
+	close(call.done)
+
+	e.sfMu.Lock()
+	delete(e.flights, key)
+	e.sfMu.Unlock()
+
+	return fetchErr
+}
+
+func (e *Engine) downloadChunk(
+	parentCtx context.Context,
+	id string,
+	chunkIdx int64,
+	meta entryMeta,
+	startGen uint64,
+) (int64, error) {
+	expectedLen := expectedChunkSize(meta.TotalSize, chunkIdx)
+	if expectedLen <= 0 {
+		return 0, errInvalidRange
+	}
+	start := chunkIdx * ChunkSize
+	end := start + expectedLen - 1
+
+	// Re-check disk cache inside singleflight before hitting upstream.
+	chunkPath := e.chunkPath(id, chunkIdx)
+	if info, err := os.Stat(chunkPath); err == nil && info.Size() == expectedLen {
+		e.commitChunk(id, chunkIdx, info.Size(), startGen)
+		return info.Size(), nil
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, chunkFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.URL, nil)
+	if err != nil {
+		return 0, fmt.Errorf("media: build chunk request: %w", err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	if meta.Referer != "" {
+		req.Header.Set("Referer", meta.Referer)
+	}
+	if meta.UserAgent != "" {
+		req.Header.Set("User-Agent", meta.UserAgent)
+	}
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent {
+		if resp.StatusCode == http.StatusOK && meta.TotalSize == expectedLen && start == 0 {
+			// Acceptable when server sends 200 for a full single-chunk file.
+		} else {
+			return 0, fmt.Errorf("%w: chunk %d status %d", errUpstreamStatus, chunkIdx, resp.StatusCode)
+		}
+	}
+
+	dir := e.entryDir(id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, fmt.Errorf("media: create entry dir: %w", err)
+	}
+
+	written, err := writeChunkAtomic(dir, chunkPath, resp.Body, expectedLen, func() bool {
+		e.mu.Lock()
+		ok := !e.closed && e.gen == startGen
+		e.mu.Unlock()
+		return ok
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	if !e.commitChunk(id, chunkIdx, written, startGen) {
+		_ = os.Remove(chunkPath)
+		return 0, errEntryEvicted
+	}
+	e.evictLRU(id)
+	return written, nil
+}
+
+func (e *Engine) commitChunk(id string, chunkIdx, size int64, startGen uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.gen != startGen {
+		return false
+	}
+	ent, ok := e.entries[id]
+	if !ok {
+		return false
+	}
+	ent.meta.LastAccess = e.nextAccessLocked()
+	e.recordChunkLocked(ent, chunkIdx, size)
+	return true
+}
+
+func (e *Engine) recordChunkLocked(ent *entry, chunkIdx, size int64) {
+	if old, exists := ent.chunks[chunkIdx]; exists {
+		diff := size - old
+		ent.chunks[chunkIdx] = size
+		ent.cachedBytes += diff
+		e.diskBytes += diff
+	} else {
+		ent.chunks[chunkIdx] = size
+		ent.cachedBytes += size
+		e.diskBytes += size
+	}
+}
+
+func (e *Engine) missingInitialPrefetchLocked(ent *entry) []int64 {
+	if !ent.meta.AcceptRanges || ent.meta.TotalSize <= 0 {
+		return nil
+	}
+	lastChunk := (ent.meta.TotalSize - 1) / ChunkSize
+	candidates := []int64{lastChunk, 1, 2}
+	seen := make(map[int64]struct{}, len(candidates))
+	var out []int64
+	for _, idx := range candidates {
+		if idx <= 0 || idx > lastChunk {
+			continue
+		}
+		if _, dup := seen[idx]; dup {
+			continue
+		}
+		seen[idx] = struct{}{}
+		if _, cached := ent.chunks[idx]; cached {
+			continue
+		}
+		out = append(out, idx)
+	}
+	return out
+}
+
+func (e *Engine) triggerMissPrefetch(id string, chunkIdx, totalSize int64) {
+	if totalSize <= 0 {
+		return
+	}
+	lastChunk := (totalSize - 1) / ChunkSize
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	ent := e.entries[id]
+	if ent == nil {
+		e.mu.Unlock()
+		return
+	}
+	var out []int64
+	for _, idx := range []int64{chunkIdx + 1, chunkIdx + 2} {
+		if idx > lastChunk {
+			continue
+		}
+		if _, cached := ent.chunks[idx]; cached {
+			continue
+		}
+		out = append(out, idx)
+	}
+	gen := e.gen
+	batchCtx := e.batchCtx
+	e.mu.Unlock()
+
+	if len(out) > 0 {
+		e.enqueuePrefetch(id, out, gen, batchCtx)
+	}
+}
+
+func (e *Engine) enqueuePrefetch(id string, chunks []int64, gen uint64, ctx context.Context) {
+	e.poolMu.Lock()
+	defer e.poolMu.Unlock()
+	if e.poolClosed {
+		return
+	}
+	for _, idx := range chunks {
+		key := fmt.Sprintf("%s:%d", id, idx)
+		if _, exists := e.queued[key]; exists {
+			continue
+		}
+		e.queued[key] = struct{}{}
+		e.pending = append(e.pending, prefetchJob{
+			id:       id,
+			chunkIdx: idx,
+			gen:      gen,
+			ctx:      ctx,
+		})
+	}
+	e.poolCond.Broadcast()
+}
+
+func (e *Engine) prefetchWorker() {
+	defer e.wg.Done()
+	for {
+		e.poolMu.Lock()
+		for len(e.pending) == 0 && !e.poolClosed {
+			e.poolCond.Wait()
+		}
+		if e.poolClosed && len(e.pending) == 0 {
+			e.poolMu.Unlock()
+			return
+		}
+		job := e.pending[0]
+		e.pending = e.pending[1:]
+		key := fmt.Sprintf("%s:%d", job.id, job.chunkIdx)
+		delete(e.queued, key)
+		e.running++
+		e.prefetchRunning.Add(1)
+		e.poolMu.Unlock()
+
+		e.runPrefetchJob(job)
+
+		e.prefetchRunning.Add(-1)
+		e.poolMu.Lock()
+		e.running--
+		e.poolCond.Broadcast()
+		e.poolMu.Unlock()
+	}
+}
+
+func (e *Engine) runPrefetchJob(job prefetchJob) {
+	if job.ctx.Err() != nil {
+		return
+	}
+
+	e.mu.Lock()
+	if e.closed || e.gen != job.gen {
+		e.mu.Unlock()
+		return
+	}
+	ent := e.entries[job.id]
+	if ent == nil || !ent.meta.AcceptRanges || ent.meta.TotalSize <= 0 {
+		e.mu.Unlock()
+		return
+	}
+	if _, cached := ent.chunks[job.chunkIdx]; cached {
+		e.mu.Unlock()
+		return
+	}
+	ent.active++
+	meta := ent.meta
+	e.mu.Unlock()
+
+	defer e.releaseEntry(ent)
+
+	_ = e.fetchChunkSingleflight(job.ctx, job.id, job.chunkIdx, meta, true)
+}
+
+func (e *Engine) acquireEntry(id string) (*entry, entryMeta, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, entryMeta{}, false
+	}
+	ent, ok := e.entries[id]
+	if !ok {
+		return nil, entryMeta{}, false
+	}
+	ent.active++
+	ent.meta.LastAccess = e.nextAccessLocked()
+	return ent, ent.meta, true
+}
+
+func (e *Engine) releaseEntry(ent *entry) {
+	e.mu.Lock()
+	if ent.active > 0 {
+		ent.active--
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) nextAccessLocked() int64 {
+	now := time.Now().UnixNano()
+	if now <= e.accessSeq {
+		now = e.accessSeq + 1
+	}
+	e.accessSeq = now
+	return now
+}
+
+func (e *Engine) evictLRU(excludeID string) {
+	var toRemove []string
+
+	e.mu.Lock()
+	for e.diskBytes > e.maxBytes {
+		var oldest *entry
+		for _, ent := range e.entries {
+			if ent.id == excludeID || ent.active > 0 {
+				continue
+			}
+			if oldest == nil || ent.meta.LastAccess < oldest.meta.LastAccess {
+				oldest = ent
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(e.entries, oldest.id)
+		e.diskBytes -= oldest.cachedBytes
+		if e.diskBytes < 0 {
+			e.diskBytes = 0
+		}
+		toRemove = append(toRemove, e.entryDir(oldest.id))
+	}
+	e.mu.Unlock()
+
+	for _, dir := range toRemove {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// Stats returns a snapshot of current cache metrics.
+func (e *Engine) Stats() Stats {
+	e.mu.Lock()
+	entries := len(e.entries)
+	diskBytes := e.diskBytes
+	maxBytes := e.maxBytes
+	e.mu.Unlock()
+
+	return Stats{
+		Entries:         entries,
+		DiskBytes:       diskBytes,
+		MaxBytes:        maxBytes,
+		Hits:            e.hits.Load(),
+		Misses:          e.misses.Load(),
+		PrefetchRunning: int(e.prefetchRunning.Load()),
+	}
+}
+
+// Purge cancels running prefetches and clears all cached entries from memory and disk.
+func (e *Engine) Purge() error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return errEngineClosed
+	}
+	e.gen++
+	oldCancel := e.batchCancel
+	e.batchCtx, e.batchCancel = context.WithCancel(e.ctx)
+	e.entries = make(map[string]*entry)
+	e.diskBytes = 0
+	e.mu.Unlock()
+
+	oldCancel()
+
+	// Drop queued prefetch jobs and wait for active prefetch workers to unwind.
+	e.poolMu.Lock()
+	e.pending = nil
+	e.queued = make(map[string]struct{})
+	for e.running > 0 {
+		e.poolCond.Wait()
+	}
+	e.poolMu.Unlock()
+
+	dirEntries, err := os.ReadDir(e.cacheDir)
+	if err != nil {
+		return fmt.Errorf("media: read cacheDir: %w", err)
+	}
+	var firstErr error
+	for _, de := range dirEntries {
+		target := filepath.Join(e.cacheDir, de.Name())
+		if err := os.RemoveAll(target); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// Close cancels background prefetch workers and waits for them to exit cleanly.
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	e.gen++
+	batchCancel := e.batchCancel
+	e.mu.Unlock()
+
+	batchCancel()
+	e.cancel()
+
+	e.poolMu.Lock()
+	e.poolClosed = true
+	e.pending = nil
+	e.queued = make(map[string]struct{})
+	e.poolCond.Broadcast()
+	e.poolMu.Unlock()
+
+	e.wg.Wait()
+}
+
+func (e *Engine) loadFromDisk() error {
+	dirEntries, err := os.ReadDir(e.cacheDir)
+	if err != nil {
+		return fmt.Errorf("media: scan cacheDir: %w", err)
+	}
+
+	type loadedPair struct {
+		ent *entry
+	}
+	var loaded []loadedPair
+
+	for _, de := range dirEntries {
+		if !de.IsDir() {
+			continue
+		}
+		id := de.Name()
+		if !isValidID(id) {
+			continue
+		}
+		dir := filepath.Join(e.cacheDir, id)
+		metaPath := filepath.Join(dir, metaFileName)
+		raw, err := os.ReadFile(metaPath)
+		if err != nil {
+			continue
+		}
+		var meta entryMeta
+		if err := json.Unmarshal(raw, &meta); err != nil || meta.URL == "" {
+			continue
+		}
+		meta.ID = id
+		if meta.ContentType == "" {
+			meta.ContentType = defaultContentType
+		}
+
+		ent := &entry{
+			id:     id,
+			meta:   meta,
+			chunks: make(map[int64]int64),
+		}
+
+		files, err := os.ReadDir(dir)
+		if err == nil {
+			for _, f := range files {
+				if f.IsDir() {
+					continue
+				}
+				name := f.Name()
+				if strings.HasPrefix(name, ".tmp-") {
+					_ = os.Remove(filepath.Join(dir, name))
+					continue
+				}
+				if !strings.HasPrefix(name, "chunk_") || !strings.HasSuffix(name, ".bin") {
+					continue
+				}
+				idxStr := strings.TrimSuffix(strings.TrimPrefix(name, "chunk_"), ".bin")
+				idx, err := strconv.ParseInt(idxStr, 10, 64)
+				if err != nil || idx < 0 {
+					continue
+				}
+				info, err := f.Info()
+				if err != nil {
+					continue
+				}
+				if meta.TotalSize > 0 {
+					want := expectedChunkSize(meta.TotalSize, idx)
+					if want <= 0 || info.Size() != want {
+						_ = os.Remove(filepath.Join(dir, name))
+						continue
+					}
+				}
+				ent.chunks[idx] = info.Size()
+				ent.cachedBytes += info.Size()
+			}
+		}
+
+		loaded = append(loaded, loadedPair{ent: ent})
+	}
+
+	sort.Slice(loaded, func(i, j int) bool {
+		return loaded[i].ent.meta.LastAccess < loaded[j].ent.meta.LastAccess
+	})
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, lp := range loaded {
+		e.entries[lp.ent.id] = lp.ent
+		e.diskBytes += lp.ent.cachedBytes
+		if lp.ent.meta.LastAccess > e.accessSeq {
+			e.accessSeq = lp.ent.meta.LastAccess
+		}
+	}
+	return nil
+}
+
+func (e *Engine) saveMeta(meta entryMeta) error {
+	dir := e.entryDir(meta.ID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-meta-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, metaFileName)); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) entryDir(id string) string {
+	return filepath.Join(e.cacheDir, id)
+}
+
+func (e *Engine) chunkPath(id string, chunkIdx int64) string {
+	return filepath.Join(e.cacheDir, id, fmt.Sprintf("chunk_%d.bin", chunkIdx))
+}
+
+func (e *Engine) signStreamPath(id string) string {
+	exp := time.Now().Add(streamSigTTL).Unix()
+	sig := e.computeHMAC(id, exp)
+	return fmt.Sprintf("/media/stream?id=%s&exp=%d&sig=%s", id, exp, sig)
+}
+
+func (e *Engine) computeHMAC(id string, exp int64) string {
+	mac := hmac.New(sha256.New, []byte(e.token))
+	_, _ = fmt.Fprintf(mac, "%s|%d", id, exp)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (e *Engine) verifyStreamSignature(id, expStr, sig string) bool {
+	if !isValidID(id) || expStr == "" || sig == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp <= time.Now().Unix() {
+		return false
+	}
+	gotBytes, err := hex.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(e.token))
+	_, _ = fmt.Fprintf(mac, "%s|%d", id, exp)
+	expectedBytes := mac.Sum(nil)
+	return hmac.Equal(gotBytes, expectedBytes)
+}
+
+func writeChunkAtomic(dir, dstPath string, r io.Reader, expected int64, stillValid func() bool) (int64, error) {
+	tmp, err := os.CreateTemp(dir, ".tmp-chunk-*")
+	if err != nil {
+		return 0, fmt.Errorf("media: create temp chunk: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	// Read at most expected+1 bytes to detect mismatched upstream bodies cleanly.
+	n, err := io.Copy(tmp, io.LimitReader(r, expected+1))
+	if err != nil {
+		cleanup()
+		return 0, fmt.Errorf("media: write temp chunk: %w", err)
+	}
+	if n != expected {
+		cleanup()
+		return 0, fmt.Errorf("media: incomplete chunk write: got %d want %d", n, expected)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("media: close temp chunk: %w", err)
+	}
+	if stillValid != nil && !stillValid() {
+		_ = os.Remove(tmpPath)
+		return 0, errEntryEvicted
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("media: commit chunk: %w", err)
+	}
+	return n, nil
+}
+
+func normalizeVideoURL(raw string) (normalized string, host string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", errInvalidURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", "", errInvalidURL
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	return u.String(), strings.ToLower(u.Hostname()), nil
+}
+
+func computeID(normalizedURL string) string {
+	sum := sha256.Sum256([]byte(normalizedURL))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func isValidID(id string) bool {
+	if len(id) != 16 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDMMHost(host string) bool {
+	host = strings.ToLower(host)
+	return host == "dmm.co.jp" ||
+		strings.HasSuffix(host, ".dmm.co.jp") ||
+		host == "dmm.com" ||
+		strings.HasSuffix(host, ".dmm.com")
+}
+
+func normalizeContentType(raw string) string {
+	ct := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	if ct == "" || strings.EqualFold(ct, "application/octet-stream") {
+		return defaultContentType
+	}
+	return ct
+}
+
+func expectedChunkSize(totalSize, chunkIdx int64) int64 {
+	if totalSize <= 0 || chunkIdx < 0 {
+		return 0
+	}
+	start := chunkIdx * ChunkSize
+	if start >= totalSize {
+		return 0
+	}
+	end := start + ChunkSize - 1
+	if end >= totalSize {
+		end = totalSize - 1
+	}
+	return end - start + 1
+}
+
+func parseContentRange(header string) (start, end, total int64, ok bool) {
+	h := strings.TrimSpace(header)
+	if !strings.HasPrefix(strings.ToLower(h), "bytes ") {
+		return 0, 0, 0, false
+	}
+	rest := strings.TrimSpace(h[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return 0, 0, 0, false
+	}
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+	if totalPart == "*" {
+		return 0, 0, 0, false
+	}
+	t, err := strconv.ParseInt(totalPart, 10, 64)
+	if err != nil || t <= 0 {
+		return 0, 0, 0, false
+	}
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 {
+		return 0, 0, 0, false
+	}
+	s, err := strconv.ParseInt(strings.TrimSpace(rangePart[:dash]), 10, 64)
+	if err != nil || s < 0 {
+		return 0, 0, 0, false
+	}
+	e, err := strconv.ParseInt(strings.TrimSpace(rangePart[dash+1:]), 10, 64)
+	if err != nil || e < s {
+		return 0, 0, 0, false
+	}
+	return s, e, t, true
+}
+
+func parseRequestRange(header string, totalSize int64) (start, end int64, isRange bool, err error) {
+	h := strings.TrimSpace(header)
+	if h == "" {
+		return 0, totalSize - 1, false, nil
+	}
+	if !strings.HasPrefix(strings.ToLower(h), "bytes=") {
+		return 0, totalSize - 1, false, nil
+	}
+	spec := strings.TrimSpace(h[6:])
+	// Ignore multi-range requests by falling back to full 200 response.
+	if strings.Contains(spec, ",") {
+		return 0, totalSize - 1, false, nil
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, 0, true, errInvalidRange
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+
+	if startStr == "" {
+		// Suffix range: bytes=-N
+		suffix, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, true, errInvalidRange
+		}
+		if suffix >= totalSize {
+			return 0, totalSize - 1, true, nil
+		}
+		return totalSize - suffix, totalSize - 1, true, nil
+	}
+
+	s, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || s < 0 || s >= totalSize {
+		return 0, 0, true, errInvalidRange
+	}
+	if endStr == "" {
+		return s, totalSize - 1, true, nil
+	}
+	e, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || e < s {
+		return 0, 0, true, errInvalidRange
+	}
+	if e >= totalSize {
+		e = totalSize - 1
+	}
+	return s, e, true, nil
+}

@@ -7,3 +7,5 @@ storage.json
 *.bak
 *.patch
 .DS_Store
+companion/javdb-companion
+companion/bin/
