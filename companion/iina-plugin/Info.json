@@ -1,0 +1,22 @@
+{
+  "name": "JavdbFusion Companion",
+  "identifier": "com.javdbfusion.companion",
+  "version": "1.0.0",
+  "description": "Single-window floating playback, instant switching without stealing browser focus, full mpv buffer/ontop control, and OSD metadata for JavdbFusion Companion.",
+  "author": {
+    "name": "JavdbFusion"
+  },
+  "entry": "index.js",
+  "permissions": [
+    "show-osd",
+    "network-request",
+    "file-system"
+  ],
+  "allowedDomains": [
+    "127.0.0.1",
+    "localhost"
+  ],
+  "preferenceDefaults": {
+    "baseUrl": "http://127.0.0.1:18755"
+  }
+}

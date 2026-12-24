@@ -115,16 +115,18 @@ func BuildCommand(req OpenReq, resolver func(string) (string, bool)) (bin string
 
 	switch name {
 	case "iina":
+		// Prefer macOS native iina:// URL scheme so every playback request routes to the
+		// single running IINA.app instance (never spawning duplicate Dock icons or ghost audio).
+		if p, ok := resolver("open"); ok {
+			return p, []string{BuildIINAURL(req)}, "iina-url", nil
+		}
 		if p, ok := resolver(macOSIINACLI); ok {
 			return p, buildIINAArgs(req.URL, referer, ua, title, req.OnTop), "iina-cli", nil
 		}
 		if p, ok := resolver("iina-cli"); ok {
 			return p, buildIINAArgs(req.URL, referer, ua, title, req.OnTop), "iina-cli", nil
 		}
-		if p, ok := resolver("open"); ok {
-			return p, []string{"-a", "IINA", req.URL}, "iina-open", nil
-		}
-		return "", nil, "", errors.New("IINA player not found (neither iina-cli nor open available)")
+		return "", nil, "", errors.New("IINA player not found (neither open nor iina-cli available)")
 
 	case "mpv":
 		p, ok := resolver("mpv")
@@ -145,6 +147,34 @@ func isLoopbackMediaURL(raw string) bool {
 	}
 	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// BuildIINAURL constructs an iina://open?... URL for single-instance macOS launch.
+func BuildIINAURL(req OpenReq) string {
+	mediaURL := strings.TrimSpace(req.URL)
+	referer := sanitizeValue(req.Referer)
+	ua := sanitizeValue(req.UserAgent)
+	title := sanitizeValue(req.Title)
+
+	q := url.Values{}
+	q.Set("url", mediaURL)
+	q.Set("mpv_cache", "yes")
+	q.Set("mpv_demuxer-max-bytes", "150MiB")
+	q.Set("mpv_demuxer-readahead-secs", "60")
+	if req.OnTop {
+		q.Set("mpv_ontop", "yes")
+	}
+	local := isLoopbackMediaURL(mediaURL)
+	if !local && referer != "" {
+		q.Set("mpv_http-header-fields", "Referer: "+referer)
+	}
+	if !local && ua != "" {
+		q.Set("mpv_user-agent", ua)
+	}
+	if title != "" {
+		q.Set("mpv_force-media-title", title)
+	}
+	return "iina://open?" + q.Encode()
 }
 
 func buildIINAArgs(mediaURL, referer, ua, title string, onTop bool) []string {
@@ -292,12 +322,8 @@ func Open(req OpenReq) (string, error) {
 	ipcMu.Lock()
 	defer ipcMu.Unlock()
 
-	if playerUsed == "iina-cli" || playerUsed == "mpv" {
-		sockName := "iina"
-		if playerUsed == "mpv" {
-			sockName = "mpv"
-		}
-		sockPath := playerSocketPath(sockName)
+	if playerUsed == "mpv" {
+		sockPath := playerSocketPath("mpv")
 		if tryReuseViaIPC(sockPath, req) {
 			return playerUsed + "-ipc", nil
 		}

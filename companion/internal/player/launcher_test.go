@@ -2,12 +2,15 @@ package player
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"net"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestBuildCommandIINACLIAppBundle(t *testing.T) {
@@ -79,27 +82,47 @@ func TestBuildCommandIINACLIFromPath(t *testing.T) {
 	}
 }
 
-func TestBuildCommandIINAFallbackOpen(t *testing.T) {
+func TestBuildCommandIINAURLScheme(t *testing.T) {
 	resolver := func(name string) (string, bool) {
 		if name == "open" {
 			return "/usr/bin/open", true
+		}
+		if name == macOSIINACLI {
+			return macOSIINACLI, true
 		}
 		return "", false
 	}
 
 	bin, args, used, err := BuildCommand(OpenReq{
-		URL:    "https://example.com/v.mp4",
-		Player: "IINA",
+		URL:       "http://127.0.0.1:18755/media/stream?id=2&sig=xyz",
+		Player:    "IINA",
+		Referer:   "https://www.dmm.co.jp/",
+		UserAgent: "IgnoredLocalUA/1.0",
+		Title:     "DASS-254",
+		OnTop:     true,
 	}, resolver)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if bin != "/usr/bin/open" || used != "iina-open" {
-		t.Fatalf("got bin=%q used=%q", bin, used)
+	if bin != "/usr/bin/open" || used != "iina-url" {
+		t.Fatalf("got bin=%q used=%q want /usr/bin/open iina-url", bin, used)
 	}
-	wantArgs := []string{"-a", "IINA", "https://example.com/v.mp4"}
-	if !reflect.DeepEqual(args, wantArgs) {
-		t.Fatalf("args mismatch:\n got: %#v\nwant: %#v", args, wantArgs)
+	if len(args) != 1 {
+		t.Fatalf("expected 1 arg, got %#v", args)
+	}
+	u, err := url.Parse(args[0])
+	if err != nil || u.Scheme != "iina" || u.Host != "open" {
+		t.Fatalf("invalid iina url: %q err=%v", args[0], err)
+	}
+	q := u.Query()
+	if q.Get("url") != "http://127.0.0.1:18755/media/stream?id=2&sig=xyz" {
+		t.Fatalf("url param mismatch: %q", q.Get("url"))
+	}
+	if q.Get("mpv_ontop") != "yes" || q.Get("mpv_force-media-title") != "DASS-254" || q.Get("mpv_cache") != "yes" {
+		t.Fatalf("missing expected mpv params: %v", q)
+	}
+	if q.Get("mpv_http-header-fields") != "" || q.Get("mpv_user-agent") != "" {
+		t.Fatalf("loopback stream must not include Referer/UA params: %v", q)
 	}
 }
 
@@ -290,5 +313,69 @@ func TestTryReuseViaIPC(t *testing.T) {
 	}
 	if cmds[2][0] != "loadfile" || cmds[2][1] != "http://127.0.0.1:18755/media/stream?id=abc" || cmds[2][2] != "replace" {
 		t.Fatalf("unexpected loadfile command: %#v", cmds[2])
+	}
+}
+
+func TestBridgeDispatchPendingMetaAndUnregister(t *testing.T) {
+	b := NewBridge()
+	b.pollTimeout = 2 * time.Second
+	defer b.Close()
+
+	// Cold-start: no active plugin window -> Dispatch returns false, SetPendingMeta delivered on firstPoll.
+	coldReq := OpenReq{URL: "http://127.0.0.1:18755/media/stream?id=cold", Title: "SSIS-001", OnTop: true}
+	if b.Dispatch(coldReq) {
+		t.Fatalf("expected Dispatch false when no plugin window connected")
+	}
+	b.SetPendingMeta(coldReq)
+
+	act, gotMeta := b.Poll(context.Background(), "win-1", true)
+	if act != "apply_meta" || gotMeta == nil || gotMeta.Title != "SSIS-001" || !gotMeta.OnTop {
+		t.Fatalf("expected apply_meta for SSIS-001, got act=%q meta=%+v", act, gotMeta)
+	}
+
+	// Live window long-poll receives dispatched switch command immediately.
+	type pollRes struct {
+		act string
+		req *OpenReq
+	}
+	resCh := make(chan pollRes, 1)
+	go func() {
+		a, r := b.Poll(context.Background(), "win-1", false)
+		resCh <- pollRes{act: a, req: r}
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for b.ActiveCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if b.ActiveCount() != 1 {
+		t.Fatalf("expected 1 active window, got %d", b.ActiveCount())
+	}
+
+	nextReq := OpenReq{URL: "http://127.0.0.1:18755/media/stream?id=next", Title: "SSIS-002", OnTop: true}
+	if !b.Dispatch(nextReq) {
+		t.Fatalf("expected Dispatch true for active plugin window")
+	}
+	got := <-resCh
+	if got.act != "open" || got.req == nil || got.req.Title != "SSIS-002" {
+		t.Fatalf("unexpected dispatched result: %+v", got)
+	}
+
+	// Unregister unblocks poll cleanly so closed windows never receive ghost commands.
+	resCh2 := make(chan pollRes, 1)
+	go func() {
+		a, r := b.Poll(context.Background(), "win-1", false)
+		resCh2 <- pollRes{act: a, req: r}
+	}()
+	for b.ActiveCount() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.Unregister("win-1")
+	got2 := <-resCh2
+	if got2.act != "noop" {
+		t.Fatalf("expected noop on Unregister, got %q", got2.act)
+	}
+	if b.Dispatch(nextReq) {
+		t.Fatalf("expected Dispatch false after Unregister")
 	}
 }

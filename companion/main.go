@@ -87,6 +87,8 @@ func main() {
 		log.Fatalf("init pan115 manager failed: %v", err)
 	}
 	mgr.Start()
+	pluginBridge := player.NewBridge()
+	defer pluginBridge.Close()
 
 	startedAt := time.Now()
 	mux := http.NewServeMux()
@@ -107,10 +109,11 @@ func main() {
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":           true,
-			"version":      appVersion,
-			"uptimeSec":    int64(time.Since(startedAt).Seconds()),
-			"authRequired": true,
+			"ok":                true,
+			"version":           appVersion,
+			"uptimeSec":         int64(time.Since(startedAt).Seconds()),
+			"authRequired":      true,
+			"iinaPluginWindows": pluginBridge.ActiveCount(),
 		})
 	})
 
@@ -291,6 +294,9 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
 	}))
 
+	mux.HandleFunc("GET /api/player/plugin/poll", requireAuth(pluginBridge.HandlePoll))
+	mux.HandleFunc("POST /api/player/plugin/bye", requireAuth(pluginBridge.HandleBye))
+
 	mux.HandleFunc("POST /api/player/open", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := readLimitedBody(r, maxAPIJSONSize)
 		if err != nil {
@@ -304,6 +310,18 @@ func main() {
 		}
 		if strings.TrimSpace(req.Player) == "" {
 			req.Player = cfg.Player
+		}
+		isIINA := strings.EqualFold(strings.TrimSpace(req.Player), "") || strings.EqualFold(strings.TrimSpace(req.Player), "iina")
+		if isIINA {
+			if _, _, _, verr := player.BuildCommand(req, nil); verr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": verr.Error()})
+				return
+			}
+			if pluginBridge.Dispatch(req) {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "player": "iina-plugin"})
+				return
+			}
+			pluginBridge.SetPendingMeta(req)
 		}
 		used, err := player.Open(req)
 		if err != nil {
