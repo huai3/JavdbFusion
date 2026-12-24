@@ -1567,10 +1567,12 @@ async function runAll() {
     const src = javdbSrc;
     const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
 
-    // 1. 版本号同步 7.490-appletv-pro
-    assert.ok(/\/\/\s*@version\s+7\.490-appletv-pro\b/.test(src), 'userscript @version must be 7.490-appletv-pro');
-    assert.ok(src.includes(": '7.490-appletv-pro';"), 'VERSION fallback must be 7.490-appletv-pro');
-    assert.ok(readmeSrc.includes('7.490-appletv-pro'), 'README.md must sync version 7.490-appletv-pro');
+    // 1. 版本号同步 (>= 7.490-appletv-pro)
+    const verM = src.match(/\/\/\s*@version\s+7\.(\d+)-appletv-pro\b/);
+    assert.ok(verM && Number(verM[1]) >= 490, 'userscript @version must be >= 7.490-appletv-pro');
+    const fallbackM = src.match(/:\s*'7\.(\d+)-appletv-pro';/);
+    assert.ok(fallbackM && Number(fallbackM[1]) >= 490, 'VERSION fallback must be >= 7.490-appletv-pro');
+    assert.ok(/7\.(?:49\d|5\d\d)-appletv-pro/.test(readmeSrc), 'README.md must sync version >= 7.490-appletv-pro');
 
     // 2. 运行真实 CompanionClient 校验 KEYS / 默认值 / openPlayer 请求体 onTop 透传
     const captured = [];
@@ -1630,6 +1632,117 @@ async function runAll() {
     assert.ok(rtSrc.includes('id="jfCompDefaultIina"'), 'renderCompanionTab missing #jfCompDefaultIina');
     assert.ok(rtSrc.includes('id="jfCompPlayerOnTop"'), 'renderCompanionTab missing #jfCompPlayerOnTop');
     assert.ok(rtSrc.includes('512KB 4 路并发全片预读'), 'renderCompanionTab description must mention 512KB 4-way prefetch');
+  });
+
+  await test('[JavdbFusion/v7.500] TrailerHlsRuntime (hls.js + GMHlsLoader) + 官方 /preview_url + 流畅优先/起播守卫/同步占坑小窗', async () => {
+    const src = javdbSrc;
+    const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+
+    // 1. 元数据与版本号同步
+    assert.ok(/\/\/\s*@version\s+7\.500-appletv-pro\b/.test(src), 'userscript @version must be 7.500-appletv-pro');
+    assert.ok(src.includes(": '7.500-appletv-pro';"), 'VERSION fallback must be 7.500-appletv-pro');
+    assert.ok(/\/\/\s*@require\s+https:\/\/cdn\.jsdelivr\.net\/npm\/hls\.js@1\.7\.2\/dist\/hls\.min\.js/.test(src), 'must @require hls.js@1.7.2');
+    assert.ok(/\/\/\s*@connect\s+blxr5es\.com\b/.test(src), 'must @connect blxr5es.com');
+    assert.ok(/\/\/\s*@connect\s+h1\.hnhr01\.com\b/.test(src), 'must @connect h1.hnhr01.com');
+    assert.ok(readmeSrc.includes('7.500-appletv-pro'), 'README.md must sync version 7.500-appletv-pro');
+
+    // 2. 运行真实 TrailerHlsRuntime & fetchOfficialPreviewUrl
+    const xhrCalls = [];
+    const env = createMockEnv({
+      pathname: '/v/hls500',
+      xhrHandler(opt) {
+        xhrCalls.push(opt);
+        setTimeout(() => {
+          const buf = new Uint8Array([0x47, 0x40, 0x11, 0x10]).buffer;
+          if (opt.onload) opt.onload({ status: 200, statusText: 'OK', finalUrl: opt.url, response: opt.responseType === 'arraybuffer' ? buf : '#EXTM3U\n' });
+        }, 1);
+        return { abort() {} };
+      }
+    });
+    // 注入 Mock Hls 类与详情页 preview_url DOM + fetch
+    let destroyed = false;
+    let lastLoadedUrl = '';
+    class MockHls {
+      static isSupported() { return true; }
+      static Events = { MANIFEST_PARSED: 'manifestParsed', FRAG_BUFFERED: 'fragBuffered', ERROR: 'error' };
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' };
+      static ErrorDetails = { FRAG_LOAD_ERROR: 'fragLoadError' };
+      constructor(cfg) { this.cfg = cfg; this.handlers = {}; }
+      on(ev, fn) { this.handlers[ev] = fn; }
+      attachMedia(v) { this.media = v; }
+      loadSource(u) { lastLoadedUrl = u; }
+      startLoad() {}
+      stopLoad() {}
+      destroy() { destroyed = true; }
+    }
+    env.sandbox.Hls = MockHls;
+    env.sandbox.window.Hls = MockHls;
+    env.sandbox.fetch = async (url, init) => {
+      assert.ok(String(url).includes('/v/hls500/preview_url'), 'must call /v/hls500/preview_url');
+      assert.strictEqual(init.headers['X-CSRF-Token'], 'csrf-token-500');
+      return {
+        ok: true,
+        async json() { return { url: 'https://cdn.blxr5es.com/preview_videos/demo/playlist.m3u8' }; }
+      };
+    };
+    const origQS = env.sandbox.document.querySelector.bind(env.sandbox.document);
+    env.sandbox.document.querySelector = (sel) => {
+      if (sel.includes('preview-video[data-url]')) {
+        return { getAttribute: (k) => (k === 'data-url' ? '/v/hls500/preview_url' : '') };
+      }
+      if (sel === 'meta[name="csrf-token"]') {
+        return { getAttribute: (k) => (k === 'content' ? 'csrf-token-500' : '') };
+      }
+      if (sel.includes('first-block .value')) {
+        return { textContent: 'SSIS-500' };
+      }
+      return origQS(sel);
+    };
+
+    vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), env.sandbox);
+    const hlsRt = env.sandbox.__F.trailerHls;
+    assert.strictEqual(hlsRt.canPlayHls(), true, 'canPlayHls must be true when Hls.isSupported()');
+    assert.strictEqual(hlsRt.inferHlsHeaders('https://cc3001.dmm.com/hlsvideo/a.m3u8').Referer, 'https://www.dmm.co.jp/');
+
+    // 测试 GMHlsLoader 拉取二进制 ts 分片
+    const LoaderCls = hlsRt.createGmHlsLoader({ Referer: 'https://www.dmm.co.jp/' });
+    const loader = new LoaderCls({});
+    const loadedSeg = await new Promise((resolve, reject) => {
+      loader.load(
+        { url: 'https://cc3001.dmm.com/hlsvideo/seg0.ts', responseType: 'arraybuffer' },
+        { maxLoadTimeMs: 5000 },
+        { onSuccess: (resp) => resolve(resp), onError: (e) => reject(e) }
+      );
+    });
+    assert.ok(
+      Object.prototype.toString.call(loadedSeg.data) === '[object ArrayBuffer]' && loadedSeg.data.byteLength === 4,
+      'GMHlsLoader must preserve cross-realm ArrayBuffer for .ts'
+    );
+    assert.strictEqual(xhrCalls[0].headers.Referer, 'https://www.dmm.co.jp/');
+
+    // 测试 attach + teardownVideo 自动 destroy
+    const fakeVideo = { pause() {}, removeAttribute() {}, load() {}, querySelectorAll() { return []; } };
+    const att = hlsRt.attach(fakeVideo, 'https://cc3001.dmm.com/hlsvideo/playlist.m3u8', {});
+    assert.strictEqual(att.mode, 'hlsjs');
+    assert.strictEqual(lastLoadedUrl, 'https://cc3001.dmm.com/hlsvideo/playlist.m3u8');
+    env.sandbox.__F.teardownVideo(fakeVideo);
+    assert.strictEqual(destroyed, true, 'teardownVideo must destroy active hls.js instance');
+
+    // 测试官方 /preview_url 动态接口
+    const officialUrl = await env.sandbox.__F.fetchOfficialPreviewUrl('SSIS-500', null);
+    assert.strictEqual(officialUrl, 'https://cdn.blxr5es.com/preview_videos/demo/playlist.m3u8');
+
+    // 3. 关键播放器与 UI 源码守卫
+    const otIdx = src.indexOf('function openTrailerPlayer(code)');
+    const otEnd = src.indexOf('const MAG_ICONS =', otIdx);
+    const otSrc = src.slice(otIdx, otEnd);
+    assert.ok(otSrc.includes('preload="auto"'), 'trailer video must use preload="auto"');
+    assert.ok(otSrc.includes('id="jfTrailerPrefer720"'), 'trailer footer must include #jfTrailerPrefer720');
+    assert.ok(otSrc.includes('startupGuardTimer'), 'trailer must enforce startupGuardTimer');
+    assert.ok(otSrc.includes("err.name === 'NotAllowedError'"), 'playCurrent must fallback to muted autoplay on NotAllowedError');
+    assert.ok(otSrc.includes('jf_tr_pos_'), 'trailer must persist session playback position');
+    assert.ok(otSrc.includes("preWin = window.open('', 'jf_companion_player'"), 'openCompanionWindow must pre-open named window synchronously');
+    assert.ok(src.includes('id="jfTrPrefer720"'), 'renderTrailerTab must include #jfTrPrefer720');
   });
 
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);

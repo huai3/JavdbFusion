@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.490-appletv-pro
+// @version      7.500-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
+// @connect      blxr5es.com
+// @connect      h1.hnhr01.com
 // @connect      api.github.com
 // @connect      gitee.com
 // @connect      cdn.jsdelivr.net
@@ -106,6 +108,7 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
+// @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.2/dist/hls.min.js
 // @run-at       document-start
 // @license      MIT
 // ==/UserScript==
@@ -210,7 +213,7 @@
     ensureImageNoReferrer();
     try { setupImgFallbackDelegation(); } catch (e) {}
   }
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.490-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.500-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -30395,6 +30398,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       get prefetch() { return GM_getValue('jf_tr_prefetch', true); },
       // 后台探测：对候选线路发 1 字节 Range 请求，提前标出可用/失效
       get probe() { return GM_getValue('jf_tr_probe', true); },
+      // 流畅优先模式：优先选择 ≤720p 或 HLS 分片线路以加速首帧与拖动，仍保留 1080p/4K 供手动切换
+      get prefer720p() { return GM_getValue('jf_tr_prefer_720p', false) === true; },
       get volume() { return Number(GM_getValue('jf_tr_volume', 0.5)) || 0.5; },
       set volume(v) { GM_setValue('jf_tr_volume', v); }
     };
@@ -31165,23 +31170,71 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const hit = dmmQualityOptions.find(function (i) { return i.quality === q; });
       return hit ? hit.text : q;
     }
-    // 官方预告片嗅探（javdb 原生 .preview-video-container：a[href mp4] / video source）
+    // 官方预告片嗅探（javdb 原生 .preview-video-container：a[href mp4/m3u8] / video source）
     function getOfficialTrailerUrl(code) {
       try {
         // 列表预览传入的是另一部影片番号；只有详情页当前番号一致时才复用页面官方预告。
         if (!isDetailPage() || normalizeCode(currentPageCode()) !== normalizeCode(code)) return null;
         const box = document.querySelector('.preview-video-container');
-        if (!box) return null;
-        const a = box.querySelector('a[href*=".mp4"], a[href*=".m3u8"]');
-        if (a && a.href) return a.href;
-        const v = box.querySelector('video');
+        const v = document.querySelector('video#preview-video, video[data-movie-detail-target="previewVideo"]') ||
+          (box && box.querySelector('video'));
+        if (box) {
+          const a = box.querySelector('a[href*=".mp4"], a[href*=".m3u8"]');
+          if (a && a.href) return a.href;
+        }
         if (v) {
-          if (v.src && /^https?:/i.test(v.src)) return v.src;
+          const rawSrc = v.getAttribute('src') || v.src || '';
+          if (rawSrc && /^https?:/i.test(rawSrc)) return rawSrc;
           const src = v.querySelector('source[src]');
           if (src && src.src) return src.src;
         }
       } catch (e) {}
       return null;
+    }
+    // 适配 JavDB 新版官方动态预览接口：video[data-url="/v/<slug>/preview_url"] + meta[name="csrf-token"]
+    // 走同源接口返回官方托管 HLS(.m3u8)/MP4，免日本 IP 限制，配合 hls.js 在 Chrome 桌面端可直接秒播。
+    async function fetchOfficialPreviewUrl(code, signal) {
+      const syncUrl = getOfficialTrailerUrl(code);
+      if (syncUrl) return syncUrl;
+      try {
+        if (IS_LTXLIB_SITE || !isDetailPage() || normalizeCode(currentPageCode()) !== normalizeCode(code)) return null;
+        if (signal && signal.aborted) return null;
+        const v = document.querySelector('video#preview-video[data-url], video[data-movie-detail-target="previewVideo"][data-url]');
+        const endpoint = v && v.getAttribute('data-url');
+        const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+        const csrf = csrfMeta && csrfMeta.getAttribute('content');
+        if (!endpoint || !csrf) return null;
+        const apiUrl = new URL(endpoint, location.origin);
+        if (apiUrl.origin !== location.origin || !/\/preview_url(?:\/|$)/i.test(apiUrl.pathname)) return null;
+        const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+        let onOuter = null;
+        if (ctrl && signal) {
+          onOuter = function () { try { ctrl.abort(); } catch (e) {} };
+          try { signal.addEventListener('abort', onOuter, { once: true }); } catch (e) {}
+        }
+        const timer = setTimeout(function () { if (ctrl) try { ctrl.abort(); } catch (e) {} }, 4500);
+        try {
+          const res = await fetch(apiUrl.href, {
+            method: 'GET',
+            credentials: 'same-origin',
+            signal: ctrl ? ctrl.signal : undefined,
+            headers: { 'Accept': 'application/json', 'X-CSRF-Token': csrf }
+          });
+          if (!res || !res.ok) return null;
+          const data = await res.json().catch(function () { return null; });
+          const u = data && typeof data.url === 'string' ? data.url.trim() : '';
+          if (!u) return null;
+          const resolved = new URL(u, location.origin).href;
+          return /^https?:\/\//i.test(resolved) ? resolved : null;
+        } finally {
+          clearTimeout(timer);
+          if (signal && onOuter) {
+            try { signal.removeEventListener('abort', onOuter); } catch (e) {}
+          }
+        }
+      } catch (e) {
+        return null;
+      }
     }
     // 把 DMM content_id / maker_product 与目标番号做「严格」比对，替代原来的裸子串包含。
     // 允许的差异只有两类（这正是 DMM 真实存在的写法差异）：
@@ -31339,6 +31392,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     function teardownVideoElement(v) {
       if (!v) return;
       try {
+        if (typeof TrailerHlsRuntime !== 'undefined' && TrailerHlsRuntime.detach) {
+          TrailerHlsRuntime.detach(v);
+        }
+      } catch (e) {}
+      try {
         if (typeof document !== 'undefined' && document.pictureInPictureElement === v && document.exitPictureInPicture) {
           document.exitPictureInPicture().catch(function () {});
         }
@@ -31396,6 +31454,270 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return __nativeHlsCap;
     }
 
+    /* ---------- HLS.js + GM_xmlhttpRequest 自定义 Loader 运行时 (TrailerHlsRuntime) ---------- */
+    const TrailerHlsRuntime = (function () {
+      function getHlsClass() {
+        try {
+          const g = typeof globalThis !== 'undefined' ? globalThis : window;
+          const C = (typeof window !== 'undefined' && window.Hls) || (g && g.Hls) || (typeof Hls !== 'undefined' ? Hls : null);
+          return (C && typeof C.isSupported === 'function' && C.isSupported()) ? C : null;
+        } catch (e) { return null; }
+      }
+      function canPlayHls() {
+        return canPlayNativeHls() || Boolean(getHlsClass());
+      }
+      function binaryTextToArrayBuffer(str) {
+        const s = String(str || '');
+        const buf = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) buf[i] = s.charCodeAt(i) & 255;
+        return buf.buffer;
+      }
+      function inferHlsHeaders(url) {
+        const u = String(url || '');
+        if (/dmm\.(?:co\.jp|com)/i.test(u)) return { Referer: 'https://www.dmm.co.jp/' };
+        if (typeof location !== 'undefined' && location.origin && /^https?:/i.test(location.origin)) {
+          return { Referer: location.origin + '/' };
+        }
+        return {};
+      }
+      function createGmHlsLoader(extraHeaders) {
+        const headersBase = Object.assign({}, extraHeaders || {});
+        return function GMHlsLoader(config) {
+          this.config = config;
+          this.context = null;
+          this.callbacks = null;
+          this.loader = null;
+          this.requestId = 0;
+          this.stats = {
+            aborted: false, loaded: 0, retry: 0, total: 0, chunkCount: 0, bwEstimate: 0,
+            trequest: 0, tfirst: 0, tload: 0,
+            loading: { start: 0, first: 0, end: 0 },
+            parsing: { start: 0, end: 0 },
+            buffering: { start: 0, first: 0, end: 0 }
+          };
+          this.destroy = function () { this.abort(); };
+          this.abort = function () {
+            if (this.stats) this.stats.aborted = true;
+            this.requestId += 1;
+            if (this.loader && typeof this.loader.abort === 'function') {
+              try { this.loader.abort(); } catch (e) {}
+            }
+            this.loader = null;
+          };
+          this.load = function (context, loadConfig, callbacks) {
+            const self = this;
+            const reqId = ++this.requestId;
+            this.context = context;
+            this.callbacks = callbacks;
+            const reqUrl = String((context && context.url) || '');
+            const isBinary = (context && context.responseType === 'arraybuffer') || /\.(?:ts|m4s|mp4|key)(?:[?#]|$)/i.test(reqUrl);
+            const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+            const stats = this.stats = {
+              aborted: false, loaded: 0, retry: Number((loadConfig && (loadConfig.retryCount || loadConfig.retry)) || 0),
+              total: 0, chunkCount: 0, bwEstimate: 0,
+              trequest: now, tfirst: now, tload: now,
+              loading: { start: now, first: 0, end: 0 },
+              parsing: { start: 0, end: 0 },
+              buffering: { start: 0, first: 0, end: 0 }
+            };
+            const isAlive = function () { return reqId === self.requestId && !stats.aborted; };
+            const markEnd = function () {
+              const t = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+              stats.tload = t;
+              stats.loading.end = t;
+            };
+            const timeoutMs = Number((loadConfig && (loadConfig.maxLoadTimeMs != null ? loadConfig.maxLoadTimeMs : loadConfig.timeout)) || 0);
+            const reqHeaders = Object.assign({
+              Accept: isBinary ? '*/*' : 'application/vnd.apple.mpegurl, application/x-mpegURL, */*'
+            }, headersBase);
+            if (context && context.rangeStart !== undefined && context.rangeEnd !== undefined && context.rangeEnd > context.rangeStart) {
+              reqHeaders.Range = 'bytes=' + context.rangeStart + '-' + (context.rangeEnd - 1);
+            }
+            this.loader = GM_xmlhttpRequest({
+              method: 'GET',
+              url: reqUrl,
+              responseType: isBinary ? 'arraybuffer' : 'text',
+              timeout: (isFinite(timeoutMs) && timeoutMs > 0) ? timeoutMs : 15000,
+              headers: reqHeaders,
+              onprogress: function (ev) {
+                if (!isAlive()) return;
+                stats.loaded = Number((ev && ev.loaded) || stats.loaded || 0);
+                stats.total = Number((ev && ev.total) || stats.total || stats.loaded || 0);
+                if (!stats.loading.first && stats.loaded > 0) {
+                  stats.loading.first = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+                }
+                if (stats.loaded > 0 && callbacks && typeof callbacks.onProgress === 'function') {
+                  callbacks.onProgress(stats, context, undefined, null);
+                }
+              },
+              onload: function (res) {
+                if (!isAlive()) return;
+                const status = Number((res && res.status) || 0);
+                const netDetails = { code: status, text: (res && res.statusText) || '', url: (res && res.finalUrl) || reqUrl };
+                const tNow = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+                if (!stats.tfirst) stats.tfirst = tNow;
+                markEnd();
+                if (!stats.loading.first) stats.loading.first = stats.tload;
+                if (status < 200 || status >= 300) {
+                  if (callbacks && typeof callbacks.onError === 'function') callbacks.onError(netDetails, context, null, stats);
+                  return;
+                }
+                const raw = (res && res.response !== undefined && res.response !== null) ? res.response : ((res && res.responseText) || '');
+                let data = raw;
+                if (isBinary) {
+                  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === '[object ArrayBuffer]') data = raw;
+                  else if (ArrayBuffer.isView(raw)) data = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+                  else data = binaryTextToArrayBuffer(raw);
+                }
+                stats.loaded = (data && (data.byteLength || data.length)) || stats.loaded || 0;
+                stats.total = stats.total || stats.loaded;
+                stats.bwEstimate = (stats.loading.end > stats.loading.first)
+                  ? Math.round(stats.total * 8000 / (stats.loading.end - stats.loading.first))
+                  : 0;
+                if (callbacks && typeof callbacks.onSuccess === 'function') {
+                  callbacks.onSuccess({ data: data, url: netDetails.url }, stats, context, netDetails);
+                }
+              },
+              onerror: function () {
+                if (!isAlive()) return;
+                markEnd();
+                if (callbacks && typeof callbacks.onError === 'function') {
+                  callbacks.onError({ code: 0, text: 'network error', url: reqUrl }, context, null, stats);
+                }
+              },
+              ontimeout: function () {
+                if (!isAlive()) return;
+                markEnd();
+                if (callbacks && typeof callbacks.onTimeout === 'function') {
+                  callbacks.onTimeout(stats, context, null);
+                }
+              }
+            });
+          };
+        };
+      }
+      function detach(videoEl) {
+        if (!videoEl) return;
+        if (videoEl._jfHlsRetryTimer) {
+          clearTimeout(videoEl._jfHlsRetryTimer);
+          videoEl._jfHlsRetryTimer = 0;
+        }
+        if (videoEl._jfHls) {
+          try { videoEl._jfHls.destroy(); } catch (e) {}
+          videoEl._jfHls = null;
+        }
+      }
+      function attach(videoEl, url, opts) {
+        opts = opts || {};
+        detach(videoEl);
+        const HlsCtor = getHlsClass();
+        if (!HlsCtor) {
+          if (canPlayNativeHls()) {
+            videoEl.referrerPolicy = 'origin';
+            videoEl.src = url;
+            videoEl.load();
+            return { mode: 'native', hls: null };
+          }
+          return { mode: 'unsupported', hls: null };
+        }
+        const startPos = (typeof opts.startPosition === 'number' && opts.startPosition > 0) ? opts.startPosition : 0;
+        const hls = new HlsCtor({
+          enableWorker: false,
+          lowLatencyMode: false,
+          loader: createGmHlsLoader(inferHlsHeaders(url)),
+          autoStartLoad: true,
+          startPosition: startPos,
+          startFragPrefetch: true,
+          capLevelToPlayerSize: true,
+          testBandwidth: false,
+          preferManagedMediaSource: false,
+          maxBufferLength: 16,
+          maxMaxBufferLength: 32,
+          backBufferLength: 30,
+          maxBufferHole: 0.5,
+          nudgeOffset: 0.1,
+          manifestLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: 5000, maxLoadTimeMs: 10000,
+              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+              errorRetry: { maxNumRetry: 1, retryDelayMs: 300, maxRetryDelayMs: 1000, backoff: 'linear' }
+            }
+          },
+          playlistLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: 5000, maxLoadTimeMs: 10000,
+              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+              errorRetry: { maxNumRetry: 1, retryDelayMs: 300, maxRetryDelayMs: 1000, backoff: 'linear' }
+            }
+          },
+          fragLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: 5000, maxLoadTimeMs: 15000,
+              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+              errorRetry: { maxNumRetry: 1, retryDelayMs: 300, maxRetryDelayMs: 1000, backoff: 'linear' }
+            }
+          },
+          appendErrorMaxRetry: 3
+        });
+        videoEl._jfHls = hls;
+        let fragRetry = 0;
+        let mediaRetry = 0;
+        if (HlsCtor.Events && HlsCtor.Events.MANIFEST_PARSED) {
+          hls.on(HlsCtor.Events.MANIFEST_PARSED, function () {
+            if (videoEl._jfHls !== hls) return;
+            try { hls.startLoad(startPos > 0 ? startPos : 0); } catch (e) {}
+            if (typeof opts.onReady === 'function') opts.onReady(hls);
+          });
+        }
+        if (HlsCtor.Events && HlsCtor.Events.FRAG_BUFFERED) {
+          hls.on(HlsCtor.Events.FRAG_BUFFERED, function () {
+            fragRetry = 0;
+            mediaRetry = 0;
+          });
+        }
+        if (HlsCtor.Events && HlsCtor.Events.ERROR) {
+          hls.on(HlsCtor.Events.ERROR, function (_ev, data) {
+            if (!data || !data.fatal || videoEl._jfHls !== hls) return;
+            const netErr = (HlsCtor.ErrorTypes && HlsCtor.ErrorTypes.NETWORK_ERROR) || 'networkError';
+            const medErr = (HlsCtor.ErrorTypes && HlsCtor.ErrorTypes.MEDIA_ERROR) || 'mediaError';
+            const fragDet = (HlsCtor.ErrorDetails && HlsCtor.ErrorDetails.FRAG_LOAD_ERROR) || 'fragLoadError';
+            if (data.type === netErr && data.details === fragDet && fragRetry < 2) {
+              fragRetry += 1;
+              if (typeof opts.onStatus === 'function') opts.onStatus('HLS 分片加载失败，正在重试 (' + fragRetry + '/2)…');
+              try { hls.stopLoad(); } catch (e) {}
+              videoEl._jfHlsRetryTimer = setTimeout(function () {
+                videoEl._jfHlsRetryTimer = 0;
+                if (videoEl._jfHls !== hls) return;
+                try { hls.startLoad(-1); } catch (e) {}
+              }, fragRetry * 800);
+              return;
+            }
+            if (data.type === medErr && mediaRetry < 1) {
+              mediaRetry += 1;
+              if (typeof opts.onStatus === 'function') opts.onStatus('HLS 缓冲异常，正在自动恢复…');
+              try {
+                hls.recoverMediaError();
+                hls.startLoad(-1);
+                return;
+              } catch (e) {}
+            }
+            if (typeof opts.onFatalError === 'function') opts.onFatalError(data);
+          });
+        }
+        hls.attachMedia(videoEl);
+        hls.loadSource(url);
+        return { mode: 'hlsjs', hls: hls };
+      }
+      return {
+        getHlsClass: getHlsClass,
+        canPlayHls: canPlayHls,
+        createGmHlsLoader: createGmHlsLoader,
+        inferHlsHeaders: inferHlsHeaders,
+        attach: attach,
+        detach: detach
+      };
+    })();
+
     // DMM 节点双向互备：tencc3001.dmm.co.jp ↔ cc3001.dmm.co.jp ↔ cc3001.dmm.com
     function buildDmmAltUrl(url) {
       const u = String(url || '');
@@ -31412,9 +31734,27 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return '';
     }
 
-    // 短时域错误计数：cc3001.dmm.* 连续报 error/ORB 时自动降权猜测直链
+    // 短时域错误计数 + DMM 30 分钟会话熔断（连续失败 ≥3 次时自动降权 DMM，优先官方 HLS / 非 DMM 线路）
     const dmmHostErrors = new Map();
     const DMM_HOST_ERR_TTL = 5 * 60 * 1000;
+    const DMM_SESSION_FAIL_KEY = 'jf_dmm_failed_until_v1';
+    const DMM_SESSION_TRIP_MS = 30 * 60 * 1000;
+    function isDmmSessionTripped() {
+      try {
+        const until = Number(sessionStorage.getItem(DMM_SESSION_FAIL_KEY) || 0);
+        if (!isFinite(until) || until <= Date.now()) {
+          if (until) sessionStorage.removeItem(DMM_SESSION_FAIL_KEY);
+          return false;
+        }
+        return true;
+      } catch (e) { return false; }
+    }
+    function tripDmmSession() {
+      try { sessionStorage.setItem(DMM_SESSION_FAIL_KEY, String(Date.now() + DMM_SESSION_TRIP_MS)); } catch (e) {}
+    }
+    function clearDmmSessionTrip() {
+      try { sessionStorage.removeItem(DMM_SESSION_FAIL_KEY); } catch (e) {}
+    }
     function urlHostOf(u) {
       try { return new URL(String(u || '')).hostname.toLowerCase(); } catch (e) { return ''; }
     }
@@ -31425,10 +31765,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const prev = dmmHostErrors.get(h);
       const count = (prev && (now - prev.ts) < DMM_HOST_ERR_TTL) ? (prev.count + 1) : 1;
       dmmHostErrors.set(h, { count: count, ts: now });
+      if (count >= 3) tripDmmSession();
     }
     function recordDmmHostOk(url) {
       const h = urlHostOf(url);
-      if (h) dmmHostErrors.delete(h);
+      if (h) {
+        dmmHostErrors.delete(h);
+        if (h.indexOf('dmm.') >= 0) clearDmmSessionTrip();
+      }
     }
     function getDmmHostErrorCount(url) {
       const h = urlHostOf(url);
@@ -31464,22 +31808,22 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       });
       return out;
     }
-    // HLS（m3u8）兜底：桌面 Chrome/Edge 不支持原生 m3u8，排序中自动降权避免作为默认首播报错。
+    // HLS（m3u8）分片多码率线路：已内置 hls.js + GMHlsLoader，桌面 Chrome/Edge/Safari 全平台可直接流畅播放。
     function buildDmmHlsCandidate(hit) {
       const cid = String(hit && hit.contentId || '').toLowerCase();
       if (!/^[a-z0-9]{4,18}$/.test(cid)) return [];
       const prefix = cid.slice(0, 3);
-      const nativeHls = canPlayNativeHls();
+      const hlsOk = TrailerHlsRuntime.canPlayHls();
       const url = 'https://cc3001.dmm.com/hlsvideo/freepv/' + cid[0] + '/' + prefix + '/' + cid + '/playlist.m3u8';
       return [{
         url: url,
         alt: buildDmmAltUrl(url),
-        label: nativeHls ? 'DMM HLS 多码率 (m3u8)' : 'DMM HLS (需 Safari)',
+        label: hlsOk ? 'DMM HLS 多码率 (m3u8)' : 'DMM HLS (不支持)',
         quality: '',
         source: 'dmm',
         unverified: true,
         isHls: true,
-        hlsUnsupported: !nativeHls
+        hlsUnsupported: !hlsOk
       }];
     }
     async function extractDmmTrailerLinks(hit, signal, timeoutMs, opts) {
@@ -31600,7 +31944,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return {
         url: s.url, label: s.label, quality: s.quality || '', source: s.source || '',
         unverified: !!s.unverified, alt: s.alt || buildDmmAltUrl(s.url),
-        isHls: isHls, hlsUnsupported: isHls && !canPlayNativeHls()
+        isHls: isHls, hlsUnsupported: isHls && !TrailerHlsRuntime.canPlayHls()
       };
     }
     function resolveTrailer(code, onUpdate, signal, opts) {
@@ -31757,9 +32101,20 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           quality: quality || '',
           source: source,
           isHls: isHls,
-          hlsUnsupported: isHls && !canPlayNativeHls()
+          hlsUnsupported: isHls && !TrailerHlsRuntime.canPlayHls()
         });
       };
+      // 并发拉取 JAVDB 官方预告片（含 /v/<slug>/preview_url 动态 HLS），与 DMM 并行竞速、免日本 IP 限制
+      const officialPromise = TrConf.useOfficial
+        ? fetchOfficialPreviewUrl(code, signal).then(function (official) {
+            if (official) {
+              const isHlsOff = /\.m3u8(\?|#|$)/i.test(official);
+              push(official, isHlsOff ? 'JAVDB 官方 HLS' : 'JAVDB 官方预告片', '', 'official');
+              if (onUpdate && sources.length) onUpdate(sources.slice());
+            }
+            return official;
+          }).catch(function () { return null; })
+        : Promise.resolve(null);
       if (TrConf.useDmm && /^[A-Z]{2,10}-\d{2,6}$/i.test(code) && !/^FC2-/i.test(code) && code.indexOf('VR-') < 0) {
         try {
           let qualityMaps = [];
@@ -31805,10 +32160,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           dmmSources.forEach(function (s) { push(s.url, s.label, s.quality, s.source); });
         } catch (e) {}
       }
-      if (TrConf.useOfficial) {
-        const official = getOfficialTrailerUrl(code);
-        if (official) push(official, 'JAVDB 官方预告片', '', 'official');
-      }
+      await officialPromise;
       if (TrConf.useDirect) {
         const direct = queryDirectTrailerUrl(code);
         if (direct) push(direct, '厂商直链 480p', '480p', 'direct');
@@ -32008,7 +32360,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '</div>' +
           '<div class="jf-trailer-routes" id="jfTrailerRoutes" aria-label="线路"></div>' +
           '<div class="jf-trailer-body">' +
-            '<video class="jf-trailer-video" id="jfTrailerVideo" controls playsinline preload="metadata" referrerpolicy="no-referrer" style="display:none;"></video>' +
+            '<video class="jf-trailer-video" id="jfTrailerVideo" controls playsinline preload="auto" referrerpolicy="no-referrer" style="display:none;"></video>' +
             '<div class="jf-trailer-buffering" id="jfTrailerBuffering" hidden>缓冲中 / 自动重连…</div>' +
             '<button type="button" class="jf-trailer-playbtn" id="jfTrailerPlayBtn" aria-label="播放">' +
               '<span class="material-symbols-outlined">play_arrow</span><span>播放</span>' +
@@ -32040,6 +32392,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '<div class="jf-trailer-foot">' +
             '<span class="jf-trailer-foot-hint" id="jfTrailerHint">' + (isCspMode ? 'CSP 友好模式：已跳过页内 <video> 加载，推荐伴侣小窗或本地播放器。' : '默认不自动播放；解析在后台进行，关闭弹窗不会中断。') + '</span>' +
             '<div class="jf-trailer-foot-opts">' +
+              '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + ' title="优先选 720p 或 HLS 分片以加速起播与拖动，仍可手动切换 1080p"><input type="checkbox" id="jfTrailerPrefer720"' + (TrConf.prefer720p ? ' checked' : '') + '> 流畅优先 ≤720p</label>' +
               '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerDefaultIina"' + (initDefaultIinaChecked ? ' checked' : '') + '><span class="jf-pl-default-txt">默认直调 ' + initPlLabel + '</span></label>' +
               '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerPlayerOnTop"' + (initPlayerOnTopChecked ? ' checked' : '') + '><span class="jf-pl-ontop-txt">' + initPlLabel + ' 置顶浮窗</span></label>' +
               '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerAuto"' + (TrConf.autoplay ? ' checked' : '') + '> 自动播放</label>' +
@@ -32049,18 +32402,40 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       document.body.appendChild(overlay);
       MediaTabCoordinator.claim('trailer-open');
 
+      const posStorageKey = 'jf_tr_pos_' + (normalizeCode(code) || String(code || '').toUpperCase());
+      const readSavedPlayTime = function () {
+        try {
+          const t = Number(sessionStorage.getItem(posStorageKey) || 0);
+          return (isFinite(t) && t >= 3) ? t : 0;
+        } catch (e) { return 0; }
+      };
+      const savePlayTime = function (t, dur) {
+        try {
+          if (!isFinite(t) || t < 3) return;
+          if (isFinite(dur) && dur > 0 && (dur - t) < 3) {
+            sessionStorage.removeItem(posStorageKey);
+            return;
+          }
+          sessionStorage.setItem(posStorageKey, String(Math.floor(t)));
+        } catch (e) {}
+      };
+      const clearSavedPlayTime = function () {
+        try { sessionStorage.removeItem(posStorageKey); } catch (e) {}
+      };
+
       let closed = false;
       let started = false;
       let sourceLoaded = false;
       let cspSelected = false;
       let autoIinaTriggered = false;
       let userInteracted = false;
-      let resumeTime = 0;
+      let resumeTime = readSavedPlayTime();
       let bypassRefreshTried = false;
       let pendingSeekTime = null;
       let stallTimer = 0;
       let stallRetryCount = 0;
       let unverifiedLoadTimer = 0;
+      let startupGuardTimer = 0;
       let lastTimeUpdateVal = -1;
       let isVideoBusy = false;
       let probeDeferredTimer = 0;
@@ -32085,6 +32460,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const pipBtn = overlay.querySelector('#jfTrailerPip');
       const extBtn = overlay.querySelector('#jfTrailerExt');
       const autoBox = overlay.querySelector('#jfTrailerAuto');
+      const prefer720Box = overlay.querySelector('#jfTrailerPrefer720');
       const footDefaultIinaBox = overlay.querySelector('#jfTrailerDefaultIina');
       const footOnTopBox = overlay.querySelector('#jfTrailerPlayerOnTop');
       const cspPanel = overlay.querySelector('#jfTrailerCsp');
@@ -32118,6 +32494,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const clearUnverifiedTimer = function () {
         if (unverifiedLoadTimer) { clearTimeout(unverifiedLoadTimer); unverifiedLoadTimer = 0; }
       };
+      const clearStartupGuard = function () {
+        if (startupGuardTimer) { clearTimeout(startupGuardTimer); startupGuardTimer = 0; }
+      };
       const abortProbes = function () {
         probeToken++;
         if (probeDeferredTimer) { clearTimeout(probeDeferredTimer); probeDeferredTimer = 0; }
@@ -32130,9 +32509,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         clearTimeout(deadlineTimer);
         clearStallTimer();
         clearUnverifiedTimer();
+        clearStartupGuard();
         abortProbes();
         if (unsubClaim) { try { unsubClaim(); } catch (e) {} unsubClaim = null; }
-        if (!isCspMode) teardownVideoElement(video);
+        if (!isCspMode) {
+          savePlayTime(video.currentTime || resumeTime, video.duration);
+          teardownVideoElement(video);
+        }
         overlay.remove();
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('visibilitychange', onVisibility, true);
@@ -32142,6 +32525,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (closed || isCspMode) return;
         clearStallTimer();
         clearUnverifiedTimer();
+        clearStartupGuard();
         abortProbes();
         setBuffering(false);
         const curT = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : 0;
@@ -32161,11 +32545,39 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const onKey = function (e) {
         if (e.key === 'Escape') { e.stopPropagation(); close(); return; }
         if (isCspMode) return;
+        const t = e.target;
+        const isFormEl = t && /^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(t.tagName || '');
         if (e.key === ' ' || e.key === 'Spacebar') {
-          const t = e.target;
-          if ((sourceLoaded && t === video) || (t && /^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(t.tagName || ''))) return;
+          if ((sourceLoaded && t === video) || isFormEl) return;
           e.preventDefault();
           if (!sourceLoaded || video.paused) playCurrent(); else { try { video.pause(); } catch (err) {} }
+          return;
+        }
+        if (isFormEl || !sourceLoaded) return;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          userInteracted = true;
+          try { video.currentTime = Math.max(0, (video.currentTime || 0) - 3); } catch (err) {}
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          userInteracted = true;
+          try {
+            const nxt = (video.currentTime || 0) + 3;
+            video.currentTime = isFinite(video.duration) ? Math.min(video.duration, nxt) : nxt;
+          } catch (err) {}
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const delta = e.key === 'ArrowUp' ? 0.05 : -0.05;
+          try {
+            video.volume = Math.min(1, Math.max(0, Math.round((video.volume + delta) * 100) / 100));
+            if (video.volume > 0 && video.muted) video.muted = false;
+          } catch (err) {}
+        } else if (e.key === 'f' || e.key === 'F') {
+          e.preventDefault();
+          try {
+            if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+            else if (video.requestFullscreen) video.requestFullscreen().catch(function () {});
+          } catch (err) {}
         }
       };
       const onVisibility = function () {
@@ -32374,6 +32786,18 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           ftoast('正在注册本地秒拖缓存，请 1 秒后再点一次');
           return;
         }
+        // 在用户点击的同步栈里先预开命名小窗占坑，彻底避免异步 registerMedia 后被 Chrome 拦截弹窗
+        let preWin = null;
+        try {
+          preWin = window.open('', 'jf_companion_player', 'width=980,height=600,noopener=no');
+          if (preWin && preWin.document) {
+            preWin.document.title = code + ' · 正在连接本地影院…';
+            if (preWin.document.body) {
+              preWin.document.body.style.cssText = 'margin:0;background:#090b10;color:#e5e7eb;font:14px/1.6 system-ui,sans-serif;display:grid;place-items:center;height:100vh;';
+              preWin.document.body.textContent = '正在挂载本地秒拖缓存（' + code + '）…';
+            }
+          }
+        } catch (e) { preWin = null; }
         s._cspRegistering = true;
         s._cspRegisterError = '';
         renderCspPanel();
@@ -32388,15 +32812,25 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             if (reg.streamUrl) s._companionStreamUrl = reg.streamUrl;
             s._companionPlayerUrl = reg.playerUrl || buildCompanionPlayerUrl(reg.streamUrl, code);
             if (!closed && sources[idx] === s) renderCspPanel();
+            if (preWin && !preWin.closed) {
+              try {
+                preWin.location.replace(s._companionPlayerUrl);
+                preWin.focus();
+                hintEl.textContent = '已在影院小窗打开 ' + code + '（复用同一小窗秒切）';
+                return;
+              } catch (e) {}
+            }
             const win = window.open(s._companionPlayerUrl, 'jf_companion_player', 'width=980,height=600,noopener=no');
             if (!win) ftoast('本地缓存流已就绪，请再点一次「影院小窗秒拖播放」');
             else hintEl.textContent = '已在影院小窗打开 ' + code + '（复用同一小窗秒切）';
           } else {
+            if (preWin && !preWin.closed) { try { preWin.close(); } catch (e) {} }
             s._cspRegisterError = (reg && reg.error) || 'register_failed';
             if (!closed && sources[idx] === s) renderCspPanel();
             ftoast('注册伴侣缓存流失败：' + s._cspRegisterError);
           }
         }).catch(function () {
+          if (preWin && !preWin.closed) { try { preWin.close(); } catch (e) {} }
           s._cspRegistering = false;
           s._cspRegisterError = 'register_failed';
           if (!closed && sources[idx] === s) renderCspPanel();
@@ -32445,6 +32879,19 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           launchExternalPlayer(sources[idx], false, extBtn);
         });
       }
+      if (prefer720Box) {
+        prefer720Box.addEventListener('change', function () {
+          const on = !!prefer720Box.checked;
+          try { GM_setValue('jf_tr_prefer_720p', on); } catch (e) {}
+          if (sources.length) {
+            sources = sortSourcesByQuality(sources);
+            renderRoutes();
+          }
+          hintEl.textContent = on
+            ? '已开启流畅优先（≤720p / HLS 优先，仍可手动点上方线路切 1080p）'
+            : '已切回最高画质优先（1080p / 4K 优先）';
+        });
+      }
       if (footDefaultIinaBox) {
         footDefaultIinaBox.addEventListener('change', function () { syncDefaultIinaToggle(!!footDefaultIinaBox.checked); });
       }
@@ -32477,15 +32924,30 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         } catch (e) { ftoast('当前浏览器无法进入画中画'); }
       });
 
-      // 画质优先级：已验证 DMM 档位 > 官方/厂商直链 > 未验证猜测直链 > 降权出错域名 > 不支持原生 HLS
+      // 画质与流畅优先级：支持「DMM 30 分钟熔断」与「流畅优先 ≤720p / HLS」模式
       const qualityRankMap = new Map(dmmQualityOptions.map(function (q) { return [q.quality, q.rank]; }));
       const sourceScore = function (s) {
-        if (s.hlsUnsupported || (s.isHls && !canPlayNativeHls())) return -10;
+        if (s.hlsUnsupported || (s.isHls && !TrailerHlsRuntime.canPlayHls())) return -10;
+        const dmmTripped = isDmmSessionTripped();
+        const isDmmSrc = s.source === 'dmm' || /dmm\.(?:co\.jp|com)/i.test(s.url || '');
+        if (dmmTripped && !isDmmSrc && !s.unverified) {
+          return s.isHls ? 220 : 200;
+        }
         if (s.unverified) {
+          if (s.isHls && TrailerHlsRuntime.canPlayHls()) return TrConf.prefer720p ? 75 : 2;
           return getDmmHostErrorCount(s.url) >= 2 ? -5 : -1;
         }
         const r = qualityRankMap.get(s.quality);
-        return typeof r === 'number' ? r : 5;
+        if (TrConf.prefer720p) {
+          if (s.isHls) return 140;
+          if (typeof r === 'number') {
+            // ≤720p (rank <= 80) 排在 1080p/4K (rank >= 90) 之前，且越接近 720p 分越高
+            return r <= 80 ? (100 + r) : (90 - Math.round((r - 80) / 2));
+          }
+          return 125;
+        }
+        if (typeof r === 'number') return dmmTripped && isDmmSrc ? (r - 60) : r;
+        return s.isHls ? 85 : 5;
       };
       const sortSourcesByQuality = function (list) {
         return list.slice().sort(function (a, b) { return sourceScore(b) - sourceScore(a); });
@@ -32576,7 +33038,16 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         MediaTabCoordinator.claim('trailer-play');
         try {
           const p = video.play();
-          if (p && p.catch) p.catch(function () {
+          if (p && p.catch) p.catch(function (err) {
+            if (err && err.name === 'NotAllowedError' && !video.muted) {
+              video.muted = true;
+              hintEl.textContent = '已静音自动播放，点击播放器音量按钮可开启声音。';
+              try {
+                const p2 = video.play();
+                if (p2 && p2.catch) p2.catch(function () {});
+              } catch (e2) {}
+              return;
+            }
             hintEl.textContent = '浏览器拦截了播放，请再点一次「播放」。';
           });
         } catch (e) {}
@@ -32596,7 +33067,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const applyVideoSource = function (s, playUrl, isProxy, opts, prevTime) {
         if (closed || sources[idx] !== s) return;
         const needReload = !sourceLoaded || video.dataset.jfSrc !== playUrl || opts.forceReload === true;
+        const useHls = !isProxy && isHlsUrl(playUrl);
         if (needReload) {
+          clearStartupGuard();
+          clearUnverifiedTimer();
           try { video.pause(); } catch (e) {}
           if (prevTime > 0) {
             pendingSeekTime = prevTime;
@@ -32606,17 +33080,33 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           video.controls = true;
           video.dataset.jfSrc = playUrl;
           video.dataset.jfProxy = isProxy ? '1' : '';
-          video.referrerPolicy = isProxy ? 'no-referrer' : (isHlsUrl(playUrl) ? 'origin' : 'no-referrer');
-          video.preload = opts.skipPreload ? 'none' : (opts.play ? 'auto' : 'metadata');
-          video.src = playUrl;
-          video.load();
-          // 未验证猜测直链快速切换：仅在用户主动播放中 4.5s 无元数据才切下一条，不误杀慢源且不计入域名错误
-          if (s.unverified && opts.play === true) {
-            unverifiedLoadTimer = setTimeout(function () {
-              unverifiedLoadTimer = 0;
-              if (closed || sources[idx] !== s || video.readyState >= 1) return;
-              onSourceError('unverified-timeout');
-            }, 4500);
+          video.dataset.jfHls = useHls ? '1' : '';
+          video.preload = opts.skipPreload ? 'none' : 'auto';
+          if (useHls) {
+            const attached = TrailerHlsRuntime.attach(video, playUrl, {
+              startPosition: prevTime > 0 ? prevTime : 0,
+              onStatus: function (msg) { if (!closed) hintEl.textContent = msg; },
+              onFatalError: function () { onSourceError('hls'); }
+            });
+            if (attached.mode === 'unsupported') {
+              onSourceError('hls-unsupported');
+              return;
+            }
+          } else {
+            TrailerHlsRuntime.detach(video);
+            video.referrerPolicy = 'no-referrer';
+            video.src = playUrl;
+            video.load();
+          }
+          // 起播守卫：主动播放时 4.5s（HLS 5.5s）无首帧/进展自动降画质或切下一条线路
+          if (opts.play === true) {
+            const guardMs = useHls ? 5500 : 4500;
+            startupGuardTimer = setTimeout(function () {
+              startupGuardTimer = 0;
+              if (closed || sources[idx] !== s || video.paused) return;
+              if (video.readyState >= 2 || (video.currentTime || 0) > 0.15) return;
+              onSourceError(s.unverified ? 'unverified-timeout' : 'startup-timeout');
+            }, guardMs);
           }
         } else {
           video.controls = true;
@@ -32627,14 +33117,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         playBtn.hidden = !!opts.play;
         renderRoutes();
         if (opts.manual) rememberQuality(s.label);
-        const proxyTag = isProxy ? ' · ⚡ 本地秒拖缓存' : '';
+        const modeTag = isProxy ? ' · ⚡ 本地秒拖缓存' : (useHls ? ' · ⚡ HLS 分片流' : '');
         if (opts.play) {
           playCurrent();
-          if (isProxy) hintEl.textContent = '正在播放' + proxyTag;
+          if (modeTag) hintEl.textContent = '正在播放' + modeTag;
         } else {
           hintEl.textContent = (prevTime > 0
             ? ('线路已就绪，点击「播放」从 ' + Math.round(prevTime) + 's 恢复。')
-            : '线路已就绪（默认暂停），点「播放」开始。') + proxyTag;
+            : '线路已就绪（默认暂停），点「播放」开始。') + modeTag;
         }
       };
       const selectSource = function (i, opts) {
@@ -32643,6 +33133,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (!s || closed) return;
         clearStallTimer();
         clearUnverifiedTimer();
+        clearStartupGuard();
         idx = i;
         if (opts.manual || opts.resetFail) {
           s._dead = false;
@@ -32827,6 +33318,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (closed) return;
         clearStallTimer();
         clearUnverifiedTimer();
+        clearStartupGuard();
         setBuffering(false);
         const cur = sources[idx];
         const targetTime = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : (resumeTime || 0);
@@ -32884,6 +33376,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (closed) return;
         clearStallTimer();
         clearUnverifiedTimer();
+        clearStartupGuard();
         setBuffering(false);
         stallRetryCount = 0;
         isVideoBusy = false;
@@ -32959,11 +33452,17 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       video.addEventListener('timeupdate', function () {
         if (closed) return;
         const ct = isFinite(video.currentTime) ? video.currentTime : 0;
-        if (ct > 0) resumeTime = ct;
+        if (ct > 0) {
+          resumeTime = ct;
+          savePlayTime(ct, video.duration);
+        }
         if (Math.abs(ct - lastTimeUpdateVal) > 0.05) {
           lastTimeUpdateVal = ct;
-          if (stallTimer || (bufferingEl && !bufferingEl.hidden)) onRecovered();
+          if (stallTimer || startupGuardTimer || (bufferingEl && !bufferingEl.hidden)) onRecovered();
         }
+      });
+      video.addEventListener('ended', function () {
+        clearSavedPlayTime();
       });
       video.addEventListener('error', onSourceError);
       video.addEventListener('click', function () {
@@ -36299,9 +36798,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             '<label class="jf-set-row"><input type="checkbox" id="jfTrAutoplay" ' + (TrConf.autoplay ? 'checked' : '') + '> 打开播放器后自动播放（默认关闭）</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfTrPrefetch" ' + (TrConf.prefetch ? 'checked' : '') + '> 详情页后台预热片源</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfTrProbe" ' + (TrConf.probe ? 'checked' : '') + '> 后台探测线路可用性</label>' +
+            '<label class="jf-set-row" style="grid-column:1/-1;"><input type="checkbox" id="jfTrPrefer720" ' + (TrConf.prefer720p ? 'checked' : '') + '> ⚡ 流畅优先：优先 720p / HLS 分片秒开（仍可手动切 1080p）</label>' +
             '<label class="jf-set-row" style="grid-column:1/-1;"><input type="checkbox" id="jfTrInlineHover" ' + (GM_getValue('jf_inline_hover_trailer', true) !== false ? 'checked' : '') + '> 🎬 Apple TV+ 列表海报悬停约 1s 内嵌静音直播预告片（替代放大气泡）</label>' +
           '</div>' +
-          '<div class="jf-set-sec jf-set-note jf-set-muted">DMM/FANZA 片源按最高画质优先；打开播放器默认暂停，解析在后台继续，关闭播放器不会取消请求。后台探测只对每条线路发 1 字节请求，用来标记可用/失效。</div>' +
+          '<div class="jf-set-sec jf-set-note jf-set-muted">已内置 hls.js + GM_xmlhttpRequest 自定义分片加载器，桌面 Chrome 可直接播放 JAVDB 官方 HLS 与 DMM HLS；支持 4.5s 起播超时自动降画质、DMM 30 分钟失败熔断与会话断点续播。</div>' +
           '<div class="jf-set-sub">会员状态</div>' +
           '<div class="jf-set-sec" style="margin-top:6px;display:flex;flex-direction:column;gap:8px;">' +
             '<label class="jf-set-row"><input type="checkbox" id="jfForceWebTop" ' + (localStorage.getItem('jf_force_web_top') === '1' ? 'checked' : '') + '> 我已开通 VIP（手动锁定）</label>' +
@@ -36312,7 +36812,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         bind('jfTrDirect', 'jf_tr_direct'); bind('jfTrSpyl', 'jf_tr_javspyl');
         bind('jfTrReplaceNative', 'jf_tr_replace_native');
         bind('jfTrAutoplay', 'jf_tr_autoplay'); bind('jfTrPrefetch', 'jf_tr_prefetch');
-        bind('jfTrProbe', 'jf_tr_probe');
+        bind('jfTrProbe', 'jf_tr_probe'); bind('jfTrPrefer720', 'jf_tr_prefer_720p');
         body.querySelector('#jfTrInlineHover').addEventListener('change', function (e) {
           GM_setValue('jf_inline_hover_trailer', e.target.checked);
           if (e.target.checked) dfPopupHide();
@@ -38063,6 +38563,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       query115Status: query115Status,
       checkCar: handleCheckCar,
       teardownVideo: teardownVideoElement,
+      trailerHls: TrailerHlsRuntime,
+      fetchOfficialPreviewUrl: fetchOfficialPreviewUrl,
       pan115: Pan115,
       companion: CompanionClient,
       purity: PurityFilter,
