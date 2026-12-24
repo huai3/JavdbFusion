@@ -51,6 +51,7 @@ type RegisterReq struct {
 	Referer   string `json:"referer"`
 	UserAgent string `json:"userAgent"`
 	Code      string `json:"code"`
+	Async     bool   `json:"async,omitempty"`
 }
 
 // RegisterResp returns the signed local stream path and cache status for a video.
@@ -278,15 +279,84 @@ func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
 			}, nil
 		}
 	}
+	if req.Async {
+		ent := e.entries[id]
+		if ent == nil {
+			ent = &entry{
+				id:     id,
+				chunks: make(map[int64]int64),
+				meta: entryMeta{
+					ID:         id,
+					URL:        normURL,
+					Referer:    referer,
+					UserAgent:  userAgent,
+					Code:       code,
+					Probed:     false,
+					LastAccess: e.nextAccessLocked(),
+				},
+			}
+			e.entries[id] = ent
+		} else {
+			ent.meta.LastAccess = e.nextAccessLocked()
+		}
+		e.mu.Unlock()
+
+		e.startProbeBackground(id, normURL, referer, userAgent, code)
+		return RegisterResp{
+			ID:          id,
+			StreamPath:  e.signStreamPath(id),
+			CachedBytes: 0,
+			TotalSize:   0,
+			Ready:       false,
+		}, nil
+	}
 	e.mu.Unlock()
 
-	// Coalesce concurrent probes for the same uncached video ID.
+	return e.runProbeSingleflight(e.ctx, id, normURL, referer, userAgent, code)
+}
+
+func (e *Engine) startProbeBackground(id, normURL, referer, userAgent, code string) {
+	e.probeMu.Lock()
+	if _, exists := e.probes[id]; exists {
+		e.probeMu.Unlock()
+		return
+	}
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		e.probeMu.Unlock()
+		return
+	}
+	e.wg.Add(1)
+	e.mu.Unlock()
+	call := &probeCall{done: make(chan struct{})}
+	e.probes[id] = call
+	e.probeMu.Unlock()
+
+	go func() {
+		defer e.wg.Done()
+		resp, err := e.probeAndSeed(id, normURL, referer, userAgent, code)
+		call.resp = resp
+		call.err = err
+		close(call.done)
+
+		e.probeMu.Lock()
+		if e.probes[id] == call {
+			delete(e.probes, id)
+		}
+		e.probeMu.Unlock()
+	}()
+}
+
+func (e *Engine) runProbeSingleflight(ctx context.Context, id, normURL, referer, userAgent, code string) (RegisterResp, error) {
 	e.probeMu.Lock()
 	if call, ok := e.probes[id]; ok {
 		e.probeMu.Unlock()
 		select {
 		case <-call.done:
 			return call.resp, call.err
+		case <-ctx.Done():
+			return RegisterResp{}, ctx.Err()
 		case <-e.ctx.Done():
 			return RegisterResp{}, errEngineClosed
 		}
@@ -301,10 +371,28 @@ func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
 	close(call.done)
 
 	e.probeMu.Lock()
-	delete(e.probes, id)
+	if e.probes[id] == call {
+		delete(e.probes, id)
+	}
 	e.probeMu.Unlock()
 
 	return resp, err
+}
+
+func (e *Engine) ensureProbed(ctx context.Context, ent *entry, meta entryMeta) (entryMeta, error) {
+	if meta.Probed {
+		return meta, nil
+	}
+	if _, err := e.runProbeSingleflight(ctx, meta.ID, meta.URL, meta.Referer, meta.UserAgent, meta.Code); err != nil {
+		return entryMeta{}, err
+	}
+	e.mu.Lock()
+	updated := ent.meta
+	e.mu.Unlock()
+	if !updated.Probed {
+		return entryMeta{}, errEntryEvicted
+	}
+	return updated, nil
 }
 
 func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (RegisterResp, error) {
@@ -335,6 +423,22 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 	httpResp, err := e.client.Do(req)
 	if err != nil {
 		return RegisterResp{}, fmt.Errorf("media: probe upstream: %w", err)
+	}
+	if httpResp.StatusCode == http.StatusForbidden && referer != "" {
+		httpResp.Body.Close()
+		retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, normURL, nil)
+		if rerr == nil {
+			retryReq.Header.Set("Range", fmt.Sprintf("bytes=0-%d", ChunkSize-1))
+			if userAgent != "" {
+				retryReq.Header.Set("User-Agent", userAgent)
+			}
+			if retryResp, derr := e.client.Do(retryReq); derr == nil {
+				httpResp = retryResp
+				referer = ""
+			} else {
+				return RegisterResp{}, fmt.Errorf("media: probe upstream retry: %w", derr)
+			}
+		}
 	}
 	defer httpResp.Body.Close()
 
@@ -509,6 +613,18 @@ func (e *Engine) ServeStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer e.releaseEntry(ent)
+
+	if !meta.Probed {
+		probedMeta, err := e.ensureProbed(r.Context(), ent, meta)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			http.Error(w, "upstream probe failed", http.StatusBadGateway)
+			return
+		}
+		meta = probedMeta
+	}
 
 	// Origin does not support HTTP Range requests: stream-proxy directly.
 	if !meta.AcceptRanges || meta.TotalSize <= 0 {

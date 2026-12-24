@@ -116,12 +116,22 @@ func BuildCommand(req OpenReq, resolver func(string) (string, bool)) (bin string
 	}
 }
 
+func isLoopbackMediaURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
 func buildIINAArgs(mediaURL, referer, ua, title string) []string {
 	args := []string{"--no-stdin"}
-	if referer != "" {
+	local := isLoopbackMediaURL(mediaURL)
+	if !local && referer != "" {
 		args = append(args, "--mpv-http-header-fields=Referer: "+referer)
 	}
-	if ua != "" {
+	if !local && ua != "" {
 		args = append(args, "--mpv-user-agent="+ua)
 	}
 	if title != "" {

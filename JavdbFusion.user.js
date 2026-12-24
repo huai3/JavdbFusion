@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.481-appletv-pro
+// @version      7.482-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -210,7 +210,7 @@
     ensureImageNoReferrer();
     try { setupImgFallbackDelegation(); } catch (e) {}
   }
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.481-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.482-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -30545,8 +30545,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           url: String(p.url || ''),
           referer: p.referer !== undefined ? String(p.referer || '') : guessReferer(p.url),
           userAgent: String(p.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : '')),
-          code: String(p.code || '')
-        }, timeoutMs || 2500);
+          code: String(p.code || ''),
+          async: true
+        }, timeoutMs || 5000, { noCooldown: true });
       }
       function purgeMediaCache(opts) {
         return req('POST', '/api/media/purge', {}, 3000, Object.assign({ force: true, bypassCooldown: true }, opts || {}));
@@ -32252,7 +32253,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           const res = await CompanionClient.openPlayer({
             url: playUrl,
             player: c.player,
-            referer: CompanionClient.guessReferer(s.url),
+            referer: (playUrl === s.url) ? CompanionClient.guessReferer(s.url) : '',
             title: code
           });
           if (res && res.ok) {

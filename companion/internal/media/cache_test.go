@@ -836,3 +836,45 @@ func TestServePlayerPageAuthAndHTML(t *testing.T) {
 		t.Fatalf("missing params got %d want 403", rec.Code)
 	}
 }
+
+func TestRegisterAsyncInstantAndServeStream(t *testing.T) {
+	data := makeDeterministicData(int(ChunkSize) + 4096)
+	mock := newMockVideoServer(data, "")
+	mock.delayByChunk[0] = 250 * time.Millisecond
+	defer mock.close()
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "async-tok", mock.server.Client())
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	t0 := time.Now()
+	resp, err := e.Register(RegisterReq{
+		URL:   mock.server.URL + "/slow-origin.mp4",
+		Code:  "DASS-254",
+		Async: true,
+	})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Register async: %v", err)
+	}
+	if elapsed > 120*time.Millisecond {
+		t.Fatalf("async Register should return immediately, took %v", elapsed)
+	}
+	if resp.StreamPath == "" {
+		t.Fatalf("expected signed StreamPath")
+	}
+
+	// ServeStream transparently awaits singleflight probe and serves exact bytes.
+	rec := requestStream(e, resp.StreamPath, "bytes=0-1023")
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("ServeStream after async Register got %d want 206", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), data[:1024]) {
+		t.Fatalf("ServeStream body mismatch")
+	}
+	if got := mock.getChunkReqs(0); got != 1 {
+		t.Fatalf("expected 1 singleflight upstream probe for chunk 0, got %d", got)
+	}
+}

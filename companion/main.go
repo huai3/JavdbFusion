@@ -143,6 +143,7 @@ func main() {
 		}
 
 		var req media.RegisterReq
+		req.Async = true
 		if err := json.Unmarshal(raw, &req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid media register payload"})
 			return
