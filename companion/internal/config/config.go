@@ -425,3 +425,284 @@ func DefaultRefererForURL(rawURL string) string {
 		return ""
 	}
 }
+
+// Extract115Cookie parses and sanitizes a 115 cookie from common user inputs:
+//   - Full "Copy as cURL" commands (-b/--cookie or -H/--header 'cookie: ...', with line continuations)
+//   - Raw "Cookie: ..." request headers
+//   - Bare "UID=...; CID=...; SEID=..." cookie strings
+//   - Values wrapped in quotes, newlines, or extra whitespace
+//
+// Control characters (including CR/LF) are stripped and semicolon-separated
+// key=value pairs are deduplicated in order. Sensitive values are never logged.
+func Extract115Cookie(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	if looksLikeCurlInput(s) {
+		args := splitShellArgs(s)
+		var candidates []string
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			switch {
+			case arg == "-b" || arg == "--cookie":
+				if i+1 < len(args) {
+					candidates = append(candidates, args[i+1])
+					i++
+				}
+			case strings.HasPrefix(arg, "--cookie="):
+				candidates = append(candidates, strings.TrimPrefix(arg, "--cookie="))
+			case strings.HasPrefix(arg, "-b") && len(arg) > 2:
+				candidates = append(candidates, arg[2:])
+			case arg == "-H" || arg == "--header":
+				if i+1 < len(args) {
+					if v, ok := stripCookieHeaderPrefix(args[i+1]); ok {
+						candidates = append(candidates, v)
+					}
+					i++
+				}
+			case strings.HasPrefix(arg, "--header="):
+				if v, ok := stripCookieHeaderPrefix(strings.TrimPrefix(arg, "--header=")); ok {
+					candidates = append(candidates, v)
+				}
+			case strings.HasPrefix(arg, "-H") && len(arg) > 2:
+				if v, ok := stripCookieHeaderPrefix(arg[2:]); ok {
+					candidates = append(candidates, v)
+				}
+			}
+		}
+
+		best := ""
+		bestScore := -1
+		for _, cand := range candidates {
+			cleaned := cleanCookiePairs(cand)
+			if cleaned == "" {
+				continue
+			}
+			score := score115Cookie(cleaned)
+			if score > bestScore {
+				best = cleaned
+				bestScore = score
+			}
+		}
+		return best
+	}
+
+	// Unwrap matching surrounding quotes before checking for a "Cookie:" prefix.
+	s = stripOuterQuotes(s)
+	if v, ok := stripCookieHeaderPrefix(s); ok {
+		s = v
+	}
+	return cleanCookiePairs(s)
+}
+
+func looksLikeCurlInput(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == "curl" || lower == "curl.exe" {
+		return true
+	}
+	for _, prefix := range []string{"curl ", "curl\t", "curl\n", "curl\r", "curl.exe ", "curl.exe\t", "-b ", "--cookie ", "--cookie=", "-H ", "--header ", "--header="} {
+		if strings.HasPrefix(s, prefix) || (strings.HasPrefix(strings.ToLower(prefix), "curl") && strings.HasPrefix(lower, prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripOuterQuotes(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+			s = s[1 : len(s)-1]
+			continue
+		}
+		break
+	}
+	return s
+}
+
+func stripCookieHeaderPrefix(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) >= len("cookie:") && strings.EqualFold(trimmed[:len("cookie:")], "cookie:") {
+		return strings.TrimSpace(trimmed[len("cookie:"):]), true
+	}
+	return "", false
+}
+
+func stripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func cleanCookiePairs(s string) string {
+	s = stripOuterQuotes(stripControlChars(s))
+	if s == "" {
+		return ""
+	}
+	if v, ok := stripCookieHeaderPrefix(s); ok {
+		s = stripOuterQuotes(v)
+	}
+
+	parts := strings.Split(s, ";")
+	type kv struct {
+		key string
+		val string
+	}
+	ordered := make([]kv, 0, len(parts))
+	idxByKey := make(map[string]int, len(parts))
+
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(part[:eq])
+		v := strings.TrimSpace(part[eq+1:])
+		if k == "" || strings.ContainsAny(k, " \t") {
+			continue
+		}
+		if idx, exists := idxByKey[k]; exists {
+			ordered[idx].val = v
+		} else {
+			idxByKey[k] = len(ordered)
+			ordered = append(ordered, kv{key: k, val: v})
+		}
+	}
+
+	if len(ordered) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, item := range ordered {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(item.key)
+		b.WriteByte('=')
+		b.WriteString(item.val)
+	}
+	return b.String()
+}
+
+func score115Cookie(cleaned string) int {
+	score := 0
+	for _, part := range strings.Split(cleaned, ";") {
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(part[:eq])) {
+		case "UID", "CID", "SEID":
+			score++
+		}
+	}
+	return score
+}
+
+func splitShellArgs(s string) []string {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '\n' {
+				i += 2
+				continue
+			}
+			if next == '\r' && i+2 < len(s) && s[i+2] == '\n' {
+				i += 3
+				continue
+			}
+			cur.WriteByte(next)
+			inToken = true
+			i += 2
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			i++
+			continue
+		}
+		if c == '$' && i+1 < len(s) && s[i+1] == '\'' {
+			inToken = true
+			i += 2
+			for i < len(s) && s[i] != '\'' {
+				if s[i] == '\\' && i+1 < len(s) {
+					switch s[i+1] {
+					case 'n':
+						cur.WriteByte('\n')
+					case 'r':
+						cur.WriteByte('\r')
+					case 't':
+						cur.WriteByte('\t')
+					case '\\', '\'', '"':
+						cur.WriteByte(s[i+1])
+					default:
+						cur.WriteByte(s[i])
+						cur.WriteByte(s[i+1])
+					}
+					i += 2
+					continue
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		if c == '\'' {
+			inToken = true
+			i++
+			for i < len(s) && s[i] != '\'' {
+				cur.WriteByte(s[i])
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		if c == '"' {
+			inToken = true
+			i++
+			for i < len(s) && s[i] != '"' {
+				if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
+					cur.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inToken = true
+		i++
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
+}

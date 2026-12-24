@@ -189,7 +189,7 @@ func main() {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json body"})
 			return
 		}
-		cookie := strings.TrimSpace(body.Cookie)
+		cookie := config.Extract115Cookie(body.Cookie)
 		mgr.SetCookie(cookie)
 		saveCookie(cookie)
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -211,7 +211,7 @@ func main() {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json body"})
 			return
 		}
-		if cookie := strings.TrimSpace(envelope.Cookie); cookie != "" {
+		if cookie := config.Extract115Cookie(envelope.Cookie); cookie != "" {
 			mgr.SetCookie(cookie)
 			saveCookie(cookie)
 		}

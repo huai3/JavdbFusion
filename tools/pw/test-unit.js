@@ -1223,6 +1223,33 @@ async function runAll() {
     assertNoTokenInLocalStorage(ctxReg.env.lsMap);
   });
 
+  await test('[JavdbFusion/v7.470] cURL Cookie 预清洗 + LTX 发现库联动 + 空白警告条隐藏规则 + 顶栏防误触', async () => {
+    const src = javdbSrc;
+    // 1. 确保 .jf-ltx-hub-warn[hidden] 显式 display:none!important 防止空白橙框常显
+    assert.ok(/\.jf-ltx-hub-warn\[hidden\][^{]*\{[^}]*display:\s*none\s*!important/i.test(src), 'missing .jf-ltx-hub-warn[hidden] display:none rule');
+    // 2. 确保 Apple TV 顶栏不再硬编码居中压在详情页页签上方
+    assert.strictEqual(/#emby-topbar\s+\.emby-topnav\{[^}]*left:50%/.test(src), false, 'appletv topnav should not be centered at left:50%');
+    // 3. 验证 extract115CookieFromInput 正确提取 Copy as cURL / Cookie 头 / 裸串
+    const mExt = src.match(/function extract115CookieFromInput\([\s\S]*?\n      \}/);
+    assert.ok(mExt, 'extract115CookieFromInput not found');
+    const fn = vm.runInNewContext(`(function(){ ${mExt[0]}; return extract115CookieFromInput; })()`);
+    assert.strictEqual(
+      fn("curl 'https://115.com/?ct=offline' \\\n  -H 'cookie: UID=1_A1; CID=abc; SEID=xyz'"),
+      'UID=1_A1; CID=abc; SEID=xyz'
+    );
+    assert.strictEqual(
+      fn("curl 'https://115.com/' -b 'UID=2_B2; CID=def; SEID=999'"),
+      'UID=2_B2; CID=def; SEID=999'
+    );
+    assert.strictEqual(
+      fn('Cookie: UID=3_C3; CID=ghi; SEID=000'),
+      'UID=3_C3; CID=ghi; SEID=000'
+    );
+    // 4. 验证 LTX 实测发现库持久化键与回写函数存在
+    assert.ok(src.includes("LTX_DISCOVERED_KEY = 'jf_ltx_discovered_v1'"), 'missing LTX_DISCOVERED_KEY');
+    assert.ok(src.includes('function ltxRecordDiscovered('), 'missing ltxRecordDiscovered');
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }

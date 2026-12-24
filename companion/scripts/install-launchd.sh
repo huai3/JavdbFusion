@@ -65,16 +65,30 @@ cat > "${PLIST_PATH}" <<EOF
 </plist>
 EOF
 
+echo "==> 初始化配置与 API Token..."
+TOKEN="$("${BIN_PATH}" --print-token)"
+if [[ -z "${TOKEN}" ]]; then
+  echo "错误：未能生成或读取 API Token。" >&2
+  exit 1
+fi
+
+LISTEN_ADDR="127.0.0.1:18755"
+if [[ -f "${CFG_PATH}" ]] && command -v python3 >/dev/null 2>&1; then
+  LISTEN_ADDR="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("listenAddr") or "127.0.0.1:18755")' "${CFG_PATH}" 2>/dev/null || echo "127.0.0.1:18755")"
+fi
+
 echo "==> 加载 launchd 服务..."
 DOMAIN="gui/$(id -u)"
 launchctl bootout "${DOMAIN}/${LABEL}" >/dev/null 2>&1 || true
 launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}"
 launchctl kickstart -k "${DOMAIN}/${LABEL}" >/dev/null 2>&1 || true
 
-TOKEN="$("${BIN_PATH}" --print-token)"
-LISTEN_ADDR="127.0.0.1:18755"
-if [[ -f "${CFG_PATH}" ]] && command -v python3 >/dev/null 2>&1; then
-  LISTEN_ADDR="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("listenAddr") or "127.0.0.1:18755")' "${CFG_PATH}" 2>/dev/null || echo "127.0.0.1:18755")"
+echo "==> 自检服务与 Token 一致性..."
+sleep 0.6
+if curl -fsS --max-time 5 -H "X-JF-Token: ${TOKEN}" "http://${LISTEN_ADDR}/api/status" >/dev/null 2>&1; then
+  echo "✅ 自检通过：Token 与运行中服务一致"
+else
+  echo "⚠️  自检失败：未能通过 Token 验证访问 http://${LISTEN_ADDR}/api/status（请检查服务状态与日志：${LOG_PATH}）" >&2
 fi
 
 echo ""

@@ -185,3 +185,106 @@ func TestDefaultRefererForURL(t *testing.T) {
 		}
 	}
 }
+
+func TestExtract115Cookie(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "empty",
+			raw:  "",
+			want: "",
+		},
+		{
+			name: "whitespace only",
+			raw:  "   \r\n\t  ",
+			want: "",
+		},
+		{
+			name: "quotes only",
+			raw:  `""`,
+			want: "",
+		},
+		{
+			name: "chrome curl -b single quotes with continuations",
+			raw: "curl 'https://webapi.115.com/files?aid=1' \\\n" +
+				"  -H 'accept: application/json' \\\n" +
+				"  -b 'UID=123_A1_1; CID=abcdef; SEID=999xyz; KID=k1' \\\n" +
+				"  -H 'referer: https://115.com/'",
+			want: "UID=123_A1_1; CID=abcdef; SEID=999xyz; KID=k1",
+		},
+		{
+			name: "curl -b double quotes",
+			raw:  `curl "https://115.com/" -b "UID=111; CID=222; SEID=333" --compressed`,
+			want: "UID=111; CID=222; SEID=333",
+		},
+		{
+			name: "curl --cookie flag",
+			raw:  `curl 'https://115.com/' --cookie 'UID=1; CID=2; SEID=3'`,
+			want: "UID=1; CID=2; SEID=3",
+		},
+		{
+			name: "curl --cookie= form",
+			raw:  `curl 'https://115.com/' --cookie="UID=1; CID=2; SEID=3"`,
+			want: "UID=1; CID=2; SEID=3",
+		},
+		{
+			name: "curl -H lowercase cookie header",
+			raw: "curl 'https://webapi.115.com/offlinetask/add_task_url' \\\r\n" +
+				"  -H 'accept: */*' \\\r\n" +
+				"  -H 'cookie: UID=abc; CID=def; SEID=ghi' \\\r\n" +
+				"  -H 'origin: https://115.com'",
+			want: "UID=abc; CID=def; SEID=ghi",
+		},
+		{
+			name: "curl -H uppercase Cookie header double quotes",
+			raw:  `curl "https://115.com/" -H "Cookie: UID=a; CID=b; SEID=c"`,
+			want: "UID=a; CID=b; SEID=c",
+		},
+		{
+			name: "curl ansi-c quoting",
+			raw:  `curl 'https://115.com/' -b $'UID=1; CID=2; SEID=3'`,
+			want: "UID=1; CID=2; SEID=3",
+		},
+		{
+			name: "curl prefers candidate with UID/CID/SEID",
+			raw:  `curl 'https://115.com/' -H 'cookie: lang=zh' -b 'UID=1; CID=2; SEID=3'`,
+			want: "UID=1; CID=2; SEID=3",
+		},
+		{
+			name: "curl without cookie returns empty",
+			raw:  `curl 'https://115.com/' -H 'accept: */*'`,
+			want: "",
+		},
+		{
+			name: "cookie header prefix",
+			raw:  "Cookie: UID=100; CID=200; SEID=300",
+			want: "UID=100; CID=200; SEID=300",
+		},
+		{
+			name: "lowercase cookie header wrapped in quotes",
+			raw:  `"cookie: UID=100; CID=200; SEID=300"`,
+			want: "UID=100; CID=200; SEID=300",
+		},
+		{
+			name: "bare cookie string",
+			raw:  "UID=100; CID=200; SEID=300;",
+			want: "UID=100; CID=200; SEID=300",
+		},
+		{
+			name: "bare cookie with surrounding quotes newlines and duplicates",
+			raw:  "  'UID=old; CID=200;\r\n  SEID=300; UID=new; '  ",
+			want: "UID=new; CID=200; SEID=300",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Extract115Cookie(tc.raw); got != tc.want {
+				t.Errorf("Extract115Cookie() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

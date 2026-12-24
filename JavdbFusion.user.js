@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.460-appletv-pro
+// @version      7.470-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -202,7 +202,7 @@
   }
   ensureImageNoReferrer();
   try { setupImgFallbackDelegation(); } catch (e) {}
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.460-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.470-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -2646,7 +2646,7 @@ html.emby-skin .emby-play-btn:hover {
 #jf-ltx-btn:hover { background:rgba(244,63,94,.28); color:#fff; }
 #jf-ltx-btn.active { background:#e11d48; border-color:#e11d48; color:#fff; }
 html.emby-skin .item.jf-ltx-hit .box { outline:2px solid rgba(244,63,94,.9); outline-offset:2px; box-shadow:0 0 0 3px rgba(244,63,94,.18), 0 10px 24px rgba(0,0,0,.45) !important; }
-html.emby-skin .jf-ltx-badge { position:absolute; top:6px; right:6px; z-index:6; background:linear-gradient(135deg,#ff4d6d,#c9184a); color:#fff; font-size:10px; font-weight:900; letter-spacing:.08em; padding:2px 7px; border-radius:999px; box-shadow:0 2px 8px rgba(0,0,0,.55); pointer-events:none; }
+html.emby-skin .jf-ltx-badge { position:absolute; top:7px; right:7px; z-index:6; background:linear-gradient(135deg,#ff3b6b,#d11149); color:#fff; font-size:10px; font-weight:800; letter-spacing:.05em; line-height:1.2; padding:2.5px 7px; border-radius:999px; border:.5px solid rgba(255,255,255,.32); box-shadow:0 3px 10px rgba(209,17,73,.42),0 1px 3px rgba(0,0,0,.45); pointer-events:none; white-space:nowrap; font-variant-numeric:tabular-nums; }
 html.emby-skin .movie-list.jf-ltx-only .item:not(.jf-ltx-hit) { display:none !important; }
 html.emby-skin .movie-list.jf-ltx-only .item.jf-ltx-hit { display:block !important; }
 
@@ -7386,6 +7386,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       document.querySelectorAll('.emby-home-tab[data-tab]').forEach(function (t) {
         t.classList.toggle('active', !!activeKey && t.dataset.tab === activeKey);
       });
+      // 同步顶栏「更多 ▾」下拉触发器的激活态与简短提示（仅在选中收藏夹/画廊/TOP250 时显示当前视图名）
+      const moreBtn = document.querySelector('#emby-topbar .emby-topmore-btn');
+      if (moreBtn) {
+        const moreLabel = moreBtn.querySelector('.emby-topmore-label');
+        const subMap = { favorites: '收藏夹', gallery: '画廊', top250: 'TOP250' };
+        const isSubActive = !!subMap[activeKey];
+        moreBtn.classList.toggle('active', isSubActive);
+        if (moreLabel) moreLabel.textContent = isSubActive ? subMap[activeKey] : '更多';
+      }
       if (tabHome) tabHome.classList.toggle('active', activeKey === 'home');
       if (tabFav) tabFav.classList.toggle('active', activeKey === 'favorites');
       if (tabGallery) tabGallery.classList.toggle('active', activeKey === 'gallery');
@@ -7845,37 +7854,111 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '<span class="material-symbols-outlined">settings</span></button>';
     document.body.appendChild(bar);
 
-    // 顶栏横向视图切换按钮：与首页标签栏同款（复用 .emby-home-tab 样式，视觉完全一致），
-    // 鼠标放到 LOGO 上时从右侧滑出——移开鼠标后保持 3 秒再收回（防止来不及点击），
-    // 期间移到按钮上继续停留。按钮由 HOME_TAB_DEFS 驱动，后期新增视图自动出现。
+    // 顶栏导航精简重构（v7.470）：贴合左侧 Logo 右侧自然流排列，彻底清空顶栏正中央防误触！
+    // 高频入口「每日排行」独立胶囊直达，低频入口（主页/收藏夹/预览画廊/TOP250）收纳进「更多 ▾」下拉菜单。
     const logoWrap = bar.querySelector('.logo-nav-wrap');
     const topNav = bar.querySelector('.emby-topnav');
     let navHideTimer = null;
     if (logoWrap && topNav) {
+      const isAppleTvBar = function () { return document.documentElement.classList.contains('emby-style-appletv'); };
       logoWrap.addEventListener('mouseenter', function () {
+        if (isAppleTvBar()) return;
         clearTimeout(navHideTimer);
         logoWrap.classList.add('show');
       });
       logoWrap.addEventListener('mouseleave', function (e) {
-        // 移入容器内（如滑出的按钮）→ 不启动收回计时器，保持显示
+        if (isAppleTvBar()) return;
         const to = e.relatedTarget;
         if (to && logoWrap.contains(to)) return;
         clearTimeout(navHideTimer);
         navHideTimer = setTimeout(function () { logoWrap.classList.remove('show'); }, 3000);
       });
-      HOME_TAB_DEFS.forEach(function (def) {
+
+      const primaryDef = HOME_TAB_DEFS.find(function (d) { return d.key === 'daily'; });
+      const secondaryDefs = HOME_TAB_DEFS.filter(function (d) { return d.key !== 'daily'; });
+
+      // 高频主入口直达：「每日排行」
+      if (primaryDef) {
         const a = document.createElement('a');
-        a.className = 'emby-home-tab';
-        a.href = def.href || ('#' + def.key);
-        a.dataset.tab = def.key;
-        a.innerHTML = '<span class="material-symbols-outlined" style="font-size:1em;margin-right:.3em;vertical-align:-2px;">' + def.icon + '</span>' + def.label;
+        a.className = 'emby-home-tab emby-nav-primary';
+        a.href = primaryDef.href || ('#' + primaryDef.key);
+        a.dataset.tab = primaryDef.key;
+        a.innerHTML = '<span class="material-symbols-outlined">' + primaryDef.icon + '</span><span>' + primaryDef.label + '</span>';
         a.addEventListener('click', function (e) {
           clearTimeout(navHideTimer);
           logoWrap.classList.remove('show');
-          handleHomeTabClick(def, e);
+          handleHomeTabClick(primaryDef, e);
         });
         topNav.appendChild(a);
-      });
+      }
+
+      // 低频收纳：「更多 ▾」优雅下拉菜单
+      if (secondaryDefs.length) {
+        const moreWrap = document.createElement('div');
+        moreWrap.className = 'emby-topmore-wrap';
+        const moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'emby-home-tab emby-topmore-btn';
+        moreBtn.setAttribute('aria-haspopup', 'menu');
+        moreBtn.setAttribute('aria-expanded', 'false');
+        moreBtn.innerHTML = '<span class="emby-topmore-label">更多</span><span class="emby-topmore-chev" aria-hidden="true">▾</span>';
+        const menu = document.createElement('div');
+        menu.className = 'emby-topmore-menu';
+        menu.setAttribute('role', 'menu');
+
+        let moreCloseTimer = null;
+        const setMoreOpen = function (open) {
+          moreWrap.classList.toggle('open', !!open);
+          moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        };
+        moreBtn.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          clearTimeout(moreCloseTimer);
+          setMoreOpen(!moreWrap.classList.contains('open'));
+        });
+        moreWrap.addEventListener('mouseenter', function () {
+          clearTimeout(moreCloseTimer);
+          setMoreOpen(true);
+        });
+        moreWrap.addEventListener('mouseleave', function (e) {
+          const to = e.relatedTarget;
+          if (to && moreWrap.contains(to)) return;
+          clearTimeout(moreCloseTimer);
+          moreCloseTimer = setTimeout(function () { setMoreOpen(false); }, 180);
+        });
+        document.addEventListener('click', function (e) {
+          if (moreWrap.classList.contains('open') && !moreWrap.contains(e.target)) setMoreOpen(false);
+        });
+        document.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape' && moreWrap.classList.contains('open')) {
+            setMoreOpen(false);
+            try { moreBtn.focus(); } catch (err) {}
+          }
+        });
+
+        secondaryDefs.forEach(function (def) {
+          const a = document.createElement('a');
+          a.className = 'emby-home-tab emby-topmore-item';
+          a.setAttribute('role', 'menuitem');
+          a.href = def.href || ('#' + def.key);
+          a.dataset.tab = def.key;
+          a.innerHTML = '<span class="material-symbols-outlined">' + def.icon + '</span><span>' + def.label + '</span>';
+          a.addEventListener('click', function (e) {
+            clearTimeout(navHideTimer);
+            clearTimeout(moreCloseTimer);
+            setMoreOpen(false);
+            logoWrap.classList.remove('show');
+            handleHomeTabClick(def, e);
+          });
+          menu.appendChild(a);
+        });
+
+        moreWrap.appendChild(moreBtn);
+        moreWrap.appendChild(menu);
+        topNav.appendChild(moreWrap);
+      }
+
       syncTopNavActiveState();
     }
 
@@ -24722,13 +24805,75 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
   function ltxTagUrl() { return location.origin + LTX_TAG_PATH; }
   const LTX_INDEX_KEY = 'jf_ltx_index_v1';
   const LTX_INDEX_TTL = 7 * 24 * 60 * 60 * 1000;
+  const LTX_DISCOVERED_KEY = 'jf_ltx_discovered_v1';
+  const LTX_DISCOVERED_MAX = 2000;
   let ltxIndexCache = null;
+  let ltxDiscoveredCache = null;
   let ltxFilterOn = GM_getValue('jf_ltx_filter_on', false) === true;
   let ltxSyncing = false;
   let ltxSyncPromise = null;
 
   function ltxNormalizeCode(v) { return String(v || '').replace(/\s+/g, '').toUpperCase(); }
   function ltxEnabled() { return GM_getValue('jf_ltx_enabled', true) !== false; }
+  function ltxReadDiscovered() {
+    if (ltxDiscoveredCache) return ltxDiscoveredCache;
+    try {
+      const raw = GM_getValue(LTX_DISCOVERED_KEY, '');
+      if (!raw) { ltxDiscoveredCache = { items: {} }; return ltxDiscoveredCache; }
+      const o = JSON.parse(raw);
+      if (!o || typeof o !== 'object' || !o.items || typeof o.items !== 'object') {
+        ltxDiscoveredCache = { items: {} };
+        return ltxDiscoveredCache;
+      }
+      ltxDiscoveredCache = { items: o.items };
+      return ltxDiscoveredCache;
+    } catch (e) {
+      ltxDiscoveredCache = { items: {} };
+      return ltxDiscoveredCache;
+    }
+  }
+  function ltxRecordDiscovered(slug, code, count) {
+    const n = Math.max(0, parseInt(count, 10) || 0);
+    const s = String(slug || '').trim();
+    const c = ltxNormalizeCode(code);
+    if (n <= 0 || (!s && !c)) return false;
+    const db = ltxReadDiscovered();
+    const key = s || c;
+    const prev = db.items[key];
+    const now = Date.now();
+    // 已有相同数量且 10 分钟内记录过则跳过落盘，避免频繁写 GM_setValue
+    if (prev && Number(prev.count) === n && (now - (Number(prev.ts) || 0)) < 10 * 60 * 1000) return false;
+    db.items[key] = { code: c, slug: s, count: n, ts: now };
+    const keys = Object.keys(db.items);
+    if (keys.length > LTX_DISCOVERED_MAX) {
+      keys.sort(function (a, b) { return (Number(db.items[a].ts) || 0) - (Number(db.items[b].ts) || 0); });
+      const drop = keys.length - LTX_DISCOVERED_MAX;
+      for (let i = 0; i < drop; i++) delete db.items[keys[i]];
+    }
+    try { GM_setValue(LTX_DISCOVERED_KEY, JSON.stringify({ items: db.items })); } catch (e) {}
+    try { ltxUpdateButton(); } catch (e) {}
+    return true;
+  }
+  function ltxDiscoveredStats(idx) {
+    const db = ltxReadDiscovered();
+    const items = db.items || {};
+    const keys = Object.keys(items);
+    let discCount = 0;
+    const union = new Set();
+    if (idx) {
+      idx.ids.forEach(function (id) { union.add('id:' + id); });
+    }
+    keys.forEach(function (k) {
+      const rec = items[k];
+      if (!rec || (Number(rec.count) || 0) <= 0) return;
+      discCount++;
+      const id = rec.slug || '';
+      const code = ltxNormalizeCode(rec.code);
+      if (idx && ((id && idx.ids.has(id)) || (code && idx.codes.has(code)))) return;
+      union.add(id ? ('id:' + id) : ('code:' + code));
+    });
+    return { official: idx ? idx.ids.size : 0, discovered: discCount, merged: union.size };
+  }
   function ltxReadIndex() {
     if (ltxIndexCache) return ltxIndexCache;
     try {
@@ -24746,30 +24891,62 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     ltxIndexCache = { ts: payload.ts, ids: new Set(payload.ids), codes: new Set(payload.codes), head: payload.head };
     return ltxIndexCache;
   }
-  function ltxCardHit(item, idx) {
-    if (!item || !idx) return false;
+  function ltxExtractCardIds(item) {
     const a = item.querySelector('a.box[href*="/v/"], a[href*="/v/"]');
     const href = a ? (a.getAttribute('href') || '') : '';
     const m = href.match(/\/v\/([^\/?#]+)/);
-    const id = m ? m[1] : '';
+    const id = m ? decodeURIComponent(m[1]) : '';
     const codeEl = item.querySelector('.video-title strong, .video-number');
     const code = ltxNormalizeCode(codeEl ? codeEl.textContent : '');
-    return !!(id && idx.ids.has(id)) || !!(code && idx.codes.has(code));
+    return { id: id, code: code };
+  }
+  function ltxFindDiscovered(id, code) {
+    const db = ltxReadDiscovered();
+    const items = db.items || {};
+    if (id && items[id] && (Number(items[id].count) || 0) > 0) return items[id];
+    if (code) {
+      if (items[code] && (Number(items[code].count) || 0) > 0) return items[code];
+      const ks = Object.keys(items);
+      for (let i = 0; i < ks.length; i++) {
+        const rec = items[ks[i]];
+        if (rec && (Number(rec.count) || 0) > 0 && ltxNormalizeCode(rec.code) === code) return rec;
+      }
+    }
+    return null;
+  }
+  function ltxCardMatch(item, idx) {
+    if (!item) return { hit: false, official: false, discoveredCount: 0 };
+    const info = ltxExtractCardIds(item);
+    const official = !!(idx && ((info.id && idx.ids.has(info.id)) || (info.code && idx.codes.has(info.code))));
+    const disc = ltxFindDiscovered(info.id, info.code);
+    const discoveredCount = disc ? (Number(disc.count) || 0) : 0;
+    return { hit: !!(official || discoveredCount > 0), official: official, discoveredCount: discoveredCount };
+  }
+  function ltxCardHit(item, idx) {
+    return ltxCardMatch(item, idx).hit;
   }
   function ltxApplyItem(item) {
     if (!ltxEnabled() || !item || item.nodeType !== 1) return;
     const idx = ltxReadIndex();
-    if (!idx) return;
-    const hit = ltxCardHit(item, idx);
-    item.classList.toggle('jf-ltx-hit', hit);
-    if (hit) {
+    const match = ltxCardMatch(item, idx);
+    item.classList.toggle('jf-ltx-hit', match.hit);
+    if (match.hit) {
       const box = item.querySelector('.box') || item;
       const cover = box.querySelector('.cover') || box;
-      if (cover && !cover.querySelector('.jf-ltx-badge')) {
-        const b = document.createElement('span');
-        b.className = 'jf-ltx-badge';
-        b.textContent = 'LTX';
-        cover.appendChild(b);
+      if (cover) {
+        let b = cover.querySelector('.jf-ltx-badge');
+        if (!b) {
+          b = document.createElement('span');
+          b.className = 'jf-ltx-badge';
+          cover.appendChild(b);
+        }
+        const label = match.discoveredCount > 0 ? ('LTX · ' + match.discoveredCount) : 'LTX';
+        const tip = match.discoveredCount > 0
+          ? ('已实测汇总 ' + match.discoveredCount + ' 条 LTX 磁力/ed2k' + (match.official ? '（含官方标签）' : '（详情页双源发现）'))
+          : '官方「LTX破解」标签影片';
+        if (b.textContent !== label) b.textContent = label;
+        if (b.title !== tip) b.title = tip;
+        b.classList.toggle('is-discovered', match.discoveredCount > 0);
       }
     } else {
       const old = item.querySelector('.jf-ltx-badge');
@@ -24777,8 +24954,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
   }
   function ltxApply() {
+    if (!ltxEnabled()) return;
     const idx = ltxReadIndex();
-    if (!ltxEnabled() || !idx) return;
+    const stats = ltxDiscoveredStats(idx);
+    if (!idx && stats.discovered <= 0) return;
     document.querySelectorAll('.movie-list .item, .emby-row .item').forEach(function (item) { ltxApplyItem(item); });
     document.querySelectorAll('.movie-list').forEach(function (list) {
       list.classList.toggle('jf-ltx-only', !!ltxFilterOn);
@@ -24798,15 +24977,18 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const show = ltxEnabled() && !isDetailPage();
     btn.style.display = show ? '' : 'none';
     const idx = ltxReadIndex();
-    const filterActive = !!(ltxFilterOn && idx);
+    const stats = ltxDiscoveredStats(idx);
+    const hasAny = !!(idx || stats.discovered > 0);
+    const filterActive = !!(ltxFilterOn && hasAny);
     btn.textContent = ltxSyncing ? 'LTX…' : (filterActive ? 'LTX ✓' : 'LTX');
     btn.classList.toggle('active', !!(filterActive || ltxSyncing));
     if (ltxSyncing) btn.title = '正在同步 LTX 标签索引…';
-    else if (idx) {
-      const stale = Date.now() - idx.ts > LTX_INDEX_TTL;
-      btn.title = 'LTX 影片 ' + idx.ids.size + ' 部' + (stale ? '（索引已过期，点击会先更新）' : '') +
+    else if (hasAny) {
+      const stale = idx ? (Date.now() - idx.ts > LTX_INDEX_TTL) : false;
+      btn.title = '官方 ' + stats.official + ' 部 + 实测发现 ' + stats.discovered + ' 部（合并 ' + stats.merged + ' 部）' +
+        (stale ? ' · 官方索引已过期，点击会先更新' : '') +
         ' · 点击' + (ltxFilterOn ? '取消筛选' : '只看 LTX') + ' · Shift+点击强制更新索引';
-    } else btn.title = '点击同步「LTX破解」标签索引（需要登录 JAVDB）';
+    } else btn.title = '点击同步「LTX破解」标签索引（或浏览详情页自动积累实测发现）';
   }
   async function ltxFetchTagPage(page) {
     const url = ltxTagUrl() + '&page=' + page;
@@ -24914,9 +25096,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         showToast('LTX 索引更新失败，继续使用旧索引');
       }
     }
-    if (!idx) return;
+    if (!idx && ltxDiscoveredStats(null).discovered <= 0) return;
     ltxSetFilter(!ltxFilterOn);
-    showToast(ltxFilterOn ? ('只看 LTX：' + idx.ids.size + ' 部') : '已显示全部影片');
+    const stats = ltxDiscoveredStats(idx);
+    showToast(ltxFilterOn ? ('只看 LTX：官方 ' + stats.official + ' + 实测 ' + stats.discovered + '（合并 ' + stats.merged + ' 部）') : '已显示全部影片');
   }
 
   function restructureGrid() {
@@ -26629,17 +26812,25 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '.emby-status-pill.s-watched{background:linear-gradient(135deg,#4d8bff,#2451c9);}',
       '.emby-status-pill.s-want{background:linear-gradient(135deg,#ffb703,#f08c00);color:#241a00;}',
       '.emby-status-pill.s-rating{background:linear-gradient(135deg,#b58cff,#7b4fd6);}',
-      '.emby-sub-block{margin-top:1.4em;background:rgba(20,23,29,.8);border:1px solid rgba(255,255,255,.08);',
-      'border-radius:12px;padding:1em 1.1em;}',
-      '.emby-sub-head{display:flex;align-items:center;gap:.5em;font-size:.95em;font-weight:600;',
-      'color:var(--e-text);margin-bottom:.7em;}',
-      '.emby-sub-head .material-symbols-outlined{color:var(--e-accent,#00a4dc);}',
-      '.emby-sub-list{display:flex;flex-direction:column;gap:.35em;max-height:260px;overflow:auto;}',
-      '.emby-sub-item{display:block;padding:.45em .6em;border-radius:8px;font-size:.82em;',
-      'background:rgba(255,255,255,.05);color:var(--e-text2);text-decoration:none;',
-      'border:1px solid rgba(255,255,255,.06);}',
-      '.emby-sub-item:hover{background:rgba(255,255,255,.11);color:var(--e-text);}',
-      '.emby-sub-empty{font-size:.82em;color:var(--e-text3);padding:.5em 0;}',
+      '.emby-sub-block{margin-top:14px;background:var(--jf-surface-elev,rgba(24,25,32,.9));border:1px solid var(--jf-border,rgba(255,255,255,.1));',
+      'border-radius:12px;padding:0;overflow:hidden;transition:border-color .18s ease,box-shadow .18s ease;}',
+      '.emby-sub-block:hover{border-color:var(--jf-border-strong,rgba(255,255,255,.18));}',
+      '.emby-sub-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;padding:0 14px;font-size:13px;font-weight:600;',
+      'color:var(--jf-text,var(--e-text));margin:0;cursor:pointer;user-select:none;}',
+      '.emby-sub-head-l{display:inline-flex;align-items:center;gap:8px;min-width:0;}',
+      '.emby-sub-head-meta{font-size:12px;font-weight:450;color:var(--jf-text3,var(--e-text3));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.emby-sub-head .material-symbols-outlined{color:var(--jf-accent,var(--e-accent,#0a84ff));font-size:18px;}',
+      '.jf-sub-toggle{border:1px solid var(--jf-border,rgba(255,255,255,.14));background:var(--jf-btn-bg,rgba(255,255,255,.08));color:var(--jf-text2,#cfd6e4);',
+      'border-radius:999px;padding:3px 11px;font-size:11.5px;font-weight:600;cursor:pointer;flex-shrink:0;transition:background .15s,color .15s;}',
+      '.jf-sub-toggle:hover{background:var(--jf-btn-hover,rgba(255,255,255,.16));color:var(--jf-text,#fff);}',
+      '.jf-sub-body{padding:10px 14px 14px;border-top:1px solid var(--jf-border,rgba(255,255,255,.08));}',
+      '.jf-sub-body[hidden]{display:none!important;}',
+      '.emby-sub-list{display:flex;flex-direction:column;gap:5px;max-height:260px;overflow:auto;}',
+      '.emby-sub-item{display:block;padding:7px 10px;border-radius:8px;font-size:12.5px;',
+      'background:var(--jf-card-subtle,rgba(255,255,255,.05));color:var(--jf-text2,var(--e-text2));text-decoration:none;',
+      'border:1px solid var(--jf-border,rgba(255,255,255,.06));}',
+      '.emby-sub-item:hover{background:var(--jf-btn-hover,rgba(255,255,255,.11));color:var(--jf-text,var(--e-text));}',
+      '.emby-sub-empty{font-size:12.5px;color:var(--jf-text3,var(--e-text3));padding:4px 0;}',
       /* ===== 可读性 / 页签一致性（v7.370） ===== */
       /* 页签栏改为实色并加分隔线：内容滚动时不再从渐变里透出来糊成一片 */
       '.emby-dtabbar{background:rgba(19,22,28,.98);border-bottom:1px solid rgba(255,255,255,.09);',
@@ -26738,42 +26929,47 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '.jf-review-empty,.jf-review-error{padding:18px 4px;font-size:13px;color:rgba(255,255,255,.65);}',
       '.jf-review-error{color:#fca5a5;}',
       '.jf-review-more{display:block;margin:12px auto 2px;}',
-      /* ===== LTX 磁力双源汇总卡片（磁力面板 + 短评去重合并） ===== */
-      '.jf-ltx-hub{margin:0 0 14px;padding:12px 15px;border-radius:12px;background:linear-gradient(135deg,rgba(244,63,94,.13),rgba(225,29,72,.05));border:1px solid rgba(244,63,94,.36);}',
-      '.jf-ltx-hub-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
-      '.jf-ltx-hub-title{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;font-weight:750;color:#ffe4e8;flex-wrap:wrap;}',
-      '.jf-ltx-hub-sub{font-size:12px;color:rgba(255,255,255,.65);font-weight:500;}',
+      /* ===== LTX 磁力双源汇总卡片（Apple HIG 清爽卡片：仅保留红宝石 LTX 徽章作为焦点强调） ===== */
+      '.jf-ltx-hub{margin:14px 0 12px;padding:14px 16px;border-radius:14px;background:var(--jf-surface-elev,rgba(26,28,35,.9));border:1px solid var(--jf-border,rgba(255,255,255,.10));box-shadow:0 10px 28px rgba(0,0,0,.28);color:var(--jf-text,#f5f5f7);}',
+      '.jf-ltx-hub-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-title{display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:700;color:var(--jf-text,#f5f5f7);flex-wrap:wrap;letter-spacing:-.01em;}',
+      '.jf-ltx-hub-sub{font-size:12px;color:var(--jf-text3,rgba(235,235,245,.56));font-weight:450;}',
       '.jf-ltx-hub-head-btns{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}',
-      '.jf-ltx-hub-scan,.jf-ltx-hub-tool{border:1px solid rgba(244,63,94,.48);background:rgba(244,63,94,.16);color:#ffd5dc;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,color .15s;}',
-      '.jf-ltx-hub-tool{border-color:rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:#e2e8f0;padding:3px 10px;font-size:11.5px;}',
+      '.jf-ltx-hub-toolbar{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-toolbar[hidden],.jf-ltx-hub-stop[hidden],.jf-ltx-hub-warn[hidden],.jf-ltx-other-sec[hidden],.jf-ltx-other-list[hidden],.jf-sub-body[hidden]{display:none!important;}',
+      '.jf-ltx-hub-scan,.jf-ltx-hub-tool{border:1px solid var(--jf-border-strong,rgba(255,255,255,.16));background:var(--jf-btn-bg,rgba(255,255,255,.08));color:var(--jf-text,#e6eaf2);border-radius:999px;padding:4px 11px;font-size:11.5px;font-weight:600;cursor:pointer;transition:background .15s,color .15s,border-color .15s;white-space:nowrap;line-height:1.4;}',
+      '.jf-ltx-hub-scan{border-color:rgba(225,29,72,.38);background:rgba(225,29,72,.12);color:#fda4af;}',
       '.jf-ltx-hub-scan:hover{background:#e11d48;color:#fff;border-color:#e11d48;}',
-      '.jf-ltx-hub-tool:hover{background:rgba(255,255,255,.18);color:#fff;}',
-      '.jf-ltx-hub-scan:disabled,.jf-ltx-hub-tool:disabled{opacity:.65;cursor:wait;}',
-      '.jf-ltx-hub-stop{border-color:rgba(251,191,36,.5);background:rgba(245,158,11,.18);color:#fde68a;}',
+      '.jf-ltx-hub-tool:hover{background:var(--jf-btn-hover,rgba(255,255,255,.16));color:var(--jf-text,#fff);}',
+      '.jf-ltx-hub-scan:disabled,.jf-ltx-hub-tool:disabled{opacity:.58;cursor:wait;}',
+      '.jf-ltx-hub-stop{border-color:rgba(245,158,11,.48);background:var(--jf-warn-bg,rgba(245,158,11,.15));color:var(--jf-warn-fg,#fcd34d);}',
       '.jf-ltx-hub-stop:hover{background:#d97706;color:#fff;border-color:#d97706;}',
-      '.jf-ltx-hub-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;}',
-      '.jf-ltx-hub-warn{margin-top:8px;padding:6px 10px;border-radius:8px;font-size:12px;color:#fde68a;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.36);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
-      '.jf-ltx-hub-check{display:inline-flex;align-items:center;border:1px solid rgba(56,189,248,.46);background:rgba(56,189,248,.12);color:#7dd3fc;border-radius:6px;padding:2px 8px;font-size:11.5px;cursor:pointer;white-space:nowrap;}',
-      '.jf-ltx-hub-check:hover{background:rgba(56,189,248,.26);color:#fff;}',
-      '.jf-ltx-other-sec{margin-top:10px;border-top:1px dashed rgba(255,255,255,.16);padding-top:8px;}',
-      '.jf-ltx-other-toggle{border:none;background:none;color:rgba(255,255,255,.78);font-size:12px;font-weight:600;cursor:pointer;padding:2px 0;display:inline-flex;align-items:center;gap:5px;}',
-      '.jf-ltx-other-toggle:hover{color:#fff;}',
-      '.jf-ltx-other-list{display:flex;flex-direction:column;gap:7px;margin-top:8px;}',
-      '.jf-ltx-other-list[hidden]{display:none!important;}',
+      '.jf-ltx-hub-warn{margin-top:10px;padding:7px 12px;border-radius:10px;font-size:12px;color:var(--jf-warn-fg,#fde68a);background:var(--jf-warn-bg,rgba(245,158,11,.14));border:1px solid rgba(245,158,11,.34);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.jf-ltx-hub-check{display:inline-flex;align-items:center;border:1px solid var(--jf-border-strong,rgba(255,255,255,.16));background:transparent;color:var(--jf-text2,rgba(235,235,245,.78));border-radius:999px;padding:3px 10px;font-size:11.5px;font-weight:560;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s,border-color .15s;}',
+      '.jf-ltx-hub-check:hover{background:var(--jf-accent-soft,rgba(10,132,255,.16));border-color:var(--jf-accent,#0a84ff);color:var(--jf-accent-text,#7dd3fc);}',
+      '.jf-ltx-other-sec{margin-top:10px;border-top:1px solid var(--jf-border,rgba(255,255,255,.08));padding-top:8px;}',
+      '.jf-ltx-other-toggle{border:none;background:none;color:var(--jf-text2,rgba(235,235,245,.76));font-size:12px;font-weight:600;cursor:pointer;padding:2px 0;display:inline-flex;align-items:center;gap:5px;}',
+      '.jf-ltx-other-toggle:hover{color:var(--jf-text,#fff);}',
+      '.jf-ltx-other-list{display:flex;flex-direction:column;gap:8px;margin-top:8px;}',
       '.jf-ltx-hub-list{display:flex;flex-direction:column;gap:8px;margin-top:10px;}',
-      '.jf-ltx-hub-empty{font-size:12.5px;color:rgba(255,255,255,.64);margin-top:8px;}',
-      '.jf-ltx-hub-item{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:9px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.1);}',
-      '.jf-ltx-hub-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
-      '.jf-ltx-hub-name{font-size:13px;font-weight:650;color:#9ecbff;word-break:break-all;text-decoration:none;flex:1 1 220px;min-width:0;}',
-      '.jf-ltx-hub-name:hover{text-decoration:underline;}',
-      '.jf-ltx-hub-badges{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;}',
-      '.jf-ltx-src{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:650;background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);}',
-      '.jf-ltx-src.is-both{background:rgba(16,185,129,.22);color:#6ee7b7;}',
-      '.jf-ltx-src.is-review{background:rgba(245,158,11,.2);color:#fcd34d;}',
-      '.jf-ltx-proto{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:10px;font-weight:750;background:rgba(59,130,246,.2);color:#93c5fd;}',
-      '.jf-ltx-hub-note{font-size:12px;line-height:1.5;color:rgba(255,255,255,.72);word-break:break-word;}',
-      '.jf-ltx-hub-actions{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}',
-      '.jf-ltx-hub-actions .jf-review-copy,.jf-ltx-hub-actions .jf-review-115{margin-left:0;}',
+      '.jf-ltx-hub-list:empty{display:none;margin-top:0;}',
+      '.jf-ltx-hub-empty{font-size:12.5px;color:var(--jf-text3,rgba(235,235,245,.58));margin-top:8px;}',
+      '.jf-ltx-hub-item{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:var(--jf-card-subtle,rgba(255,255,255,.045));border:1px solid var(--jf-border,rgba(255,255,255,.08));transition:border-color .15s,background .15s;}',
+      '.jf-ltx-hub-item:hover{border-color:var(--jf-border-strong,rgba(255,255,255,.16));}',
+      '.jf-ltx-hub-main{display:flex;flex-direction:column;gap:5px;flex:1 1 auto;min-width:0;}',
+      '.jf-ltx-hub-name{font-size:13px;font-weight:620;line-height:1.42;color:var(--jf-text,#f5f5f7);word-break:break-all;text-decoration:none;}',
+      '.jf-ltx-hub-name:hover{color:var(--jf-accent-text,#7cc4ff);text-decoration:underline;}',
+      '.jf-ltx-hub-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.jf-ltx-src{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:620;background:var(--jf-btn-bg,rgba(255,255,255,.09));color:var(--jf-text2,rgba(235,235,245,.82));}',
+      '.jf-ltx-src.is-both{background:var(--jf-ok-bg,rgba(48,209,88,.15));color:var(--jf-ok-fg,#7ee787);}',
+      '.jf-ltx-src.is-review{background:var(--jf-warn-bg,rgba(245,158,11,.15));color:var(--jf-warn-fg,#fcd34d);}',
+      '.jf-ltx-proto{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:10px;font-weight:700;letter-spacing:.03em;background:var(--jf-accent-soft,rgba(10,132,255,.15));color:var(--jf-accent-text,#93c5fd);}',
+      '.jf-ltx-hub-note{font-size:12px;line-height:1.48;color:var(--jf-text2,rgba(235,235,245,.68));word-break:break-word;}',
+      '.jf-ltx-hub-actions{display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;padding-top:1px;}',
+      '.jf-ltx-hub-actions .jf-review-copy,.jf-ltx-hub-actions .jf-review-115{margin-left:0;border-radius:999px;padding:3px 10px;font-size:11.5px;font-weight:600;line-height:1.4;}',
+      '.jf-ltx-hub-actions .jf-review-115{background:var(--jf-accent,#0a84ff);border-color:var(--jf-accent,#0a84ff);color:#fff;}',
+      '.jf-ltx-hub-actions .jf-review-115:hover{filter:brightness(1.08);background:var(--jf-accent,#0a84ff);color:#fff;}',
+      '@media (max-width:720px){.jf-ltx-hub-item{flex-direction:column;gap:8px;}.jf-ltx-hub-actions{justify-content:flex-start;}}',
       '.emby-dtab .jf-dtab-ltx-dot{display:inline-flex;align-items:center;margin-left:4px;padding:0 6px;border-radius:999px;font-size:10px;font-weight:800;background:#e11d48;color:#fff;line-height:1.55;}',
       '.jf-inline-magnet .jf-inline-magnet-body{margin-top:10px;}',
       '.jf-inline-magnet-body[hidden]{display:none!important;}',
@@ -26825,24 +27021,32 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       'html.emby-skin.emby-light .em-cat.jf-ltx-cat{background:rgba(225,29,72,.1)!important;border-color:rgba(225,29,72,.42)!important;color:#be123c!important;}',
       'html.emby-skin.emby-light #jf-ltx-btn{color:#be123c!important;border-color:rgba(225,29,72,.45)!important;background:rgba(225,29,72,.08)!important;}',
       'html.emby-skin.emby-light #jf-ltx-btn.active{background:#e11d48!important;border-color:#e11d48!important;color:#fff!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub{background:linear-gradient(135deg,rgba(225,29,72,.07),rgba(225,29,72,.025))!important;border-color:rgba(225,29,72,.32)!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-title{color:#be123c!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-sub,html.emby-skin.emby-light .jf-ltx-hub-empty{color:#6e6e73!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-scan{background:rgba(225,29,72,.09)!important;border-color:rgba(225,29,72,.38)!important;color:#be123c!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-scan:hover{background:#e11d48!important;color:#fff!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-tool{background:rgba(0,0,0,.055)!important;border-color:rgba(0,0,0,.14)!important;color:#1d1d1f!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-tool:hover{background:rgba(0,0,0,.12)!important;color:#000!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-warn{color:#92400e!important;background:rgba(245,158,11,.12)!important;border-color:rgba(217,119,6,.36)!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-check{background:rgba(2,132,199,.1)!important;border-color:rgba(2,132,199,.34)!important;color:#0369a1!important;}',
-      'html.emby-skin.emby-light .jf-ltx-other-sec{border-top-color:rgba(0,0,0,.12)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub{background:#ffffff!important;border-color:rgba(0,0,0,.09)!important;box-shadow:0 2px 12px rgba(0,0,0,.04)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-title{color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-sub,html.emby-skin.emby-light .jf-ltx-hub-empty{color:#636366!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-scan{background:rgba(225,29,72,.08)!important;border-color:rgba(225,29,72,.30)!important;color:#be123c!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-scan:hover{background:#e11d48!important;color:#fff!important;border-color:#e11d48!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-tool{background:rgba(0,0,0,.05)!important;border-color:rgba(0,0,0,.12)!important;color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-tool:hover{background:rgba(0,0,0,.11)!important;color:#000!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-warn{color:#92400e!important;background:rgba(245,158,11,.11)!important;border-color:rgba(217,119,6,.32)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-check{background:#fff!important;border-color:rgba(0,0,0,.14)!important;color:#515154!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-check:hover{background:rgba(0,113,227,.08)!important;border-color:#0071e3!important;color:#0058b0!important;}',
+      'html.emby-skin.emby-light .jf-ltx-other-sec{border-top-color:rgba(0,0,0,.09)!important;}',
       'html.emby-skin.emby-light .jf-ltx-other-toggle{color:#3a3a3c!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-item{background:rgba(255,255,255,.88)!important;border-color:rgba(0,0,0,.09)!important;}',
-      'html.emby-skin.emby-light .jf-ltx-hub-name{color:#005ec4!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-item{background:#f5f5f7!important;border-color:rgba(0,0,0,.07)!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-name{color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-name:hover{color:#0058b0!important;}',
       'html.emby-skin.emby-light .jf-ltx-src{background:rgba(0,0,0,.06)!important;color:#3a3a3c!important;}',
       'html.emby-skin.emby-light .jf-ltx-src.is-both{background:rgba(22,163,74,.12)!important;color:#15803d!important;}',
       'html.emby-skin.emby-light .jf-ltx-src.is-review{background:rgba(217,119,6,.12)!important;color:#b45309!important;}',
-      'html.emby-skin.emby-light .jf-ltx-proto{background:rgba(0,113,227,.1)!important;color:#0066cc!important;}',
+      'html.emby-skin.emby-light .jf-ltx-proto{background:rgba(0,113,227,.09)!important;color:#0058b0!important;}',
       'html.emby-skin.emby-light .jf-ltx-hub-note{color:#515154!important;}',
+      'html.emby-skin.emby-light .jf-ltx-hub-actions .jf-review-115{background:#0071e3!important;border-color:#0071e3!important;color:#fff!important;}',
+      'html.emby-skin.emby-light .emby-sub-block{background:#ffffff!important;border-color:rgba(0,0,0,.09)!important;box-shadow:0 2px 10px rgba(0,0,0,.03)!important;}',
+      'html.emby-skin.emby-light .emby-sub-head{color:#1d1d1f!important;}',
+      'html.emby-skin.emby-light .jf-sub-body{border-top-color:rgba(0,0,0,.07)!important;}',
+      'html.emby-skin.emby-light .jf-sub-toggle{background:rgba(0,0,0,.05)!important;border-color:rgba(0,0,0,.11)!important;color:#3a3a3c!important;}',
+      'html.emby-skin.emby-light .emby-sub-item{background:#f5f5f7!important;border-color:rgba(0,0,0,.07)!important;color:#1d1d1f!important;}',
       'html.emby-skin.emby-light .jf-poster-play-label{background:rgba(0,0,0,.62)!important;color:#fff!important;padding:2px 8px;border-radius:999px;}',
       '@media (prefers-reduced-motion:reduce){.emby-dtab,.emby-anchor a{transition:none!important;}}',
       '@media (max-width:768px){',
@@ -26913,9 +27117,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       panes[def.key] = pane;
     });
 
-    // 概览面板：脚本自己的内容块 + 字幕搜索
-    ownSecs.forEach(function (s) { panes.overview.appendChild(s); });
-    panes.overview.appendChild(buildSubtitleBlock());
+    // 概览面板：预览图 → LTX 磁力双源汇总（取代原字幕搜索大块）→ 紧凑可折叠字幕条 → 其他推荐区块
+    const previewSecs = [];
+    const otherOwnSecs = [];
+    ownSecs.forEach(function (s) {
+      if (s.classList && (s.classList.contains('emby-native-preview') || s.querySelector('.preview-images'))) previewSecs.push(s);
+      else otherOwnSecs.push(s);
+    });
+    previewSecs.forEach(function (s) { panes.overview.appendChild(s); });
+    const subBlock = buildSubtitleBlock();
     // 默认先挂到「磁力」页签（隐藏态），避免原生组件残留在 .video-detail 里
     // 以未换肤的原始样式露在页面底部
     if (nativeCol) panes.magnet.appendChild(nativeCol);
@@ -26938,7 +27148,6 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const inlineMagnet = !!GM_getValue('jf_inline_magnet', false);
     const inlineHost = document.createElement('div');
     inlineHost.id = 'jf-inline-sections';
-    panes.overview.appendChild(inlineHost);
     let inlineReviewSec = null;
     let inlineMagnetSec = null;
     let tabReviewSec = null;
@@ -26946,10 +27155,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       tabReviewSec = buildReviewSection({ inline: false });
       panes.review.insertBefore(tabReviewSec, panes.review.firstChild);
     }
-    const ltxHubSec = buildLtxMagnetHub(bar);
+    // 全页唯一的 LTX 磁力双源汇总面板：默认直接放在概览页原「字幕搜索」黄金位置；
+    // 若用户开启了「磁力放在概览下方 (inlineMagnet)」，则仅挂载在磁力区块内，绝不重复渲染。
+    const ltxHubSec = buildLtxMagnetHub(bar, { mountedOnOverview: !inlineMagnet });
     if (!inlineMagnet) {
-      panes.magnet.insertBefore(ltxHubSec, panes.magnet.firstChild);
+      panes.overview.appendChild(ltxHubSec);
     }
+    panes.overview.appendChild(subBlock);
+    otherOwnSecs.forEach(function (s) { panes.overview.appendChild(s); });
+    panes.overview.appendChild(inlineHost);
 
     if (inlineMagnet) {
       inlineMagnetSec = document.createElement('section');
@@ -27240,21 +27454,50 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     switchTab(initial, { noScroll: true });
   }
 
-  /* ---------- 字幕搜索（合并进「概览」） ---------- */
+  /* ---------- 字幕搜索（紧凑单行可折叠条，默认收起不占黄金首屏） ---------- */
   function buildSubtitleBlock() {
     const block = document.createElement('div');
     block.className = 'emby-sub-block';
     block.innerHTML =
-      '<div class="emby-sub-head"><span class="material-symbols-outlined">subtitles</span>' +
-      '字幕搜索<span class="emby-dtab-count" data-sub-count></span></div>' +
-      '<div class="emby-sub-tools" style="display:flex;gap:.5em;align-items:center;margin-bottom:.6em;">' +
-      '<input type="text" class="jhs-input-text" data-sub-input placeholder="字幕关键词（默认取番号）" style="flex:1;min-width:0;">' +
-      '<button type="button" class="jf-magtool-btn" data-sub-go>搜索</button>' +
-      '</div><div class="emby-sub-list" data-sub-list><div class="emby-sub-empty">输入关键词后点「搜索」，' +
-      '将从 SubtitleCat 与迅雷字幕检索当前作品。</div></div>';
+      '<div class="emby-sub-head" role="button" tabindex="0" aria-expanded="false">' +
+        '<span class="emby-sub-head-l">' +
+          '<span class="material-symbols-outlined">subtitles</span>' +
+          '<span>字幕搜索</span>' +
+          '<span class="emby-sub-head-meta">SubtitleCat / 迅雷</span>' +
+          '<span class="emby-dtab-count" data-sub-count></span>' +
+        '</span>' +
+        '<button type="button" class="jf-sub-toggle" data-sub-toggle aria-expanded="false">展开</button>' +
+      '</div>' +
+      '<div class="jf-sub-body" data-sub-body hidden>' +
+        '<div class="emby-sub-tools" style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">' +
+          '<input type="text" class="jhs-input-text" data-sub-input placeholder="字幕关键词（默认取番号）" style="flex:1;min-width:0;">' +
+          '<button type="button" class="jf-magtool-btn" data-sub-go>搜索</button>' +
+        '</div>' +
+        '<div class="emby-sub-list" data-sub-list><div class="emby-sub-empty">输入关键词后点「搜索」，将从 SubtitleCat 与迅雷字幕检索当前作品。</div></div>' +
+      '</div>';
+    const head = block.querySelector('.emby-sub-head');
+    const toggleBtn = block.querySelector('[data-sub-toggle]');
+    const bodyEl = block.querySelector('[data-sub-body]');
     const list = block.querySelector('[data-sub-list]');
     const input = block.querySelector('[data-sub-input]');
     const countEl = block.querySelector('[data-sub-count]');
+    const setExpanded = function (open) {
+      bodyEl.hidden = !open;
+      head.setAttribute('aria-expanded', open ? 'true' : 'false');
+      toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      toggleBtn.textContent = open ? '收起' : '展开';
+      if (open && input && !input.value && typeof currentPageCode === 'function') {
+        try { input.value = currentPageCode() || ''; } catch (e) {}
+      }
+    };
+    head.addEventListener('click', function () { setExpanded(bodyEl.hidden); });
+    head.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpanded(bodyEl.hidden); }
+    });
+    toggleBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      setExpanded(bodyEl.hidden);
+    });
     block.querySelector('[data-sub-go]').addEventListener('click', async function () {
       const kw = (input.value || '').trim() || (currentPageCode ? currentPageCode() : '');
       if (!kw) return;
@@ -27974,7 +28217,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     } catch (e) {}
   }
 
-  function buildLtxMagnetHub(tabBar) {
+  function buildLtxMagnetHub(tabBar, opts) {
+    opts = opts || {};
+    const mountedOnOverview = !!opts.mountedOnOverview;
     const hub = document.createElement('section');
     hub.className = 'jf-ltx-hub';
     hub.id = 'jf-ltx-hub';
@@ -27982,16 +28227,16 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       '<div class="jf-ltx-hub-head">' +
         '<span class="jf-ltx-hub-title"><span class="jf-ltx-pill">LTX</span> 磁力双源汇总 <span class="jf-ltx-hub-sub"></span></span>' +
         '<span class="jf-ltx-hub-head-btns">' +
+          '<span class="jf-ltx-hub-toolbar" hidden>' +
+            '<button type="button" class="jf-ltx-hub-tool" data-act="copy-all">复制全部</button>' +
+            '<button type="button" class="jf-ltx-hub-tool" data-act="push-all">全部推送 115</button>' +
+            '<button type="button" class="jf-ltx-hub-tool" data-act="open-review">短评</button>' +
+          '</span>' +
           '<button type="button" class="jf-ltx-hub-tool jf-ltx-hub-stop" hidden>停止</button>' +
-          '<button type="button" class="jf-ltx-hub-scan">扫描短评中的 LTX</button>' +
+          '<button type="button" class="jf-ltx-hub-scan">扫描短评</button>' +
         '</span>' +
       '</div>' +
       '<div class="jf-ltx-hub-warn" hidden><span class="jf-ltx-hub-warn-txt"></span><button type="button" class="jf-ltx-hub-tool jf-ltx-hub-retry">重试</button></div>' +
-      '<div class="jf-ltx-hub-toolbar" hidden>' +
-        '<button type="button" class="jf-ltx-hub-tool" data-act="copy-all">复制全部</button>' +
-        '<button type="button" class="jf-ltx-hub-tool" data-act="push-all">全部推送 115</button>' +
-        '<button type="button" class="jf-ltx-hub-tool" data-act="open-review">查看短评</button>' +
-      '</div>' +
       '<div class="jf-ltx-hub-list"></div>' +
       '<div class="jf-ltx-other-sec" hidden>' +
         '<button type="button" class="jf-ltx-other-toggle" aria-expanded="false">▸ 其他短评磁力 / ed2k（0 条）</button>' +
@@ -28061,20 +28306,20 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         ? '<button type="button" class="jf-ltx-hub-check" data-check-link="' + escapeAttr(it.url) + '">验车</button>'
         : '';
       return '<div class="jf-ltx-hub-item">' +
-        '<div class="jf-ltx-hub-row">' +
+        '<div class="jf-ltx-hub-main">' +
           '<a class="jf-ltx-hub-name" href="' + escapeAttr(safeHref(it.url, '#')) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(it.name) + '</a>' +
-          '<span class="jf-ltx-hub-actions">' +
-            '<button type="button" class="jf-review-copy" data-link="' + escapeAttr(it.url) + '">复制</button>' +
-            '<button type="button" class="jf-review-115" data-link="' + escapeAttr(it.url) + '" data-ed2k="' + escapeAttr(it.url) + '">推送 115</button>' +
-            checkBtnHtml +
-          '</span>' +
+          '<div class="jf-ltx-hub-badges">' +
+            '<span class="jf-ltx-src ' + srcCls + '">' + srcLabel + '</span>' +
+            '<span class="jf-ltx-proto">' + (it.type === 'ed2k' ? 'ED2K' : 'MAGNET') + '</span>' +
+            (metaParts.length ? '<span class="jf-ltx-hub-sub">' + escapeHtml(metaParts.join(' · ')) + '</span>' : '') +
+          '</div>' +
+          (it.note ? '<div class="jf-ltx-hub-note">' + escapeHtml(it.note) + '</div>' : '') +
         '</div>' +
-        '<div class="jf-ltx-hub-badges">' +
-          '<span class="jf-ltx-src ' + srcCls + '">' + srcLabel + '</span>' +
-          '<span class="jf-ltx-proto">' + (it.type === 'ed2k' ? 'ED2K' : 'MAGNET') + '</span>' +
-          (metaParts.length ? '<span class="jf-ltx-hub-sub">' + escapeHtml(metaParts.join(' · ')) + '</span>' : '') +
+        '<div class="jf-ltx-hub-actions">' +
+          '<button type="button" class="jf-review-copy" data-link="' + escapeAttr(it.url) + '">复制</button>' +
+          '<button type="button" class="jf-review-115" data-link="' + escapeAttr(it.url) + '" data-ed2k="' + escapeAttr(it.url) + '">推送 115</button>' +
+          checkBtnHtml +
         '</div>' +
-        (it.note ? '<div class="jf-ltx-hub-note">' + escapeHtml(it.note) + '</div>' : '') +
       '</div>';
     }
 
@@ -28082,6 +28327,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const merged = jfMergeLtxResources(panelHits, reviewHits);
       lastMerged = merged;
       syncTabBadge(merged.length);
+      if (merged.length > 0 && typeof ltxRecordDiscovered === 'function') {
+        try {
+          const curCode = typeof currentPageCode === 'function' ? currentPageCode() : '';
+          ltxRecordDiscovered(slug, curCode, merged.length);
+        } catch (e) {}
+      }
 
       const usedKeys = new Set(merged.map(function (x) { return x.key; }));
       const otherFiltered = (otherReviewHits || []).filter(function (x) { return x && x.key && !usedKeys.has(x.key); });
@@ -28128,7 +28379,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           ? ('第 ' + pagesFetched + ' 页快探完成，未见 LTX（点击深度扫描全部短评）')
           : '磁力面板与短评均未发现 LTX 资源';
       } else {
-        subEl.textContent = '磁力面板暂未发现，切入本页签将自动快探短评';
+        subEl.textContent = mountedOnOverview ? '磁力面板暂未发现，准备快探短评' : '磁力面板暂未发现，切入本页签将自动快探短评';
       }
 
       if (partialFail) {
@@ -28357,9 +28608,36 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
     render();
 
-    // 可选开关：仅用户显式开启「概览页后台快探短评 LTX」时才静默发 1 页快探
-    if (!reviewScanned && GM_getValue('jf_ltx_auto_scan_overview', false) && jfPageHasLtxSignal(panelHits)) {
-      setTimeout(function () { if (hub.isConnected && !reviewScanned && !scanning) runScan(1, false); }, 600);
+    // 防 429 可见性感知自动快探（挂在概览页时启用）：
+    //   - 后台多开标签页 (document.hidden===true) 严禁发请求，等到首次切到前台再探；
+    //   - 命中缓存 0 请求；未命中缓存时仅发 1 次第 1 页快探，有 LTX 信号才按 concurrency: 2 续扫！
+    if (mountedOnOverview && !reviewScanned) {
+      let overviewProbed = false;
+      const runOverviewProbe = function () {
+        if (overviewProbed || reviewScanned || scanning || !hub.isConnected) return;
+        overviewProbed = true;
+        onEnterMagnetTab();
+      };
+      if (document.hidden) {
+        const onVis = function () {
+          if (!hub.isConnected) {
+            document.removeEventListener('visibilitychange', onVis);
+            return;
+          }
+          if (!document.hidden) {
+            document.removeEventListener('visibilitychange', onVis);
+            setTimeout(runOverviewProbe, 240);
+          }
+        };
+        document.addEventListener('visibilitychange', onVis);
+      } else {
+        setTimeout(runOverviewProbe, 320);
+      }
+    } else if (!reviewScanned && GM_getValue('jf_ltx_auto_scan_overview', false) && jfPageHasLtxSignal(panelHits)) {
+      // 可选开关（挂在磁力页签时）：仅用户显式开启且前台可见时才静默发 1 页快探
+      if (!document.hidden) {
+        setTimeout(function () { if (hub.isConnected && !reviewScanned && !scanning) runScan(1, false); }, 600);
+      }
     }
 
     hub._onEnterMagnetTab = onEnterMagnetTab;
@@ -35527,8 +35805,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '<input class="jf-inp" id="jf115FileTpl" type="text" placeholder="' + escapeAttr(Pan115.DEF.fileTpl) + '" value="' + escapeAttr(Pan115.conf().fileTpl) + '">' +
           '<div class="jf-set-sub">番号子目录名模板（留空则直接放进归档目录）</div>' +
           '<input class="jf-inp" id="jf115FolderTpl" type="text" placeholder="' + escapeAttr(Pan115.DEF.folderTpl) + '" value="' + escapeAttr(Pan115.conf().folderTpl) + '">' +
-          '<div class="jf-set-sec" style="margin-top:8px;opacity:.75;">模板变量：<code>${code}</code> 番号 · <code>${actor}</code> 主演 · <code>${actors}</code> 多演员 · <code>${maker}</code> 片商 · <code>${series}</code> 系列 · <code>${year}</code> 年份 · <code>${title}</code> 作品标题 · <code>${cnsub}</code> 中字(-C) · <code>${suffix}</code> 后缀(-LTX/-4K) · <code>${crack}</code> 无码 · <code>${res}</code> 画质</div>' +
-          '<div class="jf-set-sec" style="margin-top:12px;opacity:.6;">保存后自动生效，无需刷新页面。</div>';
+          '<div class="jf-set-sec jf-set-note">模板变量：<code>${code}</code> 番号 · <code>${actor}</code> 主演 · <code>${actors}</code> 多演员 · <code>${maker}</code> 片商 · <code>${series}</code> 系列 · <code>${year}</code> 年份 · <code>${title}</code> 作品标题 · <code>${cnsub}</code> 中字(-C) · <code>${suffix}</code> 后缀(-LTX/-4K) · <code>${crack}</code> 无码 · <code>${res}</code> 画质</div>' +
+          '<div class="jf-set-sec jf-set-note jf-set-muted">保存后自动生效，无需刷新页面。</div>';
         const bind = function (id, key) {
           body.querySelector('#' + id).addEventListener('change', function (e) { GM_setValue(key, e.target.checked); scanMagnetTables(); });
         };
@@ -35582,12 +35860,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             '<label class="jf-set-row"><input type="checkbox" id="jfTrProbe" ' + (TrConf.probe ? 'checked' : '') + '> 后台探测线路可用性</label>' +
             '<label class="jf-set-row" style="grid-column:1/-1;"><input type="checkbox" id="jfTrInlineHover" ' + (GM_getValue('jf_inline_hover_trailer', true) !== false ? 'checked' : '') + '> 🎬 Apple TV+ 列表海报悬停约 1s 内嵌静音直播预告片（替代放大气泡）</label>' +
           '</div>' +
-          '<div class="jf-set-sec" style="margin-top:12px;opacity:.6;">DMM/FANZA 片源按最高画质优先；打开播放器默认暂停，解析在后台继续，关闭播放器不会取消请求。后台探测只对每条线路发 1 字节请求，用来标记可用/失效。</div>' +
-          '<div class="jf-set-sec" style="margin-top:14px;">会员状态</div>' +
+          '<div class="jf-set-sec jf-set-note jf-set-muted">DMM/FANZA 片源按最高画质优先；打开播放器默认暂停，解析在后台继续，关闭播放器不会取消请求。后台探测只对每条线路发 1 字节请求，用来标记可用/失效。</div>' +
+          '<div class="jf-set-sub">会员状态</div>' +
           '<div class="jf-set-sec" style="margin-top:6px;display:flex;flex-direction:column;gap:8px;">' +
             '<label class="jf-set-row"><input type="checkbox" id="jfForceWebTop" ' + (localStorage.getItem('jf_force_web_top') === '1' ? 'checked' : '') + '> 我已开通 VIP（手动锁定）</label>' +
           '</div>' +
-          '<div class="jf-set-sec" style="margin-top:6px;opacity:.6;">TOP250 与热播榜<b>始终优先直接读取官方网页</b>（<code>/rankings/top</code>），全程不使用移动端 API、也不需要 Token，不会影响手机端登录态；脚本靠「能否解析出榜单卡片」自动判断会话是否有效，无需此处设置。此选项仅用于修正评论/相关清单绕过功能的会员识别——若你的 VIP 徽章没被识别到、评论展开功能对 VIP 仍然生效，勾选此项即可。</div>';
+          '<div class="jf-set-sec jf-set-note jf-set-muted">TOP250 与热播榜<b>始终优先直接读取官方网页</b>（<code>/rankings/top</code>），全程不使用移动端 API、也不需要 Token，不会影响手机端登录态；脚本靠「能否解析出榜单卡片」自动判断会话是否有效，无需此处设置。此选项仅用于修正评论/相关清单绕过功能的会员识别——若你的 VIP 徽章没被识别到、评论展开功能对 VIP 仍然生效，勾选此项即可。</div>';
         const bind = function (id, key) { body.querySelector('#' + id).addEventListener('change', function (e) { GM_setValue(key, e.target.checked); }); };
         bind('jfTrOfficial', 'jf_tr_official'); bind('jfTrDmm', 'jf_tr_dmm');
         bind('jfTrDirect', 'jf_tr_direct'); bind('jfTrSpyl', 'jf_tr_javspyl');
@@ -35718,6 +35996,33 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       }
 
       /* ---- 伴侣服务 Tab ---- */
+      function extract115CookieFromInput(raw) {
+        const s = String(raw || '').replace(/\\\r?\n/g, ' ').trim();
+        if (!s) return '';
+        // 1. 兼容 Chrome DevTools 「Copy as cURL」：提取 -H 'cookie: ...' 或 -b '...'
+        if (/^\s*curl\b/i.test(s) || /\s(?:-H|--header|-b|--cookie)\s/i.test(s)) {
+          const patterns = [
+            /(?:-H|--header)\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)"|\$"((?:\\.|[^"\\])*)")/gi,
+            /(?:-b|--cookie)\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)"|\^?"([^"]*)")/gi
+          ];
+          const hdrMatch = patterns[0];
+          let m;
+          while ((m = hdrMatch.exec(s))) {
+            const val = (m[1] != null ? m[1] : (m[2] != null ? m[2] : (m[3] || ''))).replace(/\\"/g, '"').replace(/\\'/g, "'").trim();
+            if (/^cookie\s*:/i.test(val)) {
+              return val.replace(/^cookie\s*:\s*/i, '').trim();
+            }
+          }
+          const bMatch = patterns[1].exec(s);
+          if (bMatch) {
+            const val = (bMatch[1] != null ? bMatch[1] : (bMatch[2] != null ? bMatch[2] : (bMatch[3] || ''))).replace(/\\"/g, '"').replace(/\\'/g, "'").trim();
+            if (val) return val;
+          }
+        }
+        // 2. 兼容直接粘贴整行 Cookie: UID=...; CID=...
+        return s.replace(/^cookie\s*:\s*/i, '').replace(/^['"]|['"]$/g, '').trim();
+      }
+
       function renderCompanionTab() {
         const c = CompanionClient.conf();
         const fmtBytes = function (bytes) {
@@ -35739,7 +36044,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         body.innerHTML =
           '<div class="jf-set-sec">连接本机 Go 伴侣代理（默认 <code>http://127.0.0.1:18755</code>），提供预告片磁盘分片预读秒拖缓存、一键 IINA/mpv 硬解播放与 115 持久化守护队列（关网页照跑）。<b>默认关闭，伴侣离线或超时时 100% 自动降级回纯油猴逻辑。</b></div>' +
           '<div class="jf-set-grid">' +
-            '<label class="jf-set-row" style="grid-column:1/-1;font-weight:700;"><input type="checkbox" id="jfCompEnabled" ' + (c.enabled ? 'checked' : '') + '> 启用本机伴侣服务（总开关）</label>' +
+            '<label class="jf-set-row" style="grid-column:1/-1;font-weight:650;"><input type="checkbox" id="jfCompEnabled" ' + (c.enabled ? 'checked' : '') + '> 启用本机伴侣服务（总开关）</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfCompVideoProxy" ' + (c.videoProxy ? 'checked' : '') + '> 视频本地分片秒拖缓存</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfComp115Queue" ' + (c.queue115 ? 'checked' : '') + '> 115 本机持久化守护队列</label>' +
           '</div>' +
@@ -35752,12 +36057,19 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '</label>' +
           '<div class="jf-set-sub">服务地址与安全认证（Token 仅存 Tampermonkey 沙箱）</div>' +
           '<input class="jf-inp" id="jfCompUrl" type="text" placeholder="http://127.0.0.1:18755" value="' + escapeAttr(c.url) + '">' +
-          '<input class="jf-inp" id="jfCompToken" type="password" autocomplete="new-password" placeholder="伴侣安全 Token（X-JF-Token）" value="' + escapeAttr(c.token) + '">' +
-          '<div class="jf-srv-row" style="margin-bottom:8px;">' +
-            '<input class="jf-inp" id="jfCompCookie" type="password" autocomplete="new-password" placeholder="可选：粘贴 115 Cookie 同步到本机伴侣（不存浏览器）" style="flex:1;margin-bottom:0;">' +
+          '<div class="jf-inp-group">' +
+            '<input class="jf-inp" id="jfCompToken" type="password" autocomplete="new-password" placeholder="伴侣安全 Token（X-JF-Token）" value="' + escapeAttr(c.token) + '">' +
+            '<button class="jf-inp-eye" id="jfCompTokenEye" type="button" title="显示 / 隐藏 Token" aria-label="显示或隐藏 Token">👁</button>' +
+          '</div>' +
+          '<div class="jf-srv-row" style="margin-bottom:6px;">' +
+            '<input class="jf-inp" id="jfCompCookie" type="password" autocomplete="new-password" placeholder="可选：粘贴 115 Cookie 或整段 Copy as cURL 同步到本机伴侣" style="flex:1;margin-bottom:0;">' +
             '<button class="jf-btn" id="jfCompSyncCookie" type="button">同步到伴侣</button>' +
           '</div>' +
-          '<div class="jf-srv-row" style="margin-bottom:10px;">' +
+          '<details class="jf-comp-help">' +
+            '<summary>❓ 怎么获取 115 Cookie？（2 步自动提取，绝不存浏览器）</summary>' +
+            '<div class="jf-comp-help-body">1. 打开并登录 <code>115.com</code> → 按 <code>F12</code> 打开开发者工具 → 切换到 <b>Network</b>；<br>2. 刷新或任意点一条请求 → 右键 <b>Copy as cURL</b> → 直接粘贴到上方输入框点「同步到伴侣」（支持整段 cURL 或 <code>Cookie: ...</code>，自动清洗提取）。</div>' +
+          '</details>' +
+          '<div class="jf-srv-row" style="margin:12px 0 10px;">' +
             '<button class="jf-btn jf-btn-primary" id="jfCompRefresh" type="button">测试连接 / 刷新状态</button>' +
             '<span class="jf-comp-badge is-idle" id="jfCompBadge"><span class="jf-comp-dot"></span>未检测</span>' +
             '<span class="jf-srv-msg" id="jfCompMsg"></span>' +
@@ -35767,14 +36079,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
               '<div class="jf-comp-stat"><div class="k">视频磁盘缓存</div><div class="v" id="jfCompCacheVal">—</div><div class="s" id="jfCompCacheHit">命中率：—</div></div>' +
               '<div class="jf-comp-stat"><div class="k">115 守护队列</div><div class="v" id="jfCompQueueVal">—</div><div class="s" id="jfCompQueueSub">排队 / 进行中 / 已完成 / 失败</div></div>' +
             '</div>' +
-            '<div class="jf-srv-row" style="margin-top:8px;">' +
+            '<div class="jf-srv-row" style="margin-top:10px;">' +
               '<button class="jf-btn" id="jfCompPurge" type="button">清空缓存</button>' +
               '<button class="jf-btn" id="jfCompClearJobs" type="button">清理已完成</button>' +
             '</div>' +
           '</div>' +
           '<div class="jf-set-sub">最近 15 条 115 守护任务</div>' +
-          '<div class="jf-comp-jobs" id="jfCompJobs"><div class="jf-set-sec" style="margin:0;opacity:.65;">点击「测试连接 / 刷新状态」加载队列任务。</div></div>' +
-          '<div class="jf-set-sec" style="margin-top:12px;opacity:.7;font-size:11.5px;border-top:1px solid rgba(255,255,255,.08);padding-top:10px;">' +
+          '<div class="jf-comp-jobs" id="jfCompJobs"><div class="jf-set-sec jf-set-muted" style="margin:0;">点击「测试连接 / 刷新状态」加载队列任务。</div></div>' +
+          '<div class="jf-set-sec jf-set-divider">' +
             'macOS 一键安装自启：<br><code>cd companion &amp;&amp; ./scripts/install-launchd.sh</code>' +
           '</div>';
 
@@ -35787,9 +36099,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const jobsEl = body.querySelector('#jfCompJobs');
         const urlEl = body.querySelector('#jfCompUrl');
         const tokenEl = body.querySelector('#jfCompToken');
+        const tokenEyeEl = body.querySelector('#jfCompTokenEye');
         const cookieEl = body.querySelector('#jfCompCookie');
 
         const persistBasics = function () {
+          urlEl.value = String(urlEl.value || '').trim();
+          tokenEl.value = String(tokenEl.value || '').trim();
           CompanionClient.setConf(CompanionClient.KEYS.url, urlEl.value);
           CompanionClient.setConf(CompanionClient.KEYS.token, tokenEl.value);
         };
@@ -35800,7 +36115,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
 
         const renderJobs = function (jobs) {
           if (!Array.isArray(jobs) || !jobs.length) {
-            jobsEl.innerHTML = '<div class="jf-set-sec" style="margin:0;opacity:.65;">暂无队列任务。</div>';
+            jobsEl.innerHTML = '<div class="jf-set-sec jf-set-muted" style="margin:0;">暂无队列任务。</div>';
             return;
           }
           jobsEl.innerHTML = jobs.slice(0, 15).map(function (j) {
@@ -35904,15 +36219,28 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           CompanionClient.setConf(CompanionClient.KEYS.url, urlEl.value);
           urlEl.value = CompanionClient.conf().url;
         });
-        tokenEl.addEventListener('change', function () {
+        tokenEl.addEventListener('blur', function () {
+          tokenEl.value = String(tokenEl.value || '').trim();
           CompanionClient.setConf(CompanionClient.KEYS.token, tokenEl.value);
         });
+        tokenEl.addEventListener('change', function () {
+          tokenEl.value = String(tokenEl.value || '').trim();
+          CompanionClient.setConf(CompanionClient.KEYS.token, tokenEl.value);
+        });
+        if (tokenEyeEl) {
+          tokenEyeEl.addEventListener('click', function () {
+            const show = tokenEl.type === 'password';
+            tokenEl.type = show ? 'text' : 'password';
+            tokenEyeEl.textContent = show ? '🙈' : '👁';
+            tokenEyeEl.title = show ? '隐藏 Token' : '显示 Token';
+          });
+        }
         body.querySelector('#jfCompRefresh').addEventListener('click', refreshAll);
         body.querySelector('#jfCompSyncCookie').addEventListener('click', async function () {
           persistBasics();
-          const ck = String(cookieEl.value || '').trim();
+          const ck = extract115CookieFromInput(cookieEl.value);
           if (!ck) {
-            msgEl.textContent = '请先粘贴 115 Cookie';
+            msgEl.textContent = '未能识别有效的 115 Cookie，请粘贴 Cookie 或 Copy as cURL';
             msgEl.className = 'jf-srv-msg err';
             return;
           }
@@ -35924,7 +36252,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           btn.textContent = '同步到伴侣';
           if (r && r.ok) {
             cookieEl.value = '';
-            msgEl.textContent = '✅ 115 Cookie 已同步到本机伴侣（未在浏览器留存）';
+            msgEl.textContent = '✅ 115 Cookie 已提取并同步到本机伴侣（未在浏览器留存）';
             msgEl.className = 'jf-srv-msg ok';
             refreshAll();
           } else {
@@ -36105,61 +36433,101 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '.jf-whatslink-empty-title{margin-bottom:7px;font-size:17px;font-weight:800;}',
         '.jf-whatslink-empty-text{margin:0;font-size:13px;line-height:1.6;opacity:.7;}',
         '@media (max-width:768px){.jf-whatslink-thumb{width:60px;height:38px;}}',
-        /* 设置面板 */
-        '.jf-set-mask{position:fixed;inset:0;z-index:2147483600;display:flex;align-items:center;justify-content:center;padding:22px;background:rgba(8,10,16,.55);backdrop-filter:blur(12px) saturate(1.2);-webkit-backdrop-filter:blur(12px) saturate(1.2);}',
-        '.jf-set-dialog{width:min(680px,100%);max-height:calc(100vh - 60px);display:flex;flex-direction:column;border-radius:16px;overflow:hidden;background:rgba(22,26,34,.94);border:1px solid rgba(255,255,255,.12);box-shadow:0 28px 72px rgba(0,0,0,.65);color:#e6eaf2;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}',
-        '.jf-set-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid rgba(255,255,255,.08);}',
-        '.jf-set-title{font-size:15px;font-weight:800;letter-spacing:.04em;}',
-        '.jf-set-close{width:30px;height:30px;border:none;border-radius:50%;background:rgba(255,255,255,.1);color:#fff;font-size:18px;cursor:pointer;}',
-        '.jf-set-close:hover{background:rgba(248,113,113,.7);}',
-        '.jf-set-tabs{display:flex;flex-wrap:wrap;gap:6px;padding:10px 18px 0;}',
-        '.jf-set-tab{border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:#cfd6e4;padding:6px 16px;border-radius:999px;font-size:12.5px;cursor:pointer;transition:opacity .16s, transform .16s, background-color .16s, color .16s, border-color .16s, border-left-color .16s, box-shadow .16s, border-radius .16s ease;}',
-        '.jf-set-tab.active{background:var(--e-accent,#00a4dc);border-color:transparent;color:#04121a;font-weight:700;}',
-        '.jf-set-body{padding:16px 18px 20px;overflow-y:auto;}',
-        '.jf-set-sec{font-size:12.5px;line-height:1.7;color:rgba(230,234,242,.75);margin-bottom:12px;}',
-        '.jf-set-sub{font-size:12px;font-weight:700;color:rgba(230,234,242,.85);margin:14px 0 8px;letter-spacing:.05em;}',
-        '.jf-set-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;margin-bottom:6px;}',
-        '.jf-set-row{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;padding:4px 0;}',
-        '.jf-inp{width:100%;box-sizing:border-box;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:8px;color:#e6eaf2;padding:8px 10px;font-size:13px;outline:none;margin-bottom:8px;transition:border-color .15s;}',
-        '.jf-inp:focus{border-color:var(--e-accent,#00a4dc);}',
-        '.jf-srv-card{border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:12px 14px;margin-bottom:12px;background:rgba(255,255,255,.04);}',
+        /* ===== 全局深浅双模语义化 Design Tokens（v7.470：Apple Settings 质感，杜绝白底白字与黑底红字 code） ===== */
+        '.jf-set-mask,.jf-set-dialog,.jf-ltx-hub,.emby-sub-block{--jf-surface:#16171d;--jf-surface-elev:rgba(24,25,32,.96);--jf-card:#1f212a;--jf-card-subtle:rgba(255,255,255,.045);--jf-border:rgba(255,255,255,.10);--jf-border-strong:rgba(255,255,255,.18);--jf-text:#f5f5f7;--jf-text2:rgba(235,235,245,.78);--jf-text3:rgba(235,235,245,.55);--jf-accent:#0a84ff;--jf-accent-text:#7cc4ff;--jf-accent-soft:rgba(10,132,255,.16);--jf-inp-bg:rgba(255,255,255,.065);--jf-inp-border:rgba(255,255,255,.16);--jf-btn-bg:rgba(255,255,255,.09);--jf-btn-hover:rgba(255,255,255,.17);--jf-tab-bg:rgba(255,255,255,.06);--jf-tab-text:rgba(235,235,245,.80);--jf-tab-active-bg:#0a84ff;--jf-tab-active-text:#ffffff;--jf-code-bg:rgba(255,255,255,.10);--jf-code-fg:#93c5fd;--jf-ok-bg:rgba(48,209,88,.15);--jf-ok-fg:#7ee787;--jf-warn-bg:rgba(245,158,11,.15);--jf-warn-fg:#fcd34d;--jf-err-bg:rgba(248,113,113,.15);--jf-err-fg:#fca5a5;}',
+        'html.emby-skin.emby-light .jf-set-mask,html.emby-skin.emby-light .jf-set-dialog,html.emby-skin.emby-light .jf-ltx-hub,html.emby-skin.emby-light .emby-sub-block{--jf-surface:#ffffff;--jf-surface-elev:rgba(255,255,255,.97);--jf-card:#f5f5f7;--jf-card-subtle:#f2f2f7;--jf-border:rgba(0,0,0,.09);--jf-border-strong:rgba(0,0,0,.16);--jf-text:#1d1d1f;--jf-text2:#515154;--jf-text3:#636366;--jf-accent:#0071e3;--jf-accent-text:#0058b0;--jf-accent-soft:rgba(0,113,227,.10);--jf-inp-bg:#ffffff;--jf-inp-border:rgba(0,0,0,.17);--jf-btn-bg:rgba(0,0,0,.055);--jf-btn-hover:rgba(0,0,0,.11);--jf-tab-bg:rgba(0,0,0,.055);--jf-tab-text:#3a3a3c;--jf-tab-active-bg:#1d1d1f;--jf-tab-active-text:#ffffff;--jf-code-bg:rgba(0,113,227,.09);--jf-code-fg:#0058b0;--jf-ok-bg:rgba(22,163,74,.12);--jf-ok-fg:#15803d;--jf-warn-bg:rgba(217,119,6,.12);--jf-warn-fg:#92400e;--jf-err-bg:rgba(220,38,38,.10);--jf-err-fg:#b91c1c;}',
+        /* 消除 Bulma 原生黑底红字 <code> */
+        '.jf-set-dialog code,.jf-ltx-hub code,.emby-dpane code,.jf-comp-help code{background:var(--jf-code-bg,rgba(255,255,255,.1))!important;color:var(--jf-code-fg,#93c5fd)!important;padding:1px 6px!important;border-radius:6px!important;font-size:.88em!important;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace!important;font-weight:500!important;border:none!important;}',
+        /* 设置面板（语义化变量驱动深浅双模） */
+        '.jf-set-mask{position:fixed;inset:0;z-index:2147483600;display:flex;align-items:center;justify-content:center;padding:22px;background:rgba(8,10,16,.55);backdrop-filter:blur(14px) saturate(1.25);-webkit-backdrop-filter:blur(14px) saturate(1.25);}',
+        'html.emby-skin.emby-light .jf-set-mask{background:rgba(0,0,0,.28)!important;}',
+        '.jf-set-dialog{width:min(690px,100%);max-height:calc(100vh - 56px);display:flex;flex-direction:column;border-radius:18px;overflow:hidden;background:var(--jf-surface-elev);border:1px solid var(--jf-border);box-shadow:0 28px 72px rgba(0,0,0,.55);color:var(--jf-text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",sans-serif;}',
+        'html.emby-skin.emby-light .jf-set-dialog{background:#ffffff!important;border-color:rgba(0,0,0,.1)!important;box-shadow:0 24px 64px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.06)!important;color:#1d1d1f!important;}',
+        '.jf-set-head{display:flex;align-items:center;justify-content:space-between;padding:15px 20px;border-bottom:1px solid var(--jf-border);}',
+        '.jf-set-title{font-size:15.5px;font-weight:750;letter-spacing:-.01em;color:var(--jf-text);}',
+        '.jf-set-close{width:30px;height:30px;border:none;border-radius:50%;background:var(--jf-btn-bg);color:var(--jf-text2);font-size:18px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background .15s,color .15s;}',
+        '.jf-set-close:hover{background:rgba(248,113,113,.85);color:#fff;}',
+        '.jf-set-tabs{display:flex;flex-wrap:wrap;gap:6px;padding:12px 20px 10px;border-bottom:1px solid var(--jf-border);}',
+        '.jf-set-tab{border:1px solid transparent;background:var(--jf-tab-bg);color:var(--jf-tab-text);padding:6px 15px;border-radius:999px;font-size:12.5px;font-weight:560;cursor:pointer;transition:background-color .16s ease,color .16s ease,box-shadow .16s ease;}',
+        '.jf-set-tab:hover{background:var(--jf-btn-hover);color:var(--jf-text);}',
+        '.jf-set-tab.active{background:var(--jf-tab-active-bg)!important;border-color:transparent!important;color:var(--jf-tab-active-text)!important;font-weight:660!important;box-shadow:0 2px 8px rgba(0,0,0,.18);}',
+        '.jf-set-body{padding:16px 20px 22px;overflow-y:auto;color:var(--jf-text);}',
+        '.jf-set-sec{font-size:12.5px;line-height:1.68;color:var(--jf-text2);margin-bottom:12px;}',
+        '.jf-set-note{margin-top:8px;font-size:12px;line-height:1.6;}',
+        '.jf-set-muted{color:var(--jf-text3);}',
+        '.jf-set-divider{margin-top:14px;padding-top:11px;border-top:1px solid var(--jf-border);font-size:11.5px;color:var(--jf-text3);}',
+        '.jf-set-sub{font-size:12px;font-weight:700;color:var(--jf-text);margin:15px 0 8px;letter-spacing:.02em;}',
+        '.jf-set-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 16px;margin-bottom:6px;}',
+        '.jf-set-row{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;padding:4px 0;color:var(--jf-text);}',
+        '.jf-set-row input[type="checkbox"]{accent-color:var(--jf-accent);}',
+        '.jf-inp{width:100%;box-sizing:border-box;background:var(--jf-inp-bg);border:1px solid var(--jf-inp-border);border-radius:10px;color:var(--jf-text);padding:8px 11px;font-size:13px;outline:none;margin-bottom:8px;transition:border-color .15s,box-shadow .15s;}',
+        '.jf-inp::placeholder{color:var(--jf-text3);}',
+        '.jf-inp:focus{border-color:var(--jf-accent);box-shadow:0 0 0 3px var(--jf-accent-soft);}',
+        '.jf-inp-group{position:relative;display:flex;align-items:center;margin-bottom:8px;}',
+        '.jf-inp-group .jf-inp{margin-bottom:0;padding-right:40px;}',
+        '.jf-inp-eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:28px;height:28px;border:none;border-radius:7px;background:transparent;color:var(--jf-text2);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:14px;transition:background .15s,color .15s;}',
+        '.jf-inp-eye:hover{background:var(--jf-btn-hover);color:var(--jf-text);}',
+        '.jf-comp-help{margin:4px 0 2px;border:1px solid var(--jf-border);border-radius:10px;background:var(--jf-card-subtle);padding:6px 11px;font-size:12px;color:var(--jf-text2);}',
+        '.jf-comp-help summary{cursor:pointer;font-weight:580;color:var(--jf-text2);user-select:none;outline:none;}',
+        '.jf-comp-help summary:hover{color:var(--jf-text);}',
+        '.jf-comp-help-body{margin-top:6px;padding-top:6px;border-top:1px solid var(--jf-border);line-height:1.68;color:var(--jf-text2);}',
+        '.jf-srv-card{border:1px solid var(--jf-border);border-radius:14px;padding:13px 15px;margin-bottom:12px;background:var(--jf-card);}',
         '.jf-srv-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;}',
-        '.jf-srv-type{font-size:10px;font-weight:800;padding:2px 8px;border-radius:999px;}',
-        '.jf-srv-name{font-size:14px;font-weight:700;flex:1;}',
-        '.jf-srv-enabled{font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;}',
+        '.jf-srv-type{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;}',
+        '.jf-srv-name{font-size:13.5px;font-weight:650;flex:1;}',
+        '.jf-srv-enabled{font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;color:var(--jf-text);}',
         '.jf-srv-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}',
-        '.jf-srv-actions{margin-top:4px;}',
-        '.jf-srv-idx{font-size:11px;color:rgba(230,234,242,.55);}',
-        '.jf-srv-msg{font-size:12px;color:rgba(230,234,242,.75);}',
-        '.jf-srv-msg.ok{color:#7ee787;}',
-        '.jf-srv-msg.err{color:#f87171;}',
-        '.jf-btn{border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#e6eaf2;border-radius:8px;padding:6px 14px;font-size:12.5px;cursor:pointer;transition:opacity .15s, transform .15s, background-color .15s, color .15s, border-color .15s, border-left-color .15s, box-shadow .15s, border-radius .15s ease;}',
-        '.jf-btn:hover{background:rgba(255,255,255,.16);}',
-        '.jf-btn-primary{background:var(--e-accent,#00a4dc);border-color:transparent;color:#04121a;font-weight:700;}',
-        '.jf-btn-danger{border-color:rgba(248,113,113,.4);color:#f87171;margin-left:auto;}',
-        '.jf-btn-danger:hover{background:rgba(248,113,113,.15);}',
+        '.jf-srv-actions{margin-top:6px;}',
+        '.jf-srv-idx{font-size:11.5px;color:var(--jf-text3);}',
+        '.jf-srv-msg{font-size:12px;color:var(--jf-text2);}',
+        '.jf-srv-msg.ok{color:var(--jf-ok-fg);font-weight:560;}',
+        '.jf-srv-msg.err{color:var(--jf-err-fg);font-weight:560;}',
+        '.jf-btn{border:1px solid var(--jf-border-strong);background:var(--jf-btn-bg);color:var(--jf-text);border-radius:9px;padding:6.5px 14px;font-size:12.5px;font-weight:560;cursor:pointer;transition:background-color .15s,border-color .15s,color .15s,transform .12s;}',
+        '.jf-btn:hover{background:var(--jf-btn-hover);}',
+        '.jf-btn:disabled{opacity:.58;cursor:wait;}',
+        '.jf-btn-primary{background:var(--jf-accent);border-color:transparent;color:#ffffff;font-weight:660;}',
+        '.jf-btn-primary:hover{background:var(--jf-accent);filter:brightness(1.07);color:#ffffff;}',
+        '.jf-btn-danger{border-color:rgba(220,38,38,.38);background:transparent;color:var(--jf-err-fg);margin-left:auto;}',
+        '.jf-btn-danger:hover{background:var(--jf-err-bg);}',
         'select.jf-inp{appearance:auto;}',
-        'select.jf-inp option{background:#1a1e26;color:#e6eaf2;}',
-        '.jf-comp-badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(255,255,255,.08);color:#cfd6e4;}',
-        '.jf-comp-dot{width:7px;height:7px;border-radius:50%;background:#8b93a5;}',
-        '.jf-comp-badge.is-ok{background:rgba(52,206,87,.14);color:#7ee787;}.jf-comp-badge.is-ok .jf-comp-dot{background:#34ce57;box-shadow:0 0 6px rgba(52,206,87,.7);}',
-        '.jf-comp-badge.is-warn{background:rgba(251,191,36,.15);color:#fbbf24;}.jf-comp-badge.is-warn .jf-comp-dot{background:#fbbf24;}',
-        '.jf-comp-badge.is-err{background:rgba(248,113,113,.15);color:#f87171;}.jf-comp-badge.is-err .jf-comp-dot{background:#f87171;}',
+        'select.jf-inp option{background:var(--jf-surface);color:var(--jf-text);}',
+        'html.emby-skin.emby-light select.jf-inp option{background:#ffffff;color:#1d1d1f;}',
+        '.jf-comp-badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:660;padding:4px 11px;border-radius:999px;background:var(--jf-btn-bg);color:var(--jf-text2);}',
+        '.jf-comp-dot{width:7px;height:7px;border-radius:50%;background:var(--jf-text3);}',
+        '.jf-comp-badge.is-ok{background:var(--jf-ok-bg);color:var(--jf-ok-fg);}.jf-comp-badge.is-ok .jf-comp-dot{background:#22c55e;box-shadow:0 0 6px rgba(34,197,94,.65);}',
+        '.jf-comp-badge.is-warn{background:var(--jf-warn-bg);color:var(--jf-warn-fg);}.jf-comp-badge.is-warn .jf-comp-dot{background:#f59e0b;}',
+        '.jf-comp-badge.is-err{background:var(--jf-err-bg);color:var(--jf-err-fg);}.jf-comp-badge.is-err .jf-comp-dot{background:#ef4444;}',
         '.jf-comp-stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;}',
-        '.jf-comp-stat{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:9px 12px;}',
-        '.jf-comp-stat .k{font-size:11px;color:rgba(230,234,242,.6);margin-bottom:3px;}',
-        '.jf-comp-stat .v{font-size:16px;font-weight:800;color:#fff;}',
-        '.jf-comp-stat .s{font-size:11px;color:rgba(230,234,242,.58);margin-top:2px;}',
+        '.jf-comp-stat{background:var(--jf-surface);border:1px solid var(--jf-border);border-radius:10px;padding:10px 13px;}',
+        '.jf-comp-stat .k{font-size:11.5px;color:var(--jf-text3);margin-bottom:3px;}',
+        '.jf-comp-stat .v{font-size:16.5px;font-weight:750;color:var(--jf-text);font-variant-numeric:tabular-nums;}',
+        '.jf-comp-stat .s{font-size:11px;color:var(--jf-text3);margin-top:3px;}',
         '.jf-comp-jobs{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;}',
-        '.jf-comp-job{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:9px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);}',
-        '.jf-comp-jstat{flex:0 0 auto;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.1);color:#cfd6e4;}',
-        '.jf-comp-jstat.is-ok{background:rgba(52,206,87,.16);color:#7ee787;}',
-        '.jf-comp-jstat.is-run{background:rgba(0,164,220,.2);color:#7dd3fc;}',
-        '.jf-comp-jstat.is-wait{background:rgba(251,191,36,.15);color:#fbbf24;}',
-        '.jf-comp-jstat.is-err{background:rgba(248,113,113,.16);color:#f87171;}',
+        '.jf-comp-job{display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:10px;background:var(--jf-card);border:1px solid var(--jf-border);}',
+        '.jf-comp-jstat{flex:0 0 auto;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:var(--jf-btn-bg);color:var(--jf-text2);}',
+        '.jf-comp-jstat.is-ok{background:var(--jf-ok-bg);color:var(--jf-ok-fg);}',
+        '.jf-comp-jstat.is-run{background:var(--jf-accent-soft);color:var(--jf-accent-text);}',
+        '.jf-comp-jstat.is-wait{background:var(--jf-warn-bg);color:var(--jf-warn-fg);}',
+        '.jf-comp-jstat.is-err{background:var(--jf-err-bg);color:var(--jf-err-fg);}',
         '.jf-comp-jmain{flex:1;min-width:0;}',
-        '.jf-comp-jtitle{font-size:12.5px;font-weight:600;color:#e6eaf2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-        '.jf-comp-jsub{font-size:11px;color:rgba(230,234,242,.58);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+        '.jf-comp-jtitle{font-size:12.5px;font-weight:620;color:var(--jf-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+        '.jf-comp-jsub{font-size:11px;color:var(--jf-text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+        /* ===== 顶栏精简「每日排行」+「更多 ▾」下拉菜单（全皮肤通用，防误触） ===== */
+        '#emby-topbar{overflow:visible!important;}',
+        '.emby-topmore-wrap{position:relative;display:inline-flex;align-items:center;}',
+        '.emby-topmore-btn{display:inline-flex!important;align-items:center!important;gap:4px!important;cursor:pointer;}',
+        '.emby-topmore-chev{font-size:10px;opacity:.72;transition:transform .18s ease;}',
+        '.emby-topmore-wrap.open .emby-topmore-chev{transform:rotate(180deg);}',
+        '.emby-topmore-menu{position:absolute;left:0;top:calc(100% + 8px);min-width:154px;padding:6px;border-radius:14px;display:flex;flex-direction:column;gap:2px;background:rgba(28,28,34,.92);backdrop-filter:saturate(190%) blur(28px);-webkit-backdrop-filter:saturate(190%) blur(28px);border:.5px solid rgba(255,255,255,.15);box-shadow:0 16px 40px rgba(0,0,0,.52),inset 0 .5px 0 rgba(255,255,255,.16);opacity:0;visibility:hidden;transform:translateY(-6px) scale(.98);pointer-events:none;transition:opacity .16s ease,transform .18s cubic-bezier(.22,1,.36,1),visibility .16s;z-index:200;}',
+        '.emby-topmore-wrap.open .emby-topmore-menu{opacity:1;visibility:visible;transform:translateY(0) scale(1);pointer-events:auto;}',
+        '.emby-topmore-item{display:flex!important;align-items:center!important;gap:8px!important;padding:8px 12px!important;border-radius:9px!important;font-size:13px!important;font-weight:520!important;white-space:nowrap;text-decoration:none!important;color:rgba(245,245,247,.88)!important;background:transparent!important;border:none!important;box-shadow:none!important;}',
+        '.emby-topmore-item .material-symbols-outlined{font-size:17px!important;margin:0!important;opacity:.82;}',
+        '.emby-topmore-item:hover{background:rgba(255,255,255,.10)!important;color:#fff!important;}',
+        '.emby-topmore-item.active{background:rgba(255,255,255,.16)!important;color:#fff!important;font-weight:650!important;}',
+        'html.emby-skin.emby-light .emby-topmore-menu{background:rgba(255,255,255,.96)!important;border-color:rgba(0,0,0,.10)!important;box-shadow:0 16px 40px rgba(0,0,0,.14),0 2px 6px rgba(0,0,0,.05)!important;}',
+        'html.emby-skin.emby-light .emby-topmore-item{color:#1d1d1f!important;}',
+        'html.emby-skin.emby-light .emby-topmore-item:hover{background:rgba(0,0,0,.06)!important;color:#000!important;}',
+        'html.emby-skin.emby-light .emby-topmore-item.active{background:#1d1d1f!important;color:#ffffff!important;}',
         /* 磁力搜索面板（详情页右侧悬浮栏） */
         '.jf-magnet-panel{margin:0 0 14px;width:100%;box-sizing:border-box;display:flex;flex-direction:column;border-radius:14px;overflow:hidden;background:rgba(22,26,34,.82);border:1px solid rgba(255,255,255,.13);box-shadow:0 8px 26px rgba(0,0,0,.4);}',
         '.jf-magnet-panel.collapsed .jf-magpanel-tools,.jf-magnet-panel.collapsed .jf-magpanel-list{display:none;}',
@@ -36200,7 +36568,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
          *  3. 影院流光详情舞台 (Cinematic Ambient Stage)：高饱和大半径海报氛围染光自然融于 OLED 黑底，纯白胶囊主播放键 + UltraThinMaterial 次级圆钮；
          *  4. 全域 Vibrancy 玻璃板材：抽屉、Spotlight 搜索、设置、预告片、磁力面板统一采用 macOS Sequoia / tvOS 高透毛玻璃与微高光倒角。
          * =================================================================== */
-        'html.emby-skin.emby-style-appletv{--e-bg:#060609;--e-card:rgba(28,28,33,.72);--e-hover:rgba(44,44,52,.78);--e-text:#f5f5f7;--e-text2:rgba(235,235,245,.72);--e-text3:rgba(235,235,245,.46);--e-accent:#0a84ff;--e-accent-d:#409cff;--e-accent-l:rgba(10,132,255,.16);--e-r:14px;--e-header-h:4.5em;--atv-glass:rgba(30,30,36,.66);--atv-glass-heavy:rgba(24,24,29,.78);--atv-rim:rgba(255,255,255,.15);--atv-rim-soft:rgba(255,255,255,.08);--atv-shadow:0 24px 60px rgba(0,0,0,.65);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","PingFang SC","Hiragino Sans GB","Noto Sans SC",system-ui,sans-serif!important;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;}',
+        'html.emby-skin.emby-style-appletv{--e-bg:#060609;--e-card:rgba(28,28,33,.72);--e-hover:rgba(44,44,52,.78);--e-text:#f5f5f7;--e-text2:rgba(235,235,245,.72);--e-text3:rgba(235,235,245,.46);--e-accent:#0a84ff;--e-accent-d:#409cff;--e-accent-l:rgba(10,132,255,.16);--e-r:14px;--e-header-h:56px;--atv-glass:rgba(30,30,36,.66);--atv-glass-heavy:rgba(24,24,29,.78);--atv-rim:rgba(255,255,255,.15);--atv-rim-soft:rgba(255,255,255,.08);--atv-shadow:0 24px 60px rgba(0,0,0,.65);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","PingFang SC","Hiragino Sans GB","Noto Sans SC",system-ui,sans-serif!important;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;}',
         'html.emby-skin.emby-style-appletv body{background-color:#060609!important;background-image:radial-gradient(ellipse 90% 42% at 50% -8%,rgba(58,66,96,.18),transparent 72%)!important;background-attachment:fixed;color:#f5f5f7!important;letter-spacing:-.011em;}',
 
         /* 1. tvOS 18 悬浮分段胶囊顶栏（顶栏本体仅做羽化遮罩，不挂 backdrop-filter 以允许子胶囊穿透背景模糊） */
@@ -36216,13 +36584,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv #emby-topbar .hb:hover,html.emby-skin.emby-style-appletv #emby-settings-btn:hover{background:rgba(62,62,72,.78)!important;color:#fff!important;transform:scale(1.05);}',
         'html.emby-skin.emby-style-appletv #emby-topbar .hb .material-symbols-outlined,html.emby-skin.emby-style-appletv #emby-settings-btn .material-symbols-outlined{font-size:19px!important;}',
 
-        /* 桌面端居中常驻 tvOS 分段胶囊轨道，自动收起下方重复的第二排 .emby-home-tabs */
+        /* 桌面端左侧自然流顶栏导航（v7.470：彻底清空顶栏正中央，杜绝选择「磁力」误触「每日排行」） */
         '@media (min-width:981px){' +
-          'html.emby-skin.emby-style-appletv #emby-topbar .emby-topnav{position:absolute!important;left:50%!important;top:50%!important;transform:translate(-50%,-50%)!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;padding:4px!important;gap:2px!important;border-radius:999px!important;background:rgba(32,32,38,.68)!important;backdrop-filter:saturate(190%) blur(32px)!important;-webkit-backdrop-filter:saturate(190%) blur(32px)!important;border:.5px solid rgba(255,255,255,.14)!important;box-shadow:0 12px 34px rgba(0,0,0,.46),inset 0 .5px 0 rgba(255,255,255,.2)!important;max-width:calc(100vw - 360px);white-space:nowrap;}' +
+          'html.emby-skin.emby-style-appletv #emby-topbar .emby-topnav{position:static!important;left:auto!important;top:auto!important;transform:none!important;margin-left:14px!important;display:inline-flex!important;align-items:center!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;padding:3px!important;gap:3px!important;border-radius:999px!important;background:rgba(32,32,38,.66)!important;backdrop-filter:saturate(185%) blur(26px)!important;-webkit-backdrop-filter:saturate(185%) blur(26px)!important;border:.5px solid rgba(255,255,255,.14)!important;box-shadow:0 6px 20px rgba(0,0,0,.32),inset 0 .5px 0 rgba(255,255,255,.16)!important;white-space:nowrap;}' +
           'html.emby-skin.emby-style-appletv .emby-home-tabs{display:none!important;}' +
-          'html.emby-skin.emby-style-appletv #emby-favorites-panel.show.has-ui{padding-top:calc(var(--e-header-h) + .9em)!important;}' +
-          'html.emby-skin.emby-style-appletv #emby-gallery-panel{padding-top:calc(var(--e-header-h) + .9em)!important;}' +
-          'html.emby-skin.emby-style-appletv #emby-top250-panel{padding-top:calc(var(--e-header-h) + .9em)!important;}' +
+          'html.emby-skin.emby-style-appletv #emby-favorites-panel.show.has-ui{padding-top:calc(var(--e-header-h) + 1.1em)!important;}' +
+          'html.emby-skin.emby-style-appletv #emby-gallery-panel{padding-top:calc(var(--e-header-h) + 1.1em)!important;}' +
+          'html.emby-skin.emby-style-appletv #emby-top250-panel{padding-top:calc(var(--e-header-h) + 1.1em)!important;}' +
         '}',
         '@media (max-width:980px){' +
           'html.emby-skin.emby-style-appletv #emby-topbar{padding:0 14px!important;}' +
@@ -36273,8 +36641,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv .jf-rank-actions.is-footer .jf-rank-action.jf-rank-play.jf-lib-play-emby{background:rgba(48,209,88,.14)!important;border-color:rgba(48,209,88,.3)!important;color:#7ee787!important;}',
         'html.emby-skin.emby-style-appletv .jf-rank-actions.is-footer .jf-rank-action.jf-rank-play.jf-lib-play-jellyfin{background:rgba(139,92,246,.16)!important;border-color:rgba(167,139,250,.32)!important;color:#ddd6fe!important;}',
         'html.emby-skin.emby-style-appletv .item.jf-ltx-hit .box{outline:none!important;box-shadow:none!important;}',
-        'html.emby-skin.emby-style-appletv .item.jf-ltx-hit .box .cover{box-shadow:0 0 0 2px #0a84ff,0 16px 36px rgba(10,132,255,.28)!important;}',
-        'html.emby-skin.emby-style-appletv .jf-ltx-badge{background:rgba(10,132,255,.9)!important;backdrop-filter:blur(8px);}',
+        'html.emby-skin.emby-style-appletv .item.jf-ltx-hit .box .cover{box-shadow:0 0 0 2px #e11d48,0 16px 36px rgba(225,29,72,.24)!important;}',
+        'html.emby-skin.emby-style-appletv .jf-ltx-badge{background:linear-gradient(135deg,#ff3b6b,#d11149)!important;backdrop-filter:blur(8px);}',
 
         /* 原站分类 Tabs 与筛选工具栏：融入 Apple 分段胶囊语言（抹平外层 .tabs/.main-tabs 蓝线） */
         'html.emby-skin.emby-style-appletv .tabs,html.emby-skin.emby-style-appletv .tabs ul,html.emby-skin.emby-style-appletv .main-tabs,html.emby-skin.emby-style-appletv .main-tabs-wrap,html.emby-skin.emby-style-appletv .tabs.no-bottom{border-bottom-color:rgba(255,255,255,.08)!important;box-shadow:none!important;}',
@@ -36311,8 +36679,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv .emby-circle-btn,html.emby-skin.emby-style-appletv .jf-circle-btn{width:46px!important;height:46px!important;background:rgba(255,255,255,.1)!important;backdrop-filter:saturate(180%) blur(24px)!important;-webkit-backdrop-filter:saturate(180%) blur(24px)!important;border:.5px solid rgba(255,255,255,.18)!important;color:rgba(245,245,247,.88)!important;box-shadow:0 8px 22px rgba(0,0,0,.3),inset 0 .5px 0 rgba(255,255,255,.2)!important;}',
         'html.emby-skin.emby-style-appletv .emby-circle-btn:hover,html.emby-skin.emby-style-appletv .jf-circle-btn:hover{background:rgba(255,255,255,.2)!important;border-color:rgba(255,255,255,.32)!important;color:#fff!important;transform:scale(1.06)!important;box-shadow:0 10px 26px rgba(0,0,0,.4)!important;}',
 
-        /* 详情页吸顶分段胶囊导航 (.emby-dtabbar) 与无框片单货架 (.emby-sec) */
-        'html.emby-skin.emby-style-appletv .emby-dtabbar{width:fit-content!important;max-width:100%!important;margin:0 0 1.4em!important;padding:4px!important;gap:2px!important;border-radius:999px!important;background:rgba(30,30,36,.68)!important;backdrop-filter:saturate(190%) blur(30px)!important;-webkit-backdrop-filter:saturate(190%) blur(30px)!important;border:.5px solid rgba(255,255,255,.14)!important;box-shadow:0 12px 32px rgba(0,0,0,.42),inset 0 .5px 0 rgba(255,255,255,.18)!important;}',
+        /* 详情页吸顶分段胶囊导航 (.emby-dtabbar) 与无框片单货架 (.emby-sec) —— 加大顶部呼吸间距防误触 */
+        'html.emby-skin.emby-style-appletv .emby-detail-body{padding-top:26px!important;}',
+        'html.emby-skin.emby-style-appletv .emby-dtabbar{top:calc(var(--e-header-h,56px) + 12px)!important;width:fit-content!important;max-width:100%!important;margin:6px 0 24px!important;padding:4px!important;gap:2px!important;border-radius:999px!important;background:rgba(30,30,36,.72)!important;backdrop-filter:saturate(190%) blur(30px)!important;-webkit-backdrop-filter:saturate(190%) blur(30px)!important;border:.5px solid rgba(255,255,255,.14)!important;box-shadow:0 10px 28px rgba(0,0,0,.38),inset 0 .5px 0 rgba(255,255,255,.18)!important;}',
         'html.emby-skin.emby-style-appletv .emby-dtab{min-height:34px!important;padding:5px 16px!important;font-size:13px!important;font-weight:560!important;border-radius:999px!important;background:transparent!important;border:none!important;color:rgba(235,235,245,.68)!important;box-shadow:none!important;}',
         'html.emby-skin.emby-style-appletv .emby-dtab:hover{background:rgba(255,255,255,.08)!important;color:#fff!important;transform:none!important;}',
         'html.emby-skin.emby-style-appletv .emby-dtab.active{background:rgba(255,255,255,.95)!important;color:#09090b!important;font-weight:660!important;box-shadow:0 2px 9px rgba(0,0,0,.3)!important;}',
@@ -36320,7 +36689,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv .emby-sec > h2,html.emby-skin.emby-style-appletv .emby-native-preview > h2,html.emby-skin.emby-style-appletv .emby-preview-title-row > h2{border-left:none!important;padding-left:0!important;font-size:1.18rem!important;font-weight:700!important;letter-spacing:-.022em!important;color:#f5f5f7!important;margin-bottom:.85em!important;}',
         'html.emby-skin.emby-style-appletv .emby-native-preview .preview-images .tile-item{border-radius:12px!important;border:none!important;box-shadow:0 12px 28px rgba(0,0,0,.55),inset 0 0 0 .5px rgba(255,255,255,.15)!important;}',
         'html.emby-skin.emby-style-appletv .emby-actor-chip .ava{border:none!important;box-shadow:0 10px 24px rgba(0,0,0,.55),inset 0 0 0 1px rgba(255,255,255,.18)!important;}',
-        'html.emby-skin.emby-style-appletv .emby-dpane-native,html.emby-skin.emby-style-appletv .jf-magnet-panel,html.emby-skin.emby-style-appletv .jf-review-sec,html.emby-skin.emby-style-appletv .jf-inline-magnet,html.emby-skin.emby-style-appletv .emby-sub-block{background:rgba(24,24,29,.68)!important;backdrop-filter:saturate(185%) blur(30px)!important;-webkit-backdrop-filter:saturate(185%) blur(30px)!important;border:.5px solid rgba(255,255,255,.12)!important;border-radius:18px!important;box-shadow:0 18px 44px rgba(0,0,0,.4),inset 0 .5px 0 rgba(255,255,255,.14)!important;}',
+        'html.emby-skin.emby-style-appletv .emby-dpane-native,html.emby-skin.emby-style-appletv .jf-magnet-panel,html.emby-skin.emby-style-appletv .jf-review-sec,html.emby-skin.emby-style-appletv .jf-inline-magnet{background:rgba(24,24,29,.68)!important;backdrop-filter:saturate(185%) blur(30px)!important;-webkit-backdrop-filter:saturate(185%) blur(30px)!important;border:.5px solid rgba(255,255,255,.12)!important;border-radius:18px!important;box-shadow:0 18px 44px rgba(0,0,0,.4),inset 0 .5px 0 rgba(255,255,255,.14)!important;}',
         'html.emby-skin.emby-style-appletv .emby-anchor{background:rgba(28,28,34,.68)!important;backdrop-filter:saturate(190%) blur(28px)!important;-webkit-backdrop-filter:saturate(190%) blur(28px)!important;border:.5px solid rgba(255,255,255,.14)!important;border-radius:16px!important;box-shadow:0 12px 32px rgba(0,0,0,.48)!important;}',
         'html.emby-skin.emby-style-appletv .emby-anchor.is-collapsed{border-radius:12px 0 0 12px!important;}',
         'html.emby-skin.emby-style-appletv .emby-anchor-title{color:rgba(235,235,245,.66)!important;border-bottom-color:rgba(255,255,255,.1)!important;}',
@@ -36335,7 +36704,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv #emby-drawer .drawer-subnav{background:transparent!important;}',
         'html.emby-skin.emby-style-appletv #emby-drawer .nav a.sel,html.emby-skin.emby-style-appletv #emby-drawer .drawer-sub-link.sel{background:rgba(255,255,255,.14)!important;color:#fff!important;font-weight:650!important;}',
         'html.emby-skin.emby-style-appletv #emby-search-modal{background:rgba(0,0,0,.46)!important;backdrop-filter:blur(16px)!important;-webkit-backdrop-filter:blur(16px)!important;}',
-        'html.emby-skin.emby-style-appletv #emby-search-modal .search-panel,html.emby-skin.emby-style-appletv #emby-search-modal .search-bar-wrap,html.emby-skin.emby-style-appletv .jhs-settings-dialog,html.emby-skin.emby-style-appletv .jhs-qs-popover,html.emby-skin.emby-style-appletv .efav-modal,html.emby-skin.emby-style-appletv .efav-scope-menu,html.emby-skin.emby-style-appletv .efav-lists-menu,html.emby-skin.emby-style-appletv .jf-set-dialog,html.emby-skin.emby-style-appletv .emby-play-menu,html.emby-skin.emby-style-appletv .emby-compact-bar,html.emby-skin.emby-style-appletv .emby-note-tip,html.emby-skin.emby-style-appletv #emby-df-preview .emby-df-preview-inner{background:rgba(28,28,34,.78)!important;backdrop-filter:saturate(195%) blur(40px)!important;-webkit-backdrop-filter:saturate(195%) blur(40px)!important;border:.5px solid rgba(255,255,255,.16)!important;border-radius:20px!important;box-shadow:0 32px 80px rgba(0,0,0,.68),inset 0 .5px 0 rgba(255,255,255,.2)!important;}',
+        'html.emby-skin.emby-style-appletv #emby-search-modal .search-panel,html.emby-skin.emby-style-appletv #emby-search-modal .search-bar-wrap,html.emby-skin.emby-style-appletv .jhs-settings-dialog,html.emby-skin.emby-style-appletv .jhs-qs-popover,html.emby-skin.emby-style-appletv .efav-modal,html.emby-skin.emby-style-appletv .efav-scope-menu,html.emby-skin.emby-style-appletv .efav-lists-menu,html.emby-skin.emby-style-appletv .emby-play-menu,html.emby-skin.emby-style-appletv .emby-compact-bar,html.emby-skin.emby-style-appletv .emby-note-tip,html.emby-skin.emby-style-appletv #emby-df-preview .emby-df-preview-inner{background:rgba(28,28,34,.78)!important;backdrop-filter:saturate(195%) blur(40px)!important;-webkit-backdrop-filter:saturate(195%) blur(40px)!important;border:.5px solid rgba(255,255,255,.16)!important;border-radius:20px!important;box-shadow:0 32px 80px rgba(0,0,0,.68),inset 0 .5px 0 rgba(255,255,255,.2)!important;}',
         'html.emby-skin.emby-style-appletv .jhs-sidebar{background:rgba(0,0,0,.22)!important;border-right:.5px solid rgba(255,255,255,.1)!important;padding:18px 8px!important;}',
         'html.emby-skin.emby-style-appletv .jhs-side-title{padding:2px 12px 12px!important;color:#f5f5f7!important;font-weight:700!important;letter-spacing:-.01em!important;}',
         'html.emby-skin.emby-style-appletv .jhs-side-item{margin:2px 0!important;padding:9px 12px!important;border-left:none!important;border-radius:10px!important;color:rgba(235,235,245,.68)!important;font-weight:520!important;}',
@@ -36370,6 +36739,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv.emby-light .emby-home-tab,html.emby-skin.emby-style-appletv.emby-light #emby-topbar .emby-topnav .emby-home-tab{color:#6e6e73!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-home-tab:not(.active):hover,html.emby-skin.emby-style-appletv.emby-light #emby-topbar .emby-topnav .emby-home-tab:not(.active):hover{background:rgba(0,0,0,.05)!important;color:#1d1d1f!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-home-tab:not(.active):hover .material-symbols-outlined,html.emby-skin.emby-style-appletv.emby-light #emby-topbar .emby-topnav .emby-home-tab:not(.active):hover .material-symbols-outlined{color:#1d1d1f!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .emby-topmore-menu .emby-topmore-item:not(.active){color:#1d1d1f!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .emby-topmore-menu .emby-topmore-item:not(.active):hover{background:rgba(0,0,0,.06)!important;color:#000!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .emby-topmore-menu .emby-topmore-item.active{background:#1d1d1f!important;color:#ffffff!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .emby-topmore-menu .emby-topmore-item.active .material-symbols-outlined{color:#ffffff!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-home-tab.active,html.emby-skin.emby-style-appletv.emby-light #emby-topbar .emby-topnav .emby-home-tab.active,html.emby-skin.emby-style-appletv.emby-light .emby-home-tab[data-tab="favorites"].active,html.emby-skin.emby-style-appletv.emby-light .emby-home-tab[data-tab="top250"].active{background:#1d1d1f!important;color:#ffffff!important;box-shadow:0 3px 10px rgba(0,0,0,.16)!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-home-tab.active .material-symbols-outlined,html.emby-skin.emby-style-appletv.emby-light #emby-topbar .emby-topnav .emby-home-tab.active .material-symbols-outlined,html.emby-skin.emby-style-appletv.emby-light .emby-home-tab[data-tab="favorites"].active .material-symbols-outlined,html.emby-skin.emby-style-appletv.emby-light .emby-home-tab[data-tab="top250"].active .material-symbols-outlined{color:#ffffff!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .movie-list:not(.emby-dynamic-focus) .item .box .cover,html.emby-skin.emby-style-appletv.emby-light .emby-row .item .box .cover{background:#e8e8ed!important;box-shadow:0 12px 28px -6px rgba(0,0,0,.16),0 2px 6px rgba(0,0,0,.08)!important;}',
@@ -36399,8 +36772,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv.emby-light .emby-dtab{color:#6e6e73!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-dtab:hover{background:rgba(0,0,0,.05)!important;color:#1d1d1f!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-dtab.active{background:#1d1d1f!important;color:#ffffff!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light .emby-dpane-native,html.emby-skin.emby-style-appletv.emby-light .jf-magnet-panel,html.emby-skin.emby-style-appletv.emby-light .jf-review-sec,html.emby-skin.emby-style-appletv.emby-light .jf-inline-magnet,html.emby-skin.emby-style-appletv.emby-light .emby-sub-block{background:rgba(255,255,255,.78)!important;border:.5px solid rgba(0,0,0,.08)!important;box-shadow:0 12px 34px rgba(0,0,0,.06)!important;}',
-        'html.emby-skin.emby-style-appletv.emby-light #emby-drawer,html.emby-skin.emby-style-appletv.emby-light #emby-search-modal .search-panel,html.emby-skin.emby-style-appletv.emby-light #emby-search-modal .search-bar-wrap,html.emby-skin.emby-style-appletv.emby-light .jhs-settings-dialog,html.emby-skin.emby-style-appletv.emby-light .jhs-qs-popover,html.emby-skin.emby-style-appletv.emby-light .efav-modal,html.emby-skin.emby-style-appletv.emby-light .jf-set-dialog,html.emby-skin.emby-style-appletv.emby-light .emby-play-menu,html.emby-skin.emby-style-appletv.emby-light .emby-compact-bar,html.emby-skin.emby-style-appletv.emby-light .emby-anchor{background:rgba(255,255,255,.84)!important;border-color:rgba(0,0,0,.09)!important;box-shadow:0 24px 64px rgba(0,0,0,.14),inset 0 .5px 0 #fff!important;color:#1d1d1f!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .emby-dpane-native,html.emby-skin.emby-style-appletv.emby-light .jf-magnet-panel,html.emby-skin.emby-style-appletv.emby-light .jf-review-sec,html.emby-skin.emby-style-appletv.emby-light .jf-inline-magnet{background:rgba(255,255,255,.88)!important;border:.5px solid rgba(0,0,0,.09)!important;box-shadow:0 8px 26px rgba(0,0,0,.05)!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light #emby-drawer,html.emby-skin.emby-style-appletv.emby-light #emby-search-modal .search-panel,html.emby-skin.emby-style-appletv.emby-light #emby-search-modal .search-bar-wrap,html.emby-skin.emby-style-appletv.emby-light .jhs-settings-dialog,html.emby-skin.emby-style-appletv.emby-light .jhs-qs-popover,html.emby-skin.emby-style-appletv.emby-light .efav-modal,html.emby-skin.emby-style-appletv.emby-light .emby-play-menu,html.emby-skin.emby-style-appletv.emby-light .emby-compact-bar,html.emby-skin.emby-style-appletv.emby-light .emby-anchor{background:rgba(255,255,255,.90)!important;border-color:rgba(0,0,0,.09)!important;box-shadow:0 24px 64px rgba(0,0,0,.14),inset 0 .5px 0 #fff!important;color:#1d1d1f!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-anchor-title{color:#515154!important;border-bottom-color:rgba(0,0,0,.08)!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-anchor-title:hover{color:#1d1d1f!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .emby-anchor a{color:#6e6e73!important;}',
@@ -36417,6 +36790,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         'html.emby-skin.emby-style-appletv.emby-light .jhs-btn-secondary{background:rgba(0,0,0,.06)!important;border-color:rgba(0,0,0,.1)!important;color:#1d1d1f!important;}',
         'html.emby-skin.emby-style-appletv.emby-light #emby-favorites-panel.show.has-ui,html.emby-skin.emby-style-appletv.emby-light #emby-gallery-panel,html.emby-skin.emby-style-appletv.emby-light #emby-top250-panel{background-color:#f5f5f7!important;}',
         'html.emby-skin.emby-style-appletv.emby-light #emby-search-modal .search-bar-wrap,html.emby-skin.emby-style-appletv.emby-light .jhs-input-text,html.emby-skin.emby-style-appletv.emby-light .jhs-settings-dialog input,html.emby-skin.emby-style-appletv.emby-light .jhs-settings-dialog select,html.emby-skin.emby-style-appletv.emby-light .efav-btn,html.emby-skin.emby-style-appletv.emby-light .efav-toolbar select,html.emby-skin.emby-style-appletv.emby-light .efav-toolbar input[type=text]{background:rgba(0,0,0,.045)!important;color:#1d1d1f!important;border-color:rgba(0,0,0,.09)!important;}',
+        'html.emby-skin.emby-style-appletv .emby-topmore-menu .emby-topmore-item{border-radius:9px!important;padding:8px 12px!important;justify-content:flex-start!important;width:100%!important;box-sizing:border-box!important;}',
+        'html.emby-skin.emby-style-appletv.emby-light .jf-set-tab.active{background:#1d1d1f!important;border-color:#1d1d1f!important;color:#ffffff!important;box-shadow:0 2px 8px rgba(0,0,0,.18)!important;}',
         'html.emby-skin.emby-style-appletv.emby-light .efav-btn.accent,html.emby-skin.emby-style-appletv.emby-light .top250-pill.active,html.emby-skin.emby-style-appletv.emby-light .top250-subnav-btn.active{background:#1d1d1f!important;border-color:#1d1d1f!important;color:#fff!important;}',
         'html.emby-skin.emby-style-appletv.emby-light #emby-drawer .nav a,html.emby-skin.emby-style-appletv.emby-light #emby-drawer .drawer-group-header,html.emby-skin.emby-style-appletv.emby-light #emby-drawer .drawer-sub-link,html.emby-skin.emby-style-appletv.emby-light #emby-drawer .acct-item,html.emby-skin.emby-style-appletv.emby-light #emby-drawer .acct-user{color:#515154!important;}',
         'html.emby-skin.emby-style-appletv.emby-light #emby-drawer .nav a:hover,html.emby-skin.emby-style-appletv.emby-light #emby-drawer .drawer-group-header:hover{background:rgba(0,0,0,.05)!important;color:#1d1d1f!important;}',
