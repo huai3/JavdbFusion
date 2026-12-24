@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.480-appletv-pro
+// @version      7.481-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -210,7 +210,7 @@
     ensureImageNoReferrer();
     try { setupImgFallbackDelegation(); } catch (e) {}
   }
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.480-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.481-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -14170,6 +14170,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     }
 
     function ensureLoaded() {
+      if (IS_LTXLIB_SITE) return Promise.resolve(null);
       if (indexMap) return Promise.resolve(indexMap);
       return fetchIndex().catch(function () { return null; });
     }
@@ -14216,8 +14217,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       return fallbackOfficialUrl || '';
     }
 
-    // 页面启动后预热加载
+    // 页面启动后预热加载（ltxlib.dpdns.org 独立资源站无需头像索引，避免白下 4.6MB Filetree.json）
     setTimeout(function () {
+      if (IS_LTXLIB_SITE) return;
       if (isPluginEnabled('gfriendsAvatar')) {
         ensureLoaded();
       }
@@ -31957,7 +31959,23 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       // 关键行为（按用户诉求）：
       // ① 打开播放器只解析/预热片源，默认暂停，绝不自动出声；
       // ② 解析不绑定弹窗生命周期 —— 关闭弹窗不 abort，后台继续解析并写缓存，下次打开秒开；
-      // ③ 所有线路平铺成可点的「线路」条，后台探测结果直接标在每条线路上。
+      // ③ 所有线路平铺成可点的「线路」条，后台探测结果直接标在每条线路上；
+      // ④ ltxlib.dpdns.org 的 HTTP 响应头含 CSP default-src 'none'，页内 <video> 必被拦截，改走伴侣小窗/IINA/新标签模式。
+      const isCspMode = IS_LTXLIB_SITE === true;
+      const isLtxAutoIinaEnabled = function () {
+        try { return GM_getValue('jf_ltxlib_auto_iina', false) === true; } catch (e) { return false; }
+      };
+      const buildCompanionPlayerUrl = function (streamUrl, codeStr) {
+        const raw = String(streamUrl || '').trim();
+        if (!raw) return '';
+        let pu = raw.replace(/\/media\/stream(?=\/|\?|#|$)/, '/player');
+        if (codeStr && !/[?&]code=/.test(pu)) {
+          pu += (pu.indexOf('?') >= 0 ? '&' : '?') + 'code=' + encodeURIComponent(codeStr);
+        }
+        return pu;
+      };
+      const initPlLabel = CompanionClient.conf().player === 'mpv' ? 'mpv' : 'IINA';
+
       const overlay = document.createElement('div');
       overlay.className = 'jf-trailer-overlay';
       overlay.innerHTML =
@@ -31967,7 +31985,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
               escapeHtml(code) + ' · 预告片</div>' +
             '<div class="jf-trailer-tools">' +
               '<span class="jf-trailer-src" id="jfTrailerSrc">解析中…</span>' +
-              '<button class="jf-trailer-ext" id="jfTrailerExt" type="button" title="调用本地播放器硬解播放">' + (CompanionClient.conf().player === 'mpv' ? '▶ mpv' : '▶ IINA') + '</button>' +
+              '<button class="jf-trailer-ext" id="jfTrailerExt" type="button" title="调用本地播放器硬解播放">' + ('▶ ' + initPlLabel) + '</button>' +
               '<button class="jf-trailer-pip" id="jfTrailerPip" type="button" title="画中画" aria-label="画中画"><span class="material-symbols-outlined">picture_in_picture_alt</span></button>' +
               '<button class="jf-trailer-close" id="jfTrailerClose" title="关闭" aria-label="关闭">×</button>' +
             '</div>' +
@@ -31979,11 +31997,27 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             '<button type="button" class="jf-trailer-playbtn" id="jfTrailerPlayBtn" aria-label="播放">' +
               '<span class="material-symbols-outlined">play_arrow</span><span>播放</span>' +
             '</button>' +
+            (isCspMode
+              ? '<div class="jf-trailer-csp" id="jfTrailerCsp" hidden>' +
+                  '<div class="jf-trailer-csp-badge" id="jfTrailerCspBadge">正在检测伴侣服务…</div>' +
+                  '<div class="jf-trailer-csp-desc">ltxlib.dpdns.org 安全策略（CSP default-src &#39;none&#39;）禁止页内直接播视频，已通过融合引擎解析到以下片源：</div>' +
+                  '<div class="jf-trailer-csp-meta" id="jfTrailerCspMeta">正在选择最佳线路…</div>' +
+                  '<div class="jf-trailer-csp-actions">' +
+                    '<button type="button" class="jf-trailer-csp-btn is-primary" id="jfTrailerCspWin">🗗 影院小窗秒拖播放</button>' +
+                    '<button type="button" class="jf-trailer-csp-btn is-secondary" id="jfTrailerCspExt">▶ ' + initPlLabel + ' 硬解播放</button>' +
+                    '<button type="button" class="jf-trailer-csp-btn is-ghost" id="jfTrailerCspTab">↗ 新标签直播原链</button>' +
+                  '</div>' +
+                  '<label class="jf-trailer-csp-auto">' +
+                    '<input type="checkbox" id="jfTrailerLtxAutoIina"' + (isLtxAutoIinaEnabled() ? ' checked' : '') + '>' +
+                    '<span>在 ltxlib 点预告片时，解析到片源后自动用 ' + initPlLabel + ' 播放</span>' +
+                  '</label>' +
+                '</div>'
+              : '') +
             '<div class="jf-trailer-loading" id="jfTrailerLoading"><div class="jf-spinner"></div><div>正在后台解析片源…</div></div>' +
           '</div>' +
           '<div class="jf-trailer-foot">' +
-            '<span class="jf-trailer-foot-hint" id="jfTrailerHint">默认不自动播放；解析在后台进行，关闭弹窗不会中断。</span>' +
-            '<label class="jf-trailer-auto"><input type="checkbox" id="jfTrailerAuto"' + (TrConf.autoplay ? ' checked' : '') + '> 自动播放</label>' +
+            '<span class="jf-trailer-foot-hint" id="jfTrailerHint">' + (isCspMode ? 'CSP 友好模式：已跳过页内 <video> 加载，推荐伴侣小窗或本地播放器。' : '默认不自动播放；解析在后台进行，关闭弹窗不会中断。') + '</span>' +
+            '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerAuto"' + (TrConf.autoplay ? ' checked' : '') + '> 自动播放</label>' +
           '</div>' +
         '</div>';
       document.body.appendChild(overlay);
@@ -31992,6 +32026,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       let closed = false;
       let started = false;
       let sourceLoaded = false;
+      let cspSelected = false;
+      let autoIinaTriggered = false;
       let userInteracted = false;
       let resumeTime = 0;
       let bypassRefreshTried = false;
@@ -32023,9 +32059,24 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const pipBtn = overlay.querySelector('#jfTrailerPip');
       const extBtn = overlay.querySelector('#jfTrailerExt');
       const autoBox = overlay.querySelector('#jfTrailerAuto');
-      video.poster = trailerPosterUrl();
-      video.volume = TrConf.volume;
-      video.muted = false;
+      const cspPanel = overlay.querySelector('#jfTrailerCsp');
+      const cspBadge = overlay.querySelector('#jfTrailerCspBadge');
+      const cspMeta = overlay.querySelector('#jfTrailerCspMeta');
+      const cspWinBtn = overlay.querySelector('#jfTrailerCspWin');
+      const cspExtBtn = overlay.querySelector('#jfTrailerCspExt');
+      const cspTabBtn = overlay.querySelector('#jfTrailerCspTab');
+      const cspAutoIinaBox = overlay.querySelector('#jfTrailerLtxAutoIina');
+      if (isCspMode) {
+        video.hidden = true;
+        video.style.display = 'none';
+        playBtn.hidden = true;
+        playBtn.style.display = 'none';
+        pipBtn.hidden = true;
+      } else {
+        video.poster = trailerPosterUrl();
+        video.volume = TrConf.volume;
+        video.muted = false;
+      }
 
       const setBuffering = function (on, text) {
         if (!bufferingEl) return;
@@ -32052,14 +32103,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         clearUnverifiedTimer();
         abortProbes();
         if (unsubClaim) { try { unsubClaim(); } catch (e) {} unsubClaim = null; }
-        teardownVideoElement(video);
+        if (!isCspMode) teardownVideoElement(video);
         overlay.remove();
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('visibilitychange', onVisibility, true);
         if (activeTrailerSession && activeTrailerSession.overlay === overlay) activeTrailerSession = null;
       };
       const suspendForBackground = function (msg) {
-        if (closed) return;
+        if (closed || isCspMode) return;
         clearStallTimer();
         clearUnverifiedTimer();
         abortProbes();
@@ -32074,12 +32125,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         hintEl.textContent = msg || ('已暂停并释放连接；点击播放可从 ' + Math.round(resumeTime) + 's 恢复。');
       };
       unsubClaim = MediaTabCoordinator.onClaim(function () {
-        if (closed) return;
+        if (closed || isCspMode) return;
         const curT = Math.round((isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
         suspendForBackground('已在其他标签页播放，点击可从 ' + curT + 's 恢复。');
       });
       const onKey = function (e) {
         if (e.key === 'Escape') { e.stopPropagation(); close(); return; }
+        if (isCspMode) return;
         if (e.key === ' ' || e.key === 'Spacebar') {
           const t = e.target;
           if ((sourceLoaded && t === video) || (t && /^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(t.tagName || ''))) return;
@@ -32091,7 +32143,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (closed) return;
         if (document.hidden) {
           abortProbes();
-          if (document.pictureInPictureElement !== video && (video.getAttribute('src') || !video.paused)) {
+          if (!isCspMode && document.pictureInPictureElement !== video && (video.getAttribute('src') || !video.paused)) {
             const curT = Math.round((isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
             suspendForBackground('已在后台释放连接；切回后点击播放可从 ' + curT + 's 恢复。');
           }
@@ -32104,59 +32156,230 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       overlay.addEventListener('click', function (e) { if (e.target === overlay) close(); });
       overlay.querySelector('#jfTrailerClose').addEventListener('click', close);
 
+      const isHlsUrl = function (u) { return /\.m3u8(\?|#|$)/i.test(u || ''); };
+      const renderCspPanel = function () {
+        if (!isCspMode || !cspPanel) return;
+        const s = sources[idx];
+        if (!s || !s.url) {
+          cspPanel.hidden = true;
+          return;
+        }
+        loading.style.display = 'none';
+        video.style.display = 'none';
+        playBtn.hidden = true;
+        cspPanel.hidden = false;
+
+        const c = CompanionClient.conf();
+        const plLabel = c.player === 'mpv' ? 'mpv' : 'IINA';
+        const compActive = CompanionClient.isActive();
+        const compConfigured = CompanionClient.isConfigured();
+        const isPubMp4 = /^https?:\/\//i.test(s.url) && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
+        const routeTag = s.source === 'dmm' ? (s.hlsUnsupported ? 'HLS' : 'DMM') : s.source === 'official' ? '官方' : s.source === 'direct' ? '直链' : s.source === 'javspyl' ? 'javspyl' : '片源';
+
+        if (cspBadge) {
+          cspBadge.classList.toggle('is-online', compActive);
+          cspBadge.classList.toggle('is-offline', !compActive);
+          if (compActive) {
+            cspBadge.textContent = s._companionPlayerUrl
+              ? '● 伴侣在线 · 本地秒拖缓存已就绪'
+              : (s._cspRegistering ? '● 伴侣在线 · 正在预注册本地缓存…' : '● 伴侣在线 · 支持小窗与 ' + plLabel + ' 硬解');
+          } else if (compConfigured) {
+            cspBadge.textContent = '○ 伴侣服务离线 · 可用新标签直播原链';
+          } else {
+            cspBadge.textContent = '○ 未启用伴侣服务 · 可用新标签直播原链';
+          }
+        }
+        if (cspMeta) {
+          const parts = [
+            '当前线路：' + (s.label || ('线路 ' + (idx + 1))) + '（' + routeTag + '）',
+            s.unverified ? '未验证候选' : '已验证片源'
+          ];
+          if (s._companionPlayerUrl) parts.push('⚡ 本地缓存流已挂载');
+          else if (s._cspRegistering) parts.push('正在注册本地缓存流…');
+          else if (s._cspRegisterError) parts.push('缓存注册失败（可重试或直连）');
+          else if (compActive && isPubMp4 && c.videoProxy) parts.push('即将挂载本地缓存流');
+          cspMeta.textContent = parts.join(' · ');
+        }
+        if (cspWinBtn) {
+          cspWinBtn.classList.toggle('is-offline', !compActive);
+          cspWinBtn.title = compActive
+            ? '在独立命名的影院小窗中播本地 2MB 分片预读缓存流（连点多部自动切集）'
+            : '请先开启本机伴侣服务（127.0.0.1:18755）并填入 Token';
+        }
+        if (cspExtBtn) {
+          cspExtBtn.textContent = '▶ ' + plLabel + ' 硬解播放';
+          cspExtBtn.classList.toggle('is-offline', !compActive);
+          cspExtBtn.title = compActive
+            ? ('拉起本机 ' + plLabel + ' 播放' + (s._companionStreamUrl ? '本地缓存流' : '片源'))
+            : '请先开启本机伴侣服务（127.0.0.1:18755）并填入 Token';
+        }
+      };
+
+      const launchExternalPlayer = async function (s, isAuto, triggerBtn) {
+        const c = CompanionClient.conf();
+        const plLabel = c.player === 'mpv' ? 'mpv' : 'IINA';
+        if (!CompanionClient.isConfigured()) {
+          if (!isAuto) ftoast('请先在「融合扩展设置 → 伴侣服务」开启服务并填入 Token');
+          return false;
+        }
+        if (isAuto && !CompanionClient.isActive()) return false;
+        if (!s || !s.url) {
+          if (!isAuto) ftoast('当前没有可播放的片源');
+          return false;
+        }
+        const oldTxt = triggerBtn ? triggerBtn.textContent : '';
+        if (triggerBtn) {
+          triggerBtn.disabled = true;
+          triggerBtn.textContent = '拉起中…';
+        }
+        try {
+          let playUrl = s._companionStreamUrl || '';
+          const isPubMp4 = /^https?:\/\//i.test(s.url) && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
+          if (!playUrl && isPubMp4 && c.videoProxy && CompanionClient.isActive()) {
+            const reg = await CompanionClient.registerMedia({
+              url: s.url,
+              referer: CompanionClient.guessReferer(s.url),
+              code: code
+            }, 2000);
+            if (reg && reg.ok && reg.streamUrl) {
+              s._companionStreamUrl = reg.streamUrl;
+              s._companionPlayerUrl = reg.playerUrl || buildCompanionPlayerUrl(reg.streamUrl, code);
+              playUrl = reg.streamUrl;
+              if (!closed && sources[idx] === s) renderCspPanel();
+            }
+          }
+          if (!playUrl) playUrl = s.url;
+          const res = await CompanionClient.openPlayer({
+            url: playUrl,
+            player: c.player,
+            referer: CompanionClient.guessReferer(s.url),
+            title: code
+          });
+          if (res && res.ok) {
+            if (!isCspMode) {
+              try { if (!video.paused) video.pause(); } catch (e) {}
+            }
+            ftoast('🎬 已拉起 ' + plLabel + ' 播放' + (playUrl !== s.url ? '（本地缓存流）' : ''));
+            if (isCspMode) hintEl.textContent = '已拉起 ' + plLabel + ' 播放 ' + code + (playUrl !== s.url ? '（本地缓存流）' : '');
+            return true;
+          }
+          if (!isAuto) ftoast('❌ 拉起 ' + plLabel + ' 失败：' + ((res && res.error) || '伴侣未响应'));
+          return false;
+        } catch (e) {
+          if (!isAuto) ftoast('❌ 拉起 ' + plLabel + ' 异常');
+          return false;
+        } finally {
+          if (triggerBtn && triggerBtn.isConnected) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = oldTxt;
+          }
+        }
+      };
+
+      const openCompanionWindow = function () {
+        const s = sources[idx];
+        if (!s || !s.url) {
+          ftoast('当前没有可播放的片源');
+          return;
+        }
+        const c = CompanionClient.conf();
+        if (!CompanionClient.isConfigured()) {
+          ftoast('请先在「融合扩展设置 → 伴侣服务」开启伴侣服务并填入 Token');
+          return;
+        }
+        if (!CompanionClient.isActive()) {
+          ftoast('伴侣服务当前离线或冷却中，请先启动本机伴侣（127.0.0.1:18755）');
+          return;
+        }
+        const pUrl = s._companionPlayerUrl || buildCompanionPlayerUrl(s._companionStreamUrl, code);
+        if (pUrl) {
+          const win = window.open(pUrl, 'jf_companion_player', 'width=980,height=600,noopener=no');
+          if (!win) {
+            ftoast('浏览器拦截了小窗，请允许弹窗后重试');
+          } else {
+            hintEl.textContent = '已在影院小窗打开 ' + code + '（复用同一小窗秒切）';
+          }
+          return;
+        }
+        const isPubMp4 = /^https?:\/\//i.test(s.url) && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
+        if (!isPubMp4) {
+          ftoast('当前线路为 HLS 或本地地址，请改用「' + (c.player === 'mpv' ? 'mpv' : 'IINA') + ' 硬解播放」或「新标签直播原链」');
+          return;
+        }
+        if (!c.videoProxy) {
+          ftoast('请先在「融合扩展设置 → 伴侣服务」开启视频代理缓存');
+          return;
+        }
+        if (s._cspRegistering) {
+          ftoast('正在注册本地秒拖缓存，请 1 秒后再点一次');
+          return;
+        }
+        s._cspRegistering = true;
+        s._cspRegisterError = '';
+        renderCspPanel();
+        CompanionClient.registerMedia({
+          url: s.url,
+          referer: CompanionClient.guessReferer(s.url),
+          code: code
+        }, 2500).then(function (reg) {
+          s._cspRegistering = false;
+          if (reg && reg.ok && (reg.playerUrl || reg.streamUrl)) {
+            if (reg.streamUrl) s._companionStreamUrl = reg.streamUrl;
+            s._companionPlayerUrl = reg.playerUrl || buildCompanionPlayerUrl(reg.streamUrl, code);
+            if (!closed && sources[idx] === s) renderCspPanel();
+            const win = window.open(s._companionPlayerUrl, 'jf_companion_player', 'width=980,height=600,noopener=no');
+            if (!win) ftoast('本地缓存流已就绪，请再点一次「影院小窗秒拖播放」');
+            else hintEl.textContent = '已在影院小窗打开 ' + code + '（复用同一小窗秒切）';
+          } else {
+            s._cspRegisterError = (reg && reg.error) || 'register_failed';
+            if (!closed && sources[idx] === s) renderCspPanel();
+            ftoast('注册伴侣缓存流失败：' + s._cspRegisterError);
+          }
+        }).catch(function () {
+          s._cspRegistering = false;
+          s._cspRegisterError = 'register_failed';
+          if (!closed && sources[idx] === s) renderCspPanel();
+          ftoast('注册伴侣缓存流异常');
+        });
+      };
+
+      const maybeAutoLaunchIina = function (s) {
+        if (!isCspMode || closed || autoIinaTriggered) return;
+        if (!isLtxAutoIinaEnabled()) return;
+        if (!s || !s.url || s.unverified || s._dead) return;
+        if (!CompanionClient.isActive()) return;
+        if (s._cspRegistering) return;
+        autoIinaTriggered = true;
+        launchExternalPlayer(s, true, null);
+      };
+
       video.addEventListener('volumechange', function () { TrConf.volume = video.volume; });
       if (extBtn) {
-        extBtn.addEventListener('click', async function () {
-          const c = CompanionClient.conf();
-          const plLabel = c.player === 'mpv' ? 'mpv' : 'IINA';
-          if (!CompanionClient.isConfigured()) {
-            ftoast('请先在「融合扩展设置 → 伴侣服务」开启服务并填入 Token');
-            return;
-          }
-          const s = sources[idx];
-          if (!s || !s.url) {
-            ftoast('当前没有可播放的片源');
-            return;
-          }
-          const oldTxt = extBtn.textContent;
-          extBtn.disabled = true;
-          extBtn.textContent = '拉起中…';
-          try {
-            let playUrl = s._companionStreamUrl || '';
-            const isPubMp4 = /^https?:\/\//i.test(s.url) && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
-            if (!playUrl && isPubMp4 && c.videoProxy && CompanionClient.isActive()) {
-              const reg = await CompanionClient.registerMedia({
-                url: s.url,
-                referer: CompanionClient.guessReferer(s.url),
-                code: code
-              }, 2000);
-              if (reg && reg.ok && reg.streamUrl) {
-                s._companionStreamUrl = reg.streamUrl;
-                playUrl = reg.streamUrl;
-              }
-            }
-            if (!playUrl) playUrl = s.url;
-            const res = await CompanionClient.openPlayer({
-              url: playUrl,
-              player: c.player,
-              referer: CompanionClient.guessReferer(s.url),
-              title: code
-            });
-            if (res && res.ok) {
-              try { if (!video.paused) video.pause(); } catch (e) {}
-              ftoast('🎬 已拉起 ' + plLabel + ' 播放' + (playUrl !== s.url ? '（本地缓存流）' : ''));
-            } else {
-              ftoast('❌ 拉起 ' + plLabel + ' 失败：' + ((res && res.error) || '伴侣未响应'));
-            }
-          } catch (e) {
-            ftoast('❌ 拉起 ' + plLabel + ' 异常');
-          } finally {
-            if (extBtn.isConnected) {
-              extBtn.disabled = false;
-              extBtn.textContent = oldTxt;
-            }
-          }
+        extBtn.addEventListener('click', function () {
+          launchExternalPlayer(sources[idx], false, extBtn);
         });
+      }
+      if (isCspMode) {
+        if (cspWinBtn) cspWinBtn.addEventListener('click', openCompanionWindow);
+        if (cspExtBtn) cspExtBtn.addEventListener('click', function () { launchExternalPlayer(sources[idx], false, cspExtBtn); });
+        if (cspTabBtn) {
+          cspTabBtn.addEventListener('click', function () {
+            const s = sources[idx];
+            if (!s || !s.url) { ftoast('当前没有可播放的片源'); return; }
+            window.open(s.url, '_blank', 'noopener,noreferrer');
+            hintEl.textContent = '已在新标签打开原始片源（独立域不受 ltxlib CSP 限制）';
+          });
+        }
+        if (cspAutoIinaBox) {
+          cspAutoIinaBox.addEventListener('change', function () {
+            const on = !!cspAutoIinaBox.checked;
+            try { GM_setValue('jf_ltxlib_auto_iina', on); } catch (e) {}
+            const plLabel = CompanionClient.conf().player === 'mpv' ? 'mpv' : 'IINA';
+            hintEl.textContent = on
+              ? ('已开启：在 ltxlib 解析到已验证片源后自动用 ' + plLabel + ' 播放')
+              : ('已关闭自动用 ' + plLabel + ' 播放');
+          });
+        }
       }
       if (!document.pictureInPictureEnabled || typeof video.requestPictureInPicture !== 'function') pipBtn.hidden = true;
       pipBtn.addEventListener('click', async function () {
@@ -32179,7 +32402,6 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const sortSourcesByQuality = function (list) {
         return list.slice().sort(function (a, b) { return sourceScore(b) - sourceScore(a); });
       };
-      const isHlsUrl = function (u) { return /\.m3u8(\?|#|$)/i.test(u || ''); };
       const rememberQuality = function (label) { try { GM_setValue('jf_tr_quality', label || ''); } catch (e) {} };
       const firstAlive = function (pred) {
         for (let i = 0; i < sources.length; i++) {
@@ -32257,7 +32479,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       };
 
       const playCurrent = function () {
-        if (closed) return;
+        if (closed || isCspMode) return;
         if (!sourceLoaded && sources[idx]) {
           selectSource(idx, { play: true, seekTo: resumeTime > 0 ? resumeTime : 0 });
           return;
@@ -32333,14 +32555,63 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (!s || closed) return;
         clearStallTimer();
         clearUnverifiedTimer();
-        const prevTime = (typeof opts.seekTo === 'number')
-          ? opts.seekTo
-          : ((started && isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
         idx = i;
         if (opts.manual || opts.resetFail) {
           s._dead = false;
           if (opts.manual) failCount = 0;
         }
+        if (isCspMode) {
+          cspSelected = true;
+          if (opts.manual) rememberQuality(s.label);
+          renderRoutes();
+          const c = CompanionClient.conf();
+          const canRegister = !opts.skipProxy &&
+            CompanionClient.isActive() && c.videoProxy &&
+            /^https?:\/\//i.test(s.url || '') && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
+          if (canRegister && !s._companionStreamUrl && !s._cspRegistering) {
+            s._cspRegistering = true;
+            s._cspRegisterError = '';
+            renderCspPanel();
+            hintEl.textContent = '已选中 ' + (s.label || ('线路 ' + (i + 1))) + '，后台预注册本地秒拖缓存…';
+            CompanionClient.registerMedia({
+              url: s.url,
+              referer: CompanionClient.guessReferer(s.url),
+              code: code
+            }, 2500).then(function (reg) {
+              s._cspRegistering = false;
+              if (reg && reg.ok && (reg.streamUrl || reg.playerUrl)) {
+                if (reg.streamUrl) s._companionStreamUrl = reg.streamUrl;
+                s._companionPlayerUrl = reg.playerUrl || buildCompanionPlayerUrl(reg.streamUrl, code);
+              } else {
+                s._cspRegisterError = (reg && reg.error) || 'register_failed';
+              }
+              if (closed) return;
+              if (sources[idx] === s) {
+                renderCspPanel();
+                hintEl.textContent = s._companionPlayerUrl
+                  ? '本地秒拖缓存已就绪，点击「影院小窗秒拖播放」即可秒开。'
+                  : '已就绪，可通过 IINA 或新标签直播原链播放。';
+              }
+              maybeAutoLaunchIina(s);
+            }).catch(function () {
+              s._cspRegistering = false;
+              s._cspRegisterError = 'register_failed';
+              if (closed) return;
+              if (sources[idx] === s) renderCspPanel();
+              maybeAutoLaunchIina(s);
+            });
+          } else {
+            renderCspPanel();
+            hintEl.textContent = s._companionPlayerUrl
+              ? '本地秒拖缓存已就绪，点击「影院小窗秒拖播放」即可秒开。'
+              : (CompanionClient.isActive() ? '已就绪，请选择小窗 / 本地播放器 / 新标签打开。' : '伴侣离线：点击「新标签直播原链」直接由 Chrome 播放。');
+            maybeAutoLaunchIina(s);
+          }
+          return;
+        }
+        const prevTime = (typeof opts.seekTo === 'number')
+          ? opts.seekTo
+          : ((started && isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
         const canUseProxy = !opts.skipProxy && !s._skipProxyOnce &&
           CompanionClient.isActive() && CompanionClient.conf().videoProxy &&
           /^https?:\/\//i.test(s.url || '') && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
@@ -32375,6 +32646,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         clearStallTimer();
         clearUnverifiedTimer();
         setBuffering(false);
+        if (cspPanel) cspPanel.hidden = true;
         video.style.display = 'none';
         loading.style.display = '';
         loading.innerHTML = renderTrailerDiagHtml(kind, sources);
@@ -32673,10 +32945,14 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const hasNewVerified = sources.some(function (s) { return !s.unverified && !prevVerifiedUrls.has(s.url); });
         // 用户已主动拖动过进度条/操作后，不再强行覆盖当前 video.src
         const needUpgrade = !started && !userInteracted && cur && cur.unverified && hasVerifiedAlive;
-        if (sources.length && (!sourceLoaded || currentDead || needUpgrade || (hadFailed && hasNewVerified))) {
+        const needSelect = isCspMode ? (!cspSelected || currentDead || needUpgrade) : (!sourceLoaded || currentDead || needUpgrade || (hadFailed && hasNewVerified));
+        if (sources.length && needSelect) {
           const prefer = preferredIndex();
           const target = prefer >= 0 ? prefer : 0;
-          selectSource(target, { play: started || TrConf.autoplay, resetFail: hasNewVerified });
+          selectSource(target, { play: isCspMode ? false : (started || TrConf.autoplay), resetFail: hasNewVerified });
+        } else if (isCspMode && sources.length) {
+          renderCspPanel();
+          maybeAutoLaunchIina(sources[idx]);
         }
         renderRoutes();
         if (sources.length && !resolutionComplete) {
@@ -32710,8 +32986,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           return;
         }
         renderRoutes();
-        hintEl.textContent = sources.length + ' 条线路 · 已就绪（默认暂停，点▶播放）';
-        if (TrConf.autoplay && !started) playCurrent();
+        if (isCspMode) {
+          renderCspPanel();
+          hintEl.textContent = sources.length + ' 条线路 · 已就绪（CSP 友好模式：推荐影院小窗或本地播放器）';
+        } else {
+          hintEl.textContent = sources.length + ' 条线路 · 已就绪（默认暂停，点▶播放）';
+          if (TrConf.autoplay && !started) playCurrent();
+        }
       }).catch(function (e) {
         if (closed) return;
         clearTimeout(deadlineTimer);
@@ -36418,6 +36699,23 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '.jf-trailer-body{position:relative;background:#000;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;}',
         '.jf-trailer-video{width:100%;height:100%;display:block;background:#000;}',
         '.jf-trailer-loading{display:flex;flex-direction:column;align-items:center;gap:14px;color:rgba(255,255,255,.85);font-size:13px;padding:40px 16px;text-align:center;}',
+        '.jf-trailer-csp{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:28px 34px;box-sizing:border-box;background:radial-gradient(ellipse at 50% 0%,rgba(0,164,220,.16),rgba(10,12,18,.96) 62%);color:#f5f5f7;text-align:center;}',
+        '.jf-trailer-csp[hidden]{display:none!important;}',
+        '.jf-trailer-csp-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:rgba(245,245,247,.85);}',
+        '.jf-trailer-csp-badge.is-online{background:rgba(48,209,88,.16);border-color:rgba(48,209,88,.45);color:#7ee787;}',
+        '.jf-trailer-csp-badge.is-offline{background:rgba(251,191,36,.14);border-color:rgba(251,191,36,.42);color:#fde68a;}',
+        '.jf-trailer-csp-desc{max-width:620px;font-size:13.5px;line-height:1.6;color:rgba(245,245,247,.9);}',
+        '.jf-trailer-csp-meta{font-size:12px;color:rgba(207,214,228,.82);padding:4px 12px;border-radius:8px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.09);}',
+        '.jf-trailer-csp-actions{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;margin-top:4px;}',
+        '.jf-trailer-csp-btn{height:44px;padding:0 20px;display:inline-flex;align-items:center;justify-content:center;gap:7px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.1);color:#f5f5f7;font-size:13.5px;font-weight:650;font-family:inherit;cursor:pointer;white-space:nowrap;transition:transform .15s ease,background-color .15s ease,border-color .15s ease,opacity .15s ease;}',
+        '.jf-trailer-csp-btn:hover{transform:translateY(-1px);filter:brightness(1.06);}',
+        '.jf-trailer-csp-btn:disabled{opacity:.5;cursor:wait;transform:none;}',
+        '.jf-trailer-csp-btn.is-primary{background:linear-gradient(135deg,#0a84ff,#00a4dc);border-color:rgba(255,255,255,.24);color:#fff;box-shadow:0 8px 24px rgba(10,132,255,.32);}',
+        '.jf-trailer-csp-btn.is-secondary{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.24);color:#fff;}',
+        '.jf-trailer-csp-btn.is-ghost{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.16);color:rgba(245,245,247,.9);}',
+        '.jf-trailer-csp-btn.is-offline{opacity:.6;}',
+        '.jf-trailer-csp-auto{display:inline-flex;align-items:center;gap:7px;margin-top:2px;font-size:12px;color:rgba(245,245,247,.74);cursor:pointer;user-select:none;}',
+        '.jf-trailer-csp-auto input{accent-color:var(--e-accent,#00a4dc);}',
         /* 多线路条 + 默认暂停的大播放按钮 */
         '.jf-trailer-routes{display:flex;gap:6px;overflow-x:auto;padding:9px 14px;border-bottom:1px solid rgba(255,255,255,.07);scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.15) transparent;}',
         '.jf-trailer-routes::-webkit-scrollbar{height:6px;}',

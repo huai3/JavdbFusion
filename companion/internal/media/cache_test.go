@@ -702,3 +702,137 @@ func TestSingleflightClientCancelDoesNotBreakPeers(t *testing.T) {
 		t.Fatalf("expected 1 upstream request for chunk 3, got %d", got)
 	}
 }
+
+func TestServePlayerPageAuthAndHTML(t *testing.T) {
+	data := makeDeterministicData(int(ChunkSize) + 2048)
+	mock := newMockVideoServer(data, "")
+	defer mock.close()
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "player-secret-token", mock.server.Client())
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	resp, err := e.Register(RegisterReq{
+		URL:  mock.server.URL + "/cinema.mp4",
+		Code: "ABC-123",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	u, err := url.Parse(resp.StreamPath)
+	if err != nil {
+		t.Fatalf("parse StreamPath: %v", err)
+	}
+	q := u.Query()
+	id, exp, sig := q.Get("id"), q.Get("exp"), q.Get("sig")
+
+	servePlayer := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		rec := httptest.NewRecorder()
+		e.ServePlayerPage(rec, req)
+		return rec
+	}
+
+	// Valid signed request returns 200 HTML with escaped content and trusted relative stream src.
+	xssCode := `<script>alert(1)</script>"'><img src=x onerror=alert(2)>`
+	validPath := fmt.Sprintf("/player?id=%s&exp=%s&sig=%s&code=%s&url=%s",
+		url.QueryEscape(id),
+		url.QueryEscape(exp),
+		url.QueryEscape(sig),
+		url.QueryEscape(xssCode),
+		url.QueryEscape("https://evil.example/payload.mp4"),
+	)
+	rec := servePlayer(http.MethodGet, validPath)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid player request got %d want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("Content-Type got %q want text/html; charset=utf-8", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control got %q want no-store", cc)
+	}
+
+	body := rec.Body.String()
+	wantSrc := fmt.Sprintf(`src="/media/stream?id=%s&amp;exp=%s&amp;sig=%s"`, id, exp, sig)
+	if !strings.Contains(body, wantSrc) {
+		t.Fatalf("player HTML missing expected trusted video src %q", wantSrc)
+	}
+	if strings.Contains(body, "evil.example") {
+		t.Fatalf("player HTML must ignore untrusted url query param")
+	}
+	if !strings.Contains(body, "本地分片秒拖缓存") {
+		t.Fatalf("player HTML missing cache badge")
+	}
+	for _, label := range []string{"0.75x", "1x", "1.25x", "1.5x", "2x"} {
+		if !strings.Contains(body, label) {
+			t.Fatalf("player HTML missing speed option %q", label)
+		}
+	}
+
+	// XSS payload must be strictly HTML-escaped and never appear inside <script>.
+	if strings.Contains(body, xssCode) {
+		t.Fatalf("raw XSS payload leaked into player HTML")
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatalf("unescaped <script> tag leaked into player HTML")
+	}
+	if strings.Contains(body, "<img src=x onerror=alert(2)>") {
+		t.Fatalf("unescaped <img> tag leaked into player HTML")
+	}
+	escapedSnippet := "&lt;script&gt;alert(1)&lt;/script&gt;"
+	if !strings.Contains(body, escapedSnippet) {
+		t.Fatalf("expected HTML-escaped code snippet %q in player HTML", escapedSnippet)
+	}
+	scriptIdx := strings.Index(body, "<script>")
+	if scriptIdx < 0 {
+		t.Fatalf("expected inline player <script> block")
+	}
+	scriptSection := body[scriptIdx:]
+	if strings.Contains(scriptSection, "alert(1)") || strings.Contains(scriptSection, "alert(2)") {
+		t.Fatalf("code query param must never be interpolated into <script>")
+	}
+
+	// HEAD request succeeds with empty body.
+	headRec := servePlayer(http.MethodHead, validPath)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD got code=%d len=%d", headRec.Code, headRec.Body.Len())
+	}
+
+	// Unsupported method -> 405.
+	if rec := servePlayer(http.MethodPost, validPath); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST got %d want 405", rec.Code)
+	}
+
+	// Tampered sig -> 403.
+	badSig := "0" + sig[1:]
+	if sig[0] == '0' {
+		badSig = "1" + sig[1:]
+	}
+	badSigPath := fmt.Sprintf("/player?id=%s&exp=%s&sig=%s", id, exp, badSig)
+	if rec := servePlayer(http.MethodGet, badSigPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("tampered sig got %d want 403", rec.Code)
+	}
+
+	// Tampered id -> 403.
+	badIDPath := fmt.Sprintf("/player?id=deadbeefdeadbeef&exp=%s&sig=%s", exp, sig)
+	if rec := servePlayer(http.MethodGet, badIDPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("tampered id got %d want 403", rec.Code)
+	}
+
+	// Expired exp -> 403.
+	pastExp := time.Now().Add(-10 * time.Second).Unix()
+	pastSig := e.computeHMAC(id, pastExp)
+	expiredPath := fmt.Sprintf("/player?id=%s&exp=%d&sig=%s", id, pastExp, pastSig)
+	if rec := servePlayer(http.MethodGet, expiredPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("expired exp got %d want 403", rec.Code)
+	}
+
+	// Missing params -> 403.
+	if rec := servePlayer(http.MethodGet, "/player?id="+id); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing params got %d want 403", rec.Code)
+	}
+}

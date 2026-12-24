@@ -1304,6 +1304,19 @@ func (e *Engine) computeHMAC(id string, exp int64) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// VerifyStreamQuery validates the signed id/exp/sig query parameters used by
+// both /media/stream and /player.
+func (e *Engine) VerifyStreamQuery(r *http.Request) (id, exp, sig string, ok bool) {
+	q := r.URL.Query()
+	id = q.Get("id")
+	exp = q.Get("exp")
+	sig = q.Get("sig")
+	if !e.verifyStreamSignature(id, exp, sig) {
+		return "", "", "", false
+	}
+	return id, exp, sig, true
+}
+
 func (e *Engine) verifyStreamSignature(id, expStr, sig string) bool {
 	if !isValidID(id) || expStr == "" || sig == "" {
 		return false

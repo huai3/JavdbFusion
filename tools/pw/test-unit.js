@@ -1271,6 +1271,47 @@ async function runAll() {
     assert.ok(src.includes("new CustomEvent('ltx115:result', { detail: JSON.stringify(obj)"), 'ltx115:result must serialize JSON string detail');
   });
 
+  await test('[JavdbFusion/v7.481] ltxlib CSP 播控模式不挂页内 video + Gfriends 启动避让 IS_LTXLIB_SITE', async () => {
+    const src = javdbSrc;
+    // 1. GfriendsAvatarService ensureLoaded 与启动 setTimeout 必须避让 IS_LTXLIB_SITE
+    const gfIdx = src.indexOf('const GfriendsAvatarService =');
+    assert.ok(gfIdx >= 0, 'GfriendsAvatarService not found');
+    const gfSlice = src.slice(gfIdx, gfIdx + 7000);
+    assert.ok(
+      /function ensureLoaded\(\)\s*\{\s*if\s*\(IS_LTXLIB_SITE\)\s*return Promise\.resolve\(null\);/.test(gfSlice),
+      'GfriendsAvatarService.ensureLoaded must guard IS_LTXLIB_SITE'
+    );
+    assert.ok(
+      /setTimeout\(function\s*\(\)\s*\{\s*if\s*\(IS_LTXLIB_SITE\)\s*return;\s*if\s*\(isPluginEnabled\('gfriendsAvatar'\)\)/.test(gfSlice),
+      'GfriendsAvatarService startup timer must guard IS_LTXLIB_SITE'
+    );
+
+    // 2. openTrailerPlayer 在 IS_LTXLIB_SITE 下启用 CSP 播控分支，不向页内 <video> 赋值
+    const otIdx = src.indexOf('function openTrailerPlayer(code)');
+    assert.ok(otIdx >= 0, 'openTrailerPlayer not found');
+    const otEnd = src.indexOf('const MAG_ICONS =', otIdx);
+    const otSrc = src.slice(otIdx, otEnd > otIdx ? otEnd : otIdx + 30000);
+    assert.ok(otSrc.includes('const isCspMode = IS_LTXLIB_SITE === true;'), 'openTrailerPlayer must derive isCspMode from IS_LTXLIB_SITE');
+    assert.ok(otSrc.includes("'jf_companion_player'"), 'CSP mode must reuse named window jf_companion_player');
+    assert.ok(otSrc.includes("'jf_ltxlib_auto_iina'"), 'CSP mode must persist jf_ltxlib_auto_iina');
+    assert.ok(otSrc.includes("window.open(s.url, '_blank', 'noopener,noreferrer')"), 'CSP mode must provide new-tab noopener fallback');
+    assert.ok(otSrc.includes("raw.replace(/\\/media\\/stream(?=\\/|\\?|#|$)/, '/player')"), 'CSP mode must fallback /media/stream -> /player');
+    assert.ok(otSrc.includes("if (isCspMode) {\n          cspSelected = true;"), 'selectSource must short-circuit before applying <video> src in CSP mode');
+    assert.ok(otSrc.indexOf('if (isCspMode) {\n          cspSelected = true;') < otSrc.indexOf('applyVideoSource('), 'CSP return must precede applyVideoSource');
+    // 真实提取并验证 buildCompanionPlayerUrl 兜底逻辑
+    const mBuilder = otSrc.match(/const buildCompanionPlayerUrl = (function\s*\([\s\S]*?\n      \};)/);
+    assert.ok(mBuilder, 'buildCompanionPlayerUrl not found');
+    const buildPlayerUrl = vm.runInNewContext(`(${mBuilder[1].replace(/;$/, '')})`);
+    assert.strictEqual(
+      buildPlayerUrl('http://127.0.0.1:18755/media/stream?id=abc&exp=123&sig=xyz', 'SSIS-001'),
+      'http://127.0.0.1:18755/player?id=abc&exp=123&sig=xyz&code=SSIS-001'
+    );
+    assert.strictEqual(
+      buildPlayerUrl('http://127.0.0.1:18755/media/stream?id=abc&code=OLD', 'SSIS-001'),
+      'http://127.0.0.1:18755/player?id=abc&code=OLD'
+    );
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }

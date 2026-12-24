@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -158,12 +159,18 @@ func main() {
 		}
 		out["ok"] = true
 		out["streamUrl"] = buildStreamURL(cfg.ListenAddr, resp.StreamPath)
+		out["playerUrl"] = buildStreamURL(cfg.ListenAddr, buildPlayerPath(resp.StreamPath, req.Code))
 		writeJSON(w, http.StatusOK, out)
 	}))
 
 	// Signed URL auth is enforced inside engine.ServeStream (does not require X-JF-Token).
 	mux.HandleFunc("/media/stream", func(w http.ResponseWriter, r *http.Request) {
 		engine.ServeStream(w, r)
+	})
+
+	// Signed URL auth is enforced inside engine.ServePlayerPage (does not require X-JF-Token).
+	mux.HandleFunc("GET /player", func(w http.ResponseWriter, r *http.Request) {
+		engine.ServePlayerPage(w, r)
 	})
 
 	mux.HandleFunc("POST /api/media/purge", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -367,6 +374,21 @@ func withCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func buildPlayerPath(streamPath, code string) string {
+	playerPath := streamPath
+	if strings.HasPrefix(playerPath, "/media/stream") {
+		playerPath = "/player" + strings.TrimPrefix(playerPath, "/media/stream")
+	}
+	if trimmed := strings.TrimSpace(code); trimmed != "" {
+		sep := "?"
+		if strings.Contains(playerPath, "?") {
+			sep = "&"
+		}
+		playerPath += sep + "code=" + url.QueryEscape(trimmed)
+	}
+	return playerPath
 }
 
 func buildStreamURL(listenAddr, streamPath string) string {

@@ -2,7 +2,7 @@
 
 面向 **JAVDB** 与 **115 网盘** 的 Apple TV+ / tvOS 18 影院级双端联动 Tampermonkey 用户脚本套件：
 
-- **`JavdbFusion.user.js`（当前版本：`7.480-appletv-pro`）**：运行于 JAVDB 及镜像站与 **`ltxlib.dpdns.org` 资源库**，融合 Apple TV+ 影院级 UI、Emby/Jellyfin 媒体库联动、115 云盘命中检测与 **IINA / PotPlayer / mpv / Infuse** 免 Cookie 专属 UA 签名原画直调（适配 `se=u,ua` 防盗链校验）、离线秒传自动归档（默认纯番号 `${code}` 洁净改名 + AV-Wiki 素人女优真名补全）、列表海报悬停内嵌直播预告片、多维净化黑名单、五源磁力聚合，以及可选的**本机 Go 伴侣代理（`127.0.0.1:18755`）无缝对接**。
+- **`JavdbFusion.user.js`（当前版本：`7.481-appletv-pro`）**：运行于 JAVDB 及镜像站与 **`ltxlib.dpdns.org` 资源库**，融合 Apple TV+ 影院级 UI、Emby/Jellyfin 媒体库联动、115 云盘命中检测与 **IINA / PotPlayer / mpv / Infuse** 免 Cookie 专属 UA 签名原画直调（适配 `se=u,ua` 防盗链校验）、离线秒传自动归档（默认纯番号 `${code}` 洁净改名 + AV-Wiki 素人女优真名补全）、列表海报悬停内嵌直播预告片、多维净化黑名单、五源磁力聚合，以及可选的**本机 Go 伴侣代理（`127.0.0.1:18755`）无缝对接**。
 - **`115Fusion.user.js`（当前版本：`1.1.1-appletv-pro`）**：独立运行于 `115.com`，提供 **Apple TV+ 海报墙**、光标横向滑动实时预览 10+ 张高清剧照与灯箱、本地播放器 `libmpv` / `Lavf` 专属 UA 签名原画直连（内置差分 UA 探测与 IINA `mpv.conf` 一键同步引导），以及存量番号视频与外挂字幕批量智能整理归档（**JAVDB + JavBus + AV-Wiki 三源女优识别**、拒绝生成「佚名」垃圾目录、纯番号洁净改名与同目录重名自动消歧，采用无限容量 `IndexedDB` + DMM 确定性直链零搜索预测 + 视口懒加载防风控队列，千部大目录永不失效）。
 
 ## 功能
@@ -21,6 +21,7 @@
 - **浅色模式与顶栏防误触重构（v7.470 升级）**：「融合扩展设置」建立深浅双模语义化 Design Tokens，彻底解决 `emby-light` 下白底白字与 Bulma 黑底红字 `<code>`，伴侣 Tab 新增 Token 显示切换与 115 **Copy as cURL** 自动提取；Apple TV 皮肤取消顶栏居中悬停，改为 Logo 右侧自然流布局（`每日排行` 独立直达胶囊 + `更多 ▾` 收纳低频入口），并加大详情页页签栏顶部呼吸间距，杜绝选「磁力」误触「每日排行」。
 - **自动翻页排序根治与视觉精修（v7.480 修复）**：评分热度提取限定为 `.score .value, .score` 节点并收紧数字边界正则，彻底根治标题含「`15分/30分`」被误判成 `5.0分` 飞到第一排的问题；跨页加载强制默认 `native` 原站顺序，不再被 `localStorage` 锁死为评分排序；`InfiniteScrollManager` 改为同源 `fetch` 优先 + 逐张按 `/v/<slug>` 与番号去重尾追加；浅色模式下美化 `.jf-rating-tools` 圆角胶囊样式；演员/系列/标签页顶部预留 `calc(var(--e-header-h, 56px) + 18px)` 安全留白，并将 `.jf-ltx-badge` 左移至 `right: 36px` 避免与原生图标/媒体库角标重叠。
 - **`ltxlib.dpdns.org` 资源库深度适配（v7.480 新增）**：独立零污染路由（绝不加载 JAVDB 皮肤或破坏 Vue 3 原生页面），原生接管 `ltx115:add` / `ltx115:test` / `ltx115:result` 协议（优先投递本机 Go 伴侣 115 守护队列并自动携带卡片元数据与归档模板，离线/无 Cookie 秒级降级浏览器 `clouddownload.115.com/web/` 分片批量直推，同时完整兼容 `qbit` 与 `aria2`）；为每张 `article.card[data-code]` 注入 Emby/Jellyfin 本地索引直跳、`115 已存` 徽章与 `▶ 预告片`（直连伴侣分片秒拖 + IINA）；自动将 `javdb.com/v/...` 重写为最近可用的镜像站域名，并防抖反向沉淀至 `jf_ltx_discovered_v1`；右下角提供自适应深浅双主题的 `⚡ 融合设置` 悬浮按钮。
+- **`ltxlib.dpdns.org` CSP 友好播控与启动避让（v7.481 修复）**：针对 `ltxlib.dpdns.org` 响应头 `Content-Security-Policy: default-src 'none'` 禁止页内 `<video>` 加载的问题，`openTrailerPlayer` 在 `IS_LTXLIB_SITE` 下自动切换为「外部/伴侣秒拖播放面板」（绝不向页内 `<video>` 赋值，不触发 CSP 红错或污染 `dmmHostErrors`），提供「🗗 影院小窗秒拖播放」（复用 `jf_companion_player` 命名小窗，自动基于 `/media/stream` 兜底生成 `/player?...&code=`）、「▶ IINA/mpv 硬解播放」、「↗ 新标签直播原链」三键及 `jf_ltxlib_auto_iina` 自动直拉开关；同时阻止 `GfriendsAvatarService` 在 `ltxlib.dpdns.org` 预热下载 4.6MB `Filetree.json`。
 - **LTX 标签**：详情页「LTX破解」類別高亮；在女优作品、搜索、榜单、TOP250 等列表页，顶部 `LTX` 按钮可同步标签索引后切换「只看 LTX」(Shift+点击强制更新；设置里也有「立即同步 LTX 索引」)，命中影片加红框 / LTX 角标（同步会自动使用当前站点域名，javdb580 等镜像站请在该站登录；索引缓存 7 天）。
 - **收藏管理**、TOP250 / 热播榜入口、评论与清单加载、演员与影片信息、筛选、快捷搜索、无缝翻页等。
 
