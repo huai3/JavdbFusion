@@ -40,8 +40,8 @@ const (
 	defaultDMMReferer          = "https://www.dmm.co.jp/"
 	defaultUserAgent           = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	metaFileName               = "meta.json"
-	chunkFetchTimeout          = 60 * time.Second
-	probeTimeout               = 30 * time.Second
+	chunkFetchTimeout          = 15 * time.Second
+	probeTimeout               = 15 * time.Second
 	maxCandidateURLs           = 8
 	retryBackoff               = 120 * time.Millisecond
 )
@@ -1327,75 +1327,97 @@ func (e *Engine) downloadChunk(
 		return info.Size(), nil
 	}
 
-	ctx, cancel := context.WithTimeout(parentCtx, chunkFetchTimeout)
-	defer cancel()
-
 	dir := e.entryDir(id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 0, fmt.Errorf("media: create entry dir: %w", err)
 	}
 
+	urls := buildSamePathMirrors(meta.URL)
 	var written int64
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.URL, nil)
-		if err != nil {
-			return 0, fmt.Errorf("media: build chunk request: %w", err)
+	var succeededURL string
+	for ui, targetURL := range urls {
+		reqCtx, reqCancel := context.WithTimeout(parentCtx, chunkFetchTimeout)
+		maxAttempts := 2
+		if ui > 0 {
+			maxAttempts = 1
 		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-		if meta.Referer != "" {
-			req.Header.Set("Referer", meta.Referer)
-		}
-		if meta.UserAgent != "" {
-			req.Header.Set("User-Agent", meta.UserAgent)
-		}
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				lastErr = fmt.Errorf("media: build chunk request: %w", err)
+				break
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			if meta.Referer != "" {
+				req.Header.Set("Referer", meta.Referer)
+			}
+			if meta.UserAgent != "" {
+				req.Header.Set("User-Agent", meta.UserAgent)
+			}
 
-		resp, err := e.client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, err)
-			if attempt == 0 && ctx.Err() == nil && isRetryableNetErr(err) {
-				if !sleepWithContext(ctx, retryBackoff) {
-					return 0, fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, ctx.Err())
+			resp, err := e.client.Do(req)
+			if err != nil {
+				lastErr = fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, err)
+				if attempt+1 < maxAttempts && reqCtx.Err() == nil && isRetryableNetErr(err) {
+					if !sleepWithContext(reqCtx, retryBackoff) {
+						lastErr = fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, reqCtx.Err())
+						break
+					}
+					continue
+				}
+				break
+			}
+
+			if resp.StatusCode != http.StatusPartialContent {
+				if resp.StatusCode == http.StatusOK && meta.TotalSize == expectedLen && start == 0 {
+					// Acceptable when server sends 200 for a full single-chunk file.
+				} else {
+					st := resp.StatusCode
+					resp.Body.Close()
+					lastErr = fmt.Errorf("%w: chunk %d status %d", errUpstreamStatus, chunkIdx, st)
+					break
+				}
+			}
+
+			written, err = writeChunkAtomic(dir, chunkPath, resp.Body, expectedLen, func() bool {
+				e.mu.Lock()
+				ok := !e.closed && e.gen == startGen
+				e.mu.Unlock()
+				return ok
+			})
+			resp.Body.Close()
+			if err == nil {
+				lastErr = nil
+				succeededURL = targetURL
+				break
+			}
+			if errors.Is(err, errEngineClosed) || errors.Is(err, errEntryEvicted) {
+				reqCancel()
+				return 0, err
+			}
+			lastErr = err
+			if attempt+1 < maxAttempts && reqCtx.Err() == nil && isRetryableNetErr(err) {
+				if !sleepWithContext(reqCtx, retryBackoff) {
+					break
 				}
 				continue
 			}
-			return 0, lastErr
-		}
-
-		if resp.StatusCode != http.StatusPartialContent {
-			if resp.StatusCode == http.StatusOK && meta.TotalSize == expectedLen && start == 0 {
-				// Acceptable when server sends 200 for a full single-chunk file.
-			} else {
-				resp.Body.Close()
-				return 0, fmt.Errorf("%w: chunk %d status %d", errUpstreamStatus, chunkIdx, resp.StatusCode)
-			}
-		}
-
-		written, err = writeChunkAtomic(dir, chunkPath, resp.Body, expectedLen, func() bool {
-			e.mu.Lock()
-			ok := !e.closed && e.gen == startGen
-			e.mu.Unlock()
-			return ok
-		})
-		resp.Body.Close()
-		if err == nil {
-			lastErr = nil
 			break
 		}
-		if errors.Is(err, errEngineClosed) || errors.Is(err, errEntryEvicted) {
-			return 0, err
+		reqCancel()
+		if lastErr == nil {
+			break
 		}
-		lastErr = err
-		if attempt == 0 && ctx.Err() == nil && isRetryableNetErr(err) {
-			if !sleepWithContext(ctx, retryBackoff) {
-				return 0, lastErr
-			}
-			continue
+		if parentCtx.Err() != nil {
+			return 0, lastErr
 		}
-		return 0, lastErr
 	}
 	if lastErr != nil {
 		return 0, lastErr
+	}
+	if succeededURL != "" && succeededURL != meta.URL {
+		e.persistFailoverURL(id, succeededURL, startGen)
 	}
 
 	if !e.commitChunk(id, chunkIdx, written, startGen) {
@@ -2078,6 +2100,55 @@ func normalizeVideoURL(raw string) (normalized string, host string, err error) {
 	u.Host = strings.ToLower(u.Host)
 	u.Fragment = ""
 	return u.String(), strings.ToLower(u.Hostname()), nil
+}
+
+// buildSamePathMirrors returns primary followed by byte-identical DMM CDN mirrors
+// so mid-stream stalls on tencc3001.dmm.co.jp fail over seamlessly to cc3001.
+func buildSamePathMirrors(primary string) []string {
+	out := []string{primary}
+	u, err := url.Parse(primary)
+	if err != nil {
+		return out
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	var alts []string
+	switch host {
+	case "tencc3001.dmm.co.jp", "tencc3001.dmm.com":
+		alts = []string{"cc3001.dmm.co.jp", "cc3001.dmm.com"}
+	case "cc3001.dmm.co.jp":
+		alts = []string{"cc3001.dmm.com"}
+	case "cc3001.dmm.com":
+		alts = []string{"cc3001.dmm.co.jp"}
+	}
+	for _, alt := range alts {
+		clone := *u
+		if port != "" {
+			clone.Host = net.JoinHostPort(alt, port)
+		} else {
+			clone.Host = alt
+		}
+		out = append(out, clone.String())
+	}
+	return out
+}
+
+func (e *Engine) persistFailoverURL(id, newURL string, startGen uint64) {
+	e.mu.Lock()
+	if e.closed || e.gen != startGen {
+		e.mu.Unlock()
+		return
+	}
+	ent, ok := e.entries[id]
+	if !ok || ent.meta.URL == newURL {
+		e.mu.Unlock()
+		return
+	}
+	ent.meta.URL = newURL
+	metaCopy := ent.meta
+	e.mu.Unlock()
+	_ = e.saveMeta(metaCopy)
+	log.Printf("[media] chunk failover id=%s code=%s host=%s", id, metaCopy.Code, safeHost(newURL))
 }
 
 func buildCandidateURLs(primary string, fallbacks []string) []string {
