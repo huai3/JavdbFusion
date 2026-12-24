@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -772,6 +773,9 @@ func TestServePlayerPageAuthAndHTML(t *testing.T) {
 			t.Fatalf("player HTML missing speed option %q", label)
 		}
 	}
+	if !strings.Contains(body, "视频流加载失败，可能源站节点临时波动") || !strings.Contains(body, "重新加载") {
+		t.Fatalf("player HTML missing error card and reload button")
+	}
 
 	// XSS payload must be strictly HTML-escaped and never appear inside <script>.
 	if strings.Contains(body, xssCode) {
@@ -876,5 +880,228 @@ func TestRegisterAsyncInstantAndServeStream(t *testing.T) {
 	}
 	if got := mock.getChunkReqs(0); got != 1 {
 		t.Fatalf("expected 1 singleflight upstream probe for chunk 0, got %d", got)
+	}
+}
+
+func TestBuildCandidateURLs(t *testing.T) {
+	// 1) tencc3001.dmm.co.jp expands to cc3001.dmm.co.jp and cc3001.dmm.com,
+	// deduplicates, and filters loopback/private/SSRF fallbacks.
+	got := buildCandidateURLs(
+		"https://tencc3001.dmm.co.jp/pv/tok/a.mp4?sig=1",
+		[]string{
+			"https://cc3001.dmm.co.jp/pv/tok/a.mp4?sig=1", // duplicate
+			"http://127.0.0.1:8080/internal.mp4",
+			"http://localhost/secret.mp4",
+			"http://[::1]/secret.mp4",
+			"http://[::ffff:127.0.0.1]/secret.mp4",
+			"http://10.0.0.1/priv.mp4",
+			"http://172.16.5.4/priv.mp4",
+			"http://192.168.1.2/priv.mp4",
+			"http://169.254.169.254/latest/meta-data/",
+			"http://100.64.0.1/cgnat.mp4",
+			"http://0.0.0.0/zero.mp4",
+			"http://metadata/computeMetadata",
+			"ftp://cdn.example.org/a.mp4",
+			"file:///etc/passwd",
+			"https://backup1.example.org/pv/tok/a.mp4",
+			"https://backup2.example.org/pv/tok/a.mp4",
+		},
+	)
+	want := []string{
+		"https://tencc3001.dmm.co.jp/pv/tok/a.mp4?sig=1",
+		"https://cc3001.dmm.co.jp/pv/tok/a.mp4?sig=1",
+		"https://cc3001.dmm.com/pv/tok/a.mp4?sig=1",
+		"https://backup1.example.org/pv/tok/a.mp4",
+		"https://backup2.example.org/pv/tok/a.mp4",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("buildCandidateURLs len got %d want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("candidate[%d] got %q want %q", i, got[i], want[i])
+		}
+	}
+
+	// 2) cc3001.dmm.co.jp <-> cc3001.dmm.com pairing.
+	gotPair := buildCandidateURLs("https://cc3001.dmm.co.jp/pv/tok/b.mp4", nil)
+	if len(gotPair) != 2 || gotPair[1] != "https://cc3001.dmm.com/pv/tok/b.mp4" {
+		t.Fatalf("expected cc3001.dmm.com alternate, got %v", gotPair)
+	}
+	gotRev := buildCandidateURLs("https://cc3001.dmm.com/pv/tok/b.mp4", nil)
+	if len(gotRev) != 2 || gotRev[1] != "https://cc3001.dmm.co.jp/pv/tok/b.mp4" {
+		t.Fatalf("expected cc3001.dmm.co.jp alternate, got %v", gotRev)
+	}
+
+	// 3) Capped at maxCandidateURLs (8).
+	var many []string
+	for i := 0; i < 15; i++ {
+		many = append(many, fmt.Sprintf("https://cdn%d.example.org/v.mp4", i))
+	}
+	gotCap := buildCandidateURLs("https://tencc3001.dmm.com/pv/tok/c.mp4", many)
+	if len(gotCap) != maxCandidateURLs {
+		t.Fatalf("expected cap %d, got %d: %v", maxCandidateURLs, len(gotCap), gotCap)
+	}
+}
+
+func TestProbeFallbackOnEOFAndAlternateHost(t *testing.T) {
+	// 6 chunks (0..5) so chunk 3 stays cold after initial prefetch [5, 1, 2].
+	total := int(5*ChunkSize) + 4096
+	data := makeDeterministicData(total)
+
+	var deadHits atomic.Int64
+	deadServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadHits.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close() // Force real EOF / connection reset on client.
+				return
+			}
+		}
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer deadServer.Close()
+
+	backup := newMockVideoServer(data, "")
+	defer backup.close()
+
+	deadAddr := deadServer.Listener.Addr().String()
+	backupAddr := backup.server.Listener.Addr().String()
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				switch addr {
+				case "dead-primary.cdn.example:80":
+					return dialer.DialContext(ctx, network, deadAddr)
+				case "healthy-backup.cdn.example:80":
+					return dialer.DialContext(ctx, network, backupAddr)
+				default:
+					return nil, fmt.Errorf("unexpected host dial: %s", addr)
+				}
+			},
+		},
+	}
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "fb-tok", client)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	// 1) Async Register returns in milliseconds.
+	t0 := time.Now()
+	resp, err := e.Register(RegisterReq{
+		URL:          "http://dead-primary.cdn.example/pv/tok/movie.mp4",
+		FallbackURLs: []string{"http://healthy-backup.cdn.example/pv/tok/movie.mp4"},
+		Code:         "DASS-254",
+		Async:        true,
+	})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Register async: %v", err)
+	}
+	if elapsed > 120*time.Millisecond {
+		t.Fatalf("async Register should return immediately, took %v", elapsed)
+	}
+
+	// 2) ServeStream transparently fails over to healthy backup and returns exact bytes.
+	rec := requestStream(e, resp.StreamPath, "bytes=0-4095")
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("ServeStream failover got %d want 206", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), data[:4096]) {
+		t.Fatalf("ServeStream failover byte mismatch")
+	}
+	waitForPrefetchIdle(t, e, 3*time.Second)
+
+	// Dead primary was tried once + 1 EOF retry = 2 hits.
+	if got := deadHits.Load(); got != 2 {
+		t.Fatalf("expected dead primary tried 2 times (initial + 1 EOF retry), got %d", got)
+	}
+
+	// Verify healthy backup URL was persisted in entry metadata.
+	e.mu.Lock()
+	persistedURL := e.entries[resp.ID].meta.URL
+	e.mu.Unlock()
+	if persistedURL != "http://healthy-backup.cdn.example/pv/tok/movie.mp4" {
+		t.Fatalf("expected healthy URL persisted, got %q", persistedURL)
+	}
+
+	// 3) Cold subsequent chunk (chunk 3) hits healthy backup directly and NEVER re-hits dead primary.
+	deadHitsBefore := deadHits.Load()
+	c3Start := 3 * ChunkSize
+	c3End := c3Start + 1023
+	rec3 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c3Start, c3End))
+	if rec3.Code != http.StatusPartialContent {
+		t.Fatalf("chunk 3 got %d want 206", rec3.Code)
+	}
+	if !bytes.Equal(rec3.Body.Bytes(), data[c3Start:c3End+1]) {
+		t.Fatalf("chunk 3 byte mismatch")
+	}
+	waitForPrefetchIdle(t, e, 3*time.Second)
+
+	if got := deadHits.Load() - deadHitsBefore; got != 0 {
+		t.Fatalf("dead primary must not be hit for subsequent chunks, got %d extra hits", got)
+	}
+	if got := backup.getChunkReqs(3); got != 1 {
+		t.Fatalf("expected backup chunk 3 reqs=1, got %d", got)
+	}
+}
+
+func TestDownloadChunkRetriesOnceOnEOF(t *testing.T) {
+	total := int(5*ChunkSize) + 2048
+	data := makeDeterministicData(total)
+
+	var c3Attempts atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rng := r.Header.Get("Range")
+			start, end, _, err := parseRequestRange(rng, int64(total))
+			if err != nil {
+				return nil, err
+			}
+			chunkIdx := start / ChunkSize
+			if chunkIdx == 3 && c3Attempts.Add(1) == 1 {
+				return nil, io.EOF
+			}
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "video/mp4")
+			hdr.Set("Accept-Ranges", "bytes")
+			hdr.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			return &http.Response{
+				StatusCode:    http.StatusPartialContent,
+				Header:        hdr,
+				ContentLength: end - start + 1,
+				Body:          io.NopCloser(bytes.NewReader(data[start : end+1])),
+			}, nil
+		}),
+	}
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "retry-tok", client)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	resp, err := e.Register(RegisterReq{URL: "https://cdn.example.org/retry.mp4"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPrefetchIdle(t, e, 3*time.Second)
+
+	c3Start := 3 * ChunkSize
+	c3End := c3Start + 511
+	rec := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c3Start, c3End))
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("chunk 3 retry got %d want 206", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), data[c3Start:c3End+1]) {
+		t.Fatalf("chunk 3 retry body mismatch")
+	}
+	if got := c3Attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 attempts for chunk 3 (EOF + retry), got %d", got)
 	}
 }

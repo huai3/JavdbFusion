@@ -1312,6 +1312,257 @@ async function runAll() {
     );
   });
 
+  await test('[JavdbFusion/v7.483] ltxlib /movie/<CODE> 详情页适配 + registerMedia 透传 fallbackUrls + initGalleryCollect 避让 ltxlib', async () => {
+    const src = javdbSrc;
+    const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+
+    // 1. 版本号同步 7.483-appletv-pro
+    assert.ok(/\/\/\s*@version\s+7\.483-appletv-pro\b/.test(src), 'userscript @version must be 7.483-appletv-pro');
+    assert.ok(src.includes(": '7.483-appletv-pro';"), 'VERSION fallback must be 7.483-appletv-pro');
+    assert.ok(readmeSrc.includes('7.483-appletv-pro'), 'README.md must sync version 7.483-appletv-pro');
+
+    // 2. initGalleryCollect 入口第一行避让 IS_LTXLIB_SITE
+    const gcIdx = src.indexOf('function initGalleryCollect()');
+    assert.ok(gcIdx >= 0, 'initGalleryCollect not found');
+    const gcSlice = src.slice(gcIdx, gcIdx + 240);
+    assert.ok(
+      /function initGalleryCollect\(\)\s*\{\s*if\s*\(IS_LTXLIB_SITE\)\s*return;/.test(gcSlice),
+      'initGalleryCollect must guard IS_LTXLIB_SITE on its first line'
+    );
+
+    // 3. CompanionClient.registerMedia 透传 fallbackUrls（过滤空值、最多 6 条）
+    const rmIdx = src.indexOf('function registerMedia(payload, timeoutMs)');
+    assert.ok(rmIdx >= 0, 'registerMedia not found');
+    const rmEnd = src.indexOf('function purgeMediaCache', rmIdx);
+    const rmSrc = src.slice(rmIdx, rmEnd);
+    assert.ok(rmSrc.includes('fallbackUrls: Array.isArray(p.fallbackUrls) ? p.fallbackUrls.filter(Boolean).slice(0, 6) : []'), 'registerMedia must forward sanitized fallbackUrls');
+    let capturedBody = null;
+    const rmFn = vm.runInNewContext(`(${rmSrc.trim()})`, {
+      req: (_m, _p, body) => { capturedBody = body; return Promise.resolve({ ok: true }); },
+      guessReferer: () => 'https://www.dmm.co.jp/',
+      navigator: { userAgent: 'UnitTestUA' }
+    });
+    await rmFn({
+      url: 'https://tencc3001.dmm.co.jp/a.mp4',
+      fallbackUrls: ['', 'https://cc3001.dmm.co.jp/1.mp4', null, 'https://cc3001.dmm.co.jp/2.mp4', '3', '4', '5', '6', '7'],
+      code: 'DASS-254'
+    });
+    assert.deepStrictEqual(Array.from(capturedBody.fallbackUrls), ['https://cc3001.dmm.co.jp/1.mp4', 'https://cc3001.dmm.co.jp/2.mp4', '3', '4', '5', '6']);
+    await rmFn({ url: 'https://tencc3001.dmm.co.jp/a.mp4', code: 'DASS-254' });
+    assert.deepStrictEqual(Array.from(capturedBody.fallbackUrls), []);
+
+    // 4. openTrailerPlayer: collectFallbackUrls 优先级 + 全部 4 处 registerMedia 均透传 fallbackUrls
+    const otIdx = src.indexOf('function openTrailerPlayer(code)');
+    assert.ok(otIdx >= 0, 'openTrailerPlayer not found');
+    const otEnd = src.indexOf('const MAG_ICONS =', otIdx);
+    const otSrc = src.slice(otIdx, otEnd > otIdx ? otEnd : otIdx + 36000);
+    const regMatches = otSrc.match(/CompanionClient\.registerMedia\(\{[\s\S]*?\}/g) || [];
+    assert.strictEqual(regMatches.length, 4, `expected 4 registerMedia calls in openTrailerPlayer, got ${regMatches.length}`);
+    for (const m of regMatches) {
+      assert.ok(m.includes('fallbackUrls: collectFallbackUrls(s)'), `registerMedia call missing fallbackUrls: ${m}`);
+    }
+    const cfMatch = otSrc.match(/const collectFallbackUrls = (function\s*\([\s\S]*?\n      \};)/);
+    assert.ok(cfMatch, 'collectFallbackUrls not found');
+    const cur = { url: 'https://tencc3001.dmm.co.jp/main.mp4', alt: 'https://cc3001.dmm.co.jp/alt-main.mp4' };
+    const sampleSources = [
+      cur,
+      { url: 'https://unverified.example/u1.mp4', unverified: true },
+      { url: 'https://cc3001.dmm.com/dead.mp4', _dead: true },
+      { url: 'https://hls.example/master.m3u8', isHls: true },
+      { url: 'http://127.0.0.1:18755/media/stream?id=1' },
+      { url: 'https://cc3001.dmm.co.jp/alt-main.mp4' }, // duplicate
+      { url: 'https://cc3001.dmm.com/v1.mp4', alt: 'https://cc3001.dmm.co.jp/v1-alt.mp4' },
+      { url: 'https://cc3001.dmm.com/v2.mp4', alt: 'https://cc3001.dmm.co.jp/v2-alt.mp4' },
+      { url: 'https://cc3001.dmm.com/v3.mp4', alt: 'https://cc3001.dmm.co.jp/v3-alt.mp4' }
+    ];
+    const collectFn = vm.runInNewContext(`(${cfMatch[1].replace(/;$/, '')})`, {
+      sources: sampleSources,
+      isHlsUrl: (u) => /\.m3u8(\?|#|$)/i.test(u || ''),
+      CompanionClient: { isLocalLoopbackUrl: (u) => /^https?:\/\/127\.0\.0\.1(?::|\/|$)/i.test(u || '') }
+    });
+    assert.deepStrictEqual(Array.from(collectFn(cur)), [
+      'https://cc3001.dmm.co.jp/alt-main.mp4',
+      'https://cc3001.dmm.com/v1.mp4',
+      'https://cc3001.dmm.co.jp/v1-alt.mp4',
+      'https://cc3001.dmm.com/v2.mp4',
+      'https://cc3001.dmm.co.jp/v2-alt.mp4',
+      'https://cc3001.dmm.com/v3.mp4'
+    ]);
+
+    // 5. initLtxLibAdapter: /movie/<CODE> 详情页适配 + handleAdd115 回退 + 样式 + Observer
+    const ltxIdx = src.indexOf('function initLtxLibAdapter()');
+    assert.ok(ltxIdx >= 0, 'initLtxLibAdapter not found');
+    const ltxEnd = src.indexOf('function init()', ltxIdx);
+    const ltxSrc = src.slice(ltxIdx, ltxEnd);
+    assert.ok(ltxSrc.includes("const DETAIL_ROUTE_RE = /^\\/movie\\/([^\\/?#]+)/i;"), 'missing DETAIL_ROUTE_RE');
+    assert.ok(ltxSrc.includes('.jf-ltxlib-detail-bar{'), 'missing dark .jf-ltxlib-detail-bar CSS');
+    assert.ok(ltxSrc.includes('html.jf-ltxlib-light .jf-ltxlib-detail-bar{'), 'missing light .jf-ltxlib-detail-bar CSS');
+    assert.ok(ltxSrc.includes('extractDetailPageMeta()'), 'missing extractDetailPageMeta');
+    assert.ok(
+      /const card = findCardForLink\(u, detail && detail\.code\);\s*const meta = card \? extractCardMeta\(card\) : \(isMovieDetailRoute\(\) \? extractDetailPageMeta\(\) : extractCardMeta\(null\)\);/.test(ltxSrc),
+      'handleAdd115 must fallback to extractDetailPageMeta on detail page'
+    );
+    assert.ok(
+      /function scanPage\(\)\s*\{[\s\S]*?decorateMovieDetailPage\(\);\s*\}/.test(ltxSrc),
+      'scanPage must invoke decorateMovieDetailPage()'
+    );
+    assert.ok(ltxSrc.includes("n.classList.contains('jf-ltxlib-detail-bar')"), 'MutationObserver must skip .jf-ltxlib-detail-bar');
+    assert.ok(ltxSrc.includes("window.addEventListener('popstate', schedule);"), 'must listen for popstate on SPA navigation');
+
+    // 6. 运行时验证 extractDetailPageMeta & decorateMovieDetailPage（幂等 + SPA 切换更新 + 离页清理）
+    const extractSrcMatch = ltxSrc.match(/(function isMovieDetailRoute\(\)[\s\S]*?\n    \})/);
+    const metaSrcMatch = ltxSrc.match(/(function extractDetailPageMeta\(\)[\s\S]*?\n    \})/);
+    const decSrcMatch = ltxSrc.match(/(function decorateMovieDetailPage\(\)[\s\S]*?\n    \})/);
+    assert.ok(extractSrcMatch && metaSrcMatch && decSrcMatch, 'detail helper functions must be extractable');
+
+    const makeEl = (tag) => {
+      const children = [];
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        title: '',
+        href: '',
+        target: '',
+        rel: '',
+        dataset: {},
+        parentNode: null,
+        children,
+        listeners: {},
+        appendChild(c) { c.parentNode = el; children.push(c); return c; },
+        insertBefore(node, ref) {
+          node.parentNode = el;
+          const idx = ref ? children.indexOf(ref) : -1;
+          if (idx >= 0) children.splice(idx, 0, node);
+          else children.push(node);
+          return node;
+        },
+        remove() {
+          if (!el.parentNode) return;
+          const arr = el.parentNode.children;
+          const i = arr.indexOf(el);
+          if (i >= 0) arr.splice(i, 1);
+          el.parentNode = null;
+        },
+        addEventListener(ev, fn) { el.listeners[ev] = fn; },
+        get nextSibling() {
+          if (!el.parentNode) return null;
+          const arr = el.parentNode.children;
+          const i = arr.indexOf(el);
+          return (i >= 0 && i + 1 < arr.length) ? arr[i + 1] : null;
+        },
+        get previousElementSibling() {
+          if (!el.parentNode) return null;
+          const arr = el.parentNode.children;
+          const i = arr.indexOf(el);
+          return i > 0 ? arr[i - 1] : null;
+        }
+      };
+      return el;
+    };
+    const rootBox = makeEl('div');
+    const quickActs = makeEl('div');
+    quickActs.className = 'quick-acts';
+    rootBox.appendChild(quickActs);
+
+    let mockState = {
+      pathname: '/movie/DASS-254',
+      codeText: 'DASS-254',
+      titleText: 'DASS-254 Sample Title',
+      actors: ['Actor A', 'Actor B'],
+      makerText: 'DAS!',
+      javdbHref: 'https://javdb580.com/v/abc123'
+    };
+    const discovered = [];
+    const openedTrailers = [];
+    const openedPanels = [];
+
+    const mockDoc = {
+      createElement: makeEl,
+      querySelector(sel) {
+        if (sel === 'button.code-pill') return mockState.codeText ? { textContent: mockState.codeText } : null;
+        if (sel === 'h1.detail-title') return mockState.titleText ? { textContent: mockState.titleText } : null;
+        if (sel === 'button.meta-link') return mockState.makerText ? { textContent: mockState.makerText } : null;
+        if (sel === 'a[href*="/v/"]') return mockState.javdbHref ? { getAttribute: () => mockState.javdbHref } : null;
+        if (sel === '.quick-acts') return rootBox.children.includes(quickActs) ? quickActs : null;
+        if (sel === '.resource-acts') return null;
+        if (sel === '.detail-title') return mockState.titleText ? {} : null;
+        if (sel === '.quick-acts, .resource-acts') return rootBox.children.includes(quickActs) ? quickActs : null;
+        if (sel === '.jf-ltxlib-detail-bar') return rootBox.children.find((c) => c.className === 'jf-ltxlib-detail-bar') || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'button.actor-chip') return mockState.actors.map((t) => ({ textContent: t }));
+        return [];
+      }
+    };
+    const ctx = vm.createContext({
+      DETAIL_ROUTE_RE: /^\/movie\/([^\/?#]+)/i,
+      location: { get pathname() { return mockState.pathname; } },
+      document: mockDoc,
+      queueDiscoveredRecord: (slug, code) => discovered.push({ slug, code }),
+      FUSION: {
+        normalizeCode: (c) => String(c || '').trim().toUpperCase(),
+        openTrailer: (c) => openedTrailers.push(c),
+        lookupMediaLocal: (c) => c === 'DASS-254'
+          ? { hit: true, server: { type: 'jellyfin', name: 'JF' }, url: 'http://jf/item/1', names: ['JF'] }
+          : { hit: false, server: { type: 'emby', name: 'Emby' }, url: 'http://emby/search?q=' + c, names: [] },
+        pan115: {
+          hasCachedHit: (c) => c === 'DASS-254',
+          openPanel: (c) => openedPanels.push(c)
+        }
+      }
+    });
+    vm.runInContext(`${extractSrcMatch[1]}\n${metaSrcMatch[1]}\n${decSrcMatch[1]}`, ctx);
+
+    const meta1 = JSON.parse(JSON.stringify(ctx.extractDetailPageMeta()));
+    assert.deepStrictEqual(meta1, {
+      code: 'DASS-254',
+      title: 'DASS-254 Sample Title',
+      actor: 'Actor A Actor B',
+      maker: 'DAS!',
+      slug: 'abc123'
+    });
+
+    ctx.decorateMovieDetailPage();
+    let bar = mockDoc.querySelector('.jf-ltxlib-detail-bar');
+    assert.ok(bar, 'detail bar must be injected');
+    assert.strictEqual(bar.dataset.jfCode, 'DASS-254');
+    assert.strictEqual(bar.previousElementSibling, quickActs);
+    assert.deepStrictEqual(bar.children.map((c) => c.textContent), ['▶ 预告片', '▶ 在 Jellyfin 播放', '115 已存']);
+    assert.deepStrictEqual(discovered, [{ slug: 'abc123', code: 'DASS-254' }]);
+    bar.children[0].listeners.click({ preventDefault() {}, stopPropagation() {} });
+    bar.children[2].listeners.click({ preventDefault() {}, stopPropagation() {} });
+    assert.deepStrictEqual(openedTrailers, ['DASS-254']);
+    assert.deepStrictEqual(openedPanels, ['DASS-254']);
+
+    // 幂等：重复调用不重建节点
+    const barRef = bar;
+    ctx.decorateMovieDetailPage();
+    assert.strictEqual(mockDoc.querySelector('.jf-ltxlib-detail-bar'), barRef);
+
+    // SPA 切到另一部影片：自动更新按钮与 data-jf-code，且 URL 兜底生效
+    mockState = {
+      pathname: '/movie/ssis-999',
+      codeText: '',
+      titleText: 'SSIS-999 Another',
+      actors: ['Actor Z'],
+      makerText: 'S1',
+      javdbHref: 'https://javdb580.com/v/xyz999'
+    };
+    ctx.decorateMovieDetailPage();
+    bar = mockDoc.querySelector('.jf-ltxlib-detail-bar');
+    assert.ok(bar && bar !== barRef);
+    assert.strictEqual(bar.dataset.jfCode, 'SSIS-999');
+    assert.deepStrictEqual(bar.children.map((c) => c.textContent), ['▶ 预告片', '🔍 媒体库搜索']);
+    assert.deepStrictEqual(discovered[discovered.length - 1], { slug: 'xyz999', code: 'SSIS-999' });
+
+    // SPA 返回列表页：自动清理旧详情操作条
+    mockState = { pathname: '/', codeText: '', titleText: '', actors: [], makerText: '', javdbHref: '' };
+    ctx.decorateMovieDetailPage();
+    assert.strictEqual(mockDoc.querySelector('.jf-ltxlib-detail-bar'), null);
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }

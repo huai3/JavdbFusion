@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,6 +37,8 @@ const (
 	metaFileName       = "meta.json"
 	chunkFetchTimeout  = 60 * time.Second
 	probeTimeout       = 30 * time.Second
+	maxCandidateURLs   = 8
+	retryBackoff       = 120 * time.Millisecond
 )
 
 var (
@@ -47,11 +52,12 @@ var (
 
 // RegisterReq describes a remote video to register for cached range streaming.
 type RegisterReq struct {
-	URL       string `json:"url"`
-	Referer   string `json:"referer"`
-	UserAgent string `json:"userAgent"`
-	Code      string `json:"code"`
-	Async     bool   `json:"async,omitempty"`
+	URL          string   `json:"url"`
+	FallbackURLs []string `json:"fallbackUrls,omitempty"`
+	Referer      string   `json:"referer"`
+	UserAgent    string   `json:"userAgent"`
+	Code         string   `json:"code"`
+	Async        bool     `json:"async,omitempty"`
 }
 
 // RegisterResp returns the signed local stream path and cache status for a video.
@@ -74,16 +80,17 @@ type Stats struct {
 }
 
 type entryMeta struct {
-	ID           string `json:"id"`
-	URL          string `json:"url"`
-	Referer      string `json:"referer"`
-	UserAgent    string `json:"userAgent"`
-	Code         string `json:"code,omitempty"`
-	TotalSize    int64  `json:"totalSize"`
-	ContentType  string `json:"contentType"`
-	AcceptRanges bool   `json:"acceptRanges"`
-	Probed       bool   `json:"probed"`
-	LastAccess   int64  `json:"lastAccess"`
+	ID           string   `json:"id"`
+	URL          string   `json:"url"`
+	FallbackURLs []string `json:"fallbackUrls,omitempty"`
+	Referer      string   `json:"referer"`
+	UserAgent    string   `json:"userAgent"`
+	Code         string   `json:"code,omitempty"`
+	TotalSize    int64    `json:"totalSize"`
+	ContentType  string   `json:"contentType"`
+	AcceptRanges bool     `json:"acceptRanges"`
+	Probed       bool     `json:"probed"`
+	LastAccess   int64    `json:"lastAccess"`
 }
 
 type entry struct {
@@ -226,6 +233,7 @@ func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
 		userAgent = defaultUserAgent
 	}
 	code := strings.TrimSpace(req.Code)
+	fallbacks := sanitizeFallbackURLs(req.FallbackURLs)
 
 	e.mu.Lock()
 	if e.closed {
@@ -286,22 +294,27 @@ func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
 				id:     id,
 				chunks: make(map[int64]int64),
 				meta: entryMeta{
-					ID:         id,
-					URL:        normURL,
-					Referer:    referer,
-					UserAgent:  userAgent,
-					Code:       code,
-					Probed:     false,
-					LastAccess: e.nextAccessLocked(),
+					ID:           id,
+					URL:          normURL,
+					FallbackURLs: append([]string(nil), fallbacks...),
+					Referer:      referer,
+					UserAgent:    userAgent,
+					Code:         code,
+					Probed:       false,
+					LastAccess:   e.nextAccessLocked(),
 				},
 			}
 			e.entries[id] = ent
 		} else {
+			if len(fallbacks) > 0 {
+				ent.meta.FallbackURLs = append([]string(nil), fallbacks...)
+			}
 			ent.meta.LastAccess = e.nextAccessLocked()
 		}
+		probeFallbacks := append([]string(nil), ent.meta.FallbackURLs...)
 		e.mu.Unlock()
 
-		e.startProbeBackground(id, normURL, referer, userAgent, code)
+		e.startProbeBackground(id, normURL, probeFallbacks, referer, userAgent, code)
 		return RegisterResp{
 			ID:          id,
 			StreamPath:  e.signStreamPath(id),
@@ -312,10 +325,10 @@ func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
 	}
 	e.mu.Unlock()
 
-	return e.runProbeSingleflight(e.ctx, id, normURL, referer, userAgent, code)
+	return e.runProbeSingleflight(e.ctx, id, normURL, fallbacks, referer, userAgent, code)
 }
 
-func (e *Engine) startProbeBackground(id, normURL, referer, userAgent, code string) {
+func (e *Engine) startProbeBackground(id, normURL string, fallbacks []string, referer, userAgent, code string) {
 	e.probeMu.Lock()
 	if _, exists := e.probes[id]; exists {
 		e.probeMu.Unlock()
@@ -333,9 +346,10 @@ func (e *Engine) startProbeBackground(id, normURL, referer, userAgent, code stri
 	e.probes[id] = call
 	e.probeMu.Unlock()
 
+	fbCopy := append([]string(nil), fallbacks...)
 	go func() {
 		defer e.wg.Done()
-		resp, err := e.probeAndSeed(id, normURL, referer, userAgent, code)
+		resp, err := e.probeAndSeed(id, normURL, fbCopy, referer, userAgent, code)
 		call.resp = resp
 		call.err = err
 		close(call.done)
@@ -348,7 +362,7 @@ func (e *Engine) startProbeBackground(id, normURL, referer, userAgent, code stri
 	}()
 }
 
-func (e *Engine) runProbeSingleflight(ctx context.Context, id, normURL, referer, userAgent, code string) (RegisterResp, error) {
+func (e *Engine) runProbeSingleflight(ctx context.Context, id, normURL string, fallbacks []string, referer, userAgent, code string) (RegisterResp, error) {
 	e.probeMu.Lock()
 	if call, ok := e.probes[id]; ok {
 		e.probeMu.Unlock()
@@ -365,7 +379,7 @@ func (e *Engine) runProbeSingleflight(ctx context.Context, id, normURL, referer,
 	e.probes[id] = call
 	e.probeMu.Unlock()
 
-	resp, err := e.probeAndSeed(id, normURL, referer, userAgent, code)
+	resp, err := e.probeAndSeed(id, normURL, fallbacks, referer, userAgent, code)
 	call.resp = resp
 	call.err = err
 	close(call.done)
@@ -383,7 +397,7 @@ func (e *Engine) ensureProbed(ctx context.Context, ent *entry, meta entryMeta) (
 	if meta.Probed {
 		return meta, nil
 	}
-	if _, err := e.runProbeSingleflight(ctx, meta.ID, meta.URL, meta.Referer, meta.UserAgent, meta.Code); err != nil {
+	if _, err := e.runProbeSingleflight(ctx, meta.ID, meta.URL, meta.FallbackURLs, meta.Referer, meta.UserAgent, meta.Code); err != nil {
 		return entryMeta{}, err
 	}
 	e.mu.Lock()
@@ -395,7 +409,7 @@ func (e *Engine) ensureProbed(ctx context.Context, ent *entry, meta entryMeta) (
 	return updated, nil
 }
 
-func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (RegisterResp, error) {
+func (e *Engine) probeAndSeed(id, normURL string, fallbacks []string, referer, userAgent, code string) (RegisterResp, error) {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -408,37 +422,62 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 	ctx, cancel := context.WithTimeout(parentCtx, probeTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normURL, nil)
-	if err != nil {
-		return RegisterResp{}, fmt.Errorf("media: build probe request: %w", err)
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", ChunkSize-1))
-	if referer != "" {
-		req.Header.Set("Referer", referer)
-	}
-	if userAgent != "" {
-		req.Header.Set("User-Agent", userAgent)
+	cleanedFallbacks := sanitizeFallbackURLs(fallbacks)
+	candidates := buildCandidateURLs(normURL, cleanedFallbacks)
+	if len(candidates) == 0 {
+		return RegisterResp{}, errInvalidURL
 	}
 
-	httpResp, err := e.client.Do(req)
-	if err != nil {
-		return RegisterResp{}, fmt.Errorf("media: probe upstream: %w", err)
-	}
-	if httpResp.StatusCode == http.StatusForbidden && referer != "" {
-		httpResp.Body.Close()
-		retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, normURL, nil)
-		if rerr == nil {
-			retryReq.Header.Set("Range", fmt.Sprintf("bytes=0-%d", ChunkSize-1))
-			if userAgent != "" {
-				retryReq.Header.Set("User-Agent", userAgent)
-			}
-			if retryResp, derr := e.client.Do(retryReq); derr == nil {
-				httpResp = retryResp
-				referer = ""
-			} else {
-				return RegisterResp{}, fmt.Errorf("media: probe upstream retry: %w", derr)
-			}
+	var lastErr error
+	for idx, candURL := range candidates {
+		if parentCtx.Err() != nil {
+			return RegisterResp{}, errEngineClosed
 		}
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+
+		resp, usedRef, err := e.tryProbeCandidate(ctx, id, candURL, cleanedFallbacks, referer, userAgent, code, startGen)
+		if err == nil {
+			if idx > 0 {
+				log.Printf("[media] probe failover id=%s code=%s candidate=%d/%d host=%s", id, code, idx+1, len(candidates), safeHost(candURL))
+			}
+			_ = usedRef
+			return resp, nil
+		}
+		if errors.Is(err, errEngineClosed) || errors.Is(err, errEntryEvicted) {
+			return RegisterResp{}, err
+		}
+		lastErr = err
+	}
+
+	log.Printf("[media] probe failed id=%s code=%s tried=%d err=%v", id, code, len(candidates), lastErr)
+	return RegisterResp{}, lastErr
+}
+
+func (e *Engine) tryProbeCandidate(
+	ctx context.Context,
+	id, candURL string,
+	fallbacks []string,
+	referer, userAgent, code string,
+	startGen uint64,
+) (RegisterResp, string, error) {
+	attemptRef := referer
+	httpResp, err := e.doProbeGET(ctx, candURL, attemptRef, userAgent)
+	if err != nil {
+		return RegisterResp{}, attemptRef, err
+	}
+	if httpResp.StatusCode == http.StatusForbidden && attemptRef != "" {
+		httpResp.Body.Close()
+		retryResp, rerr := e.doProbeGET(ctx, candURL, "", userAgent)
+		if rerr != nil {
+			return RegisterResp{}, attemptRef, fmt.Errorf("media: probe upstream retry: %w", rerr)
+		}
+		httpResp = retryResp
+		attemptRef = ""
 	}
 	defer httpResp.Body.Close()
 
@@ -449,12 +488,13 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 		start, end, total, ok := parseContentRange(httpResp.Header.Get("Content-Range"))
 		if !ok || start != 0 || total <= 0 || end < 0 || end >= total {
 			// Fallback to non-range proxy if upstream returned an unparseable Content-Range.
-			return e.registerNonRange(id, normURL, referer, userAgent, code, contentType, 0, startGen)
+			resp, err := e.registerNonRange(id, candURL, fallbacks, attemptRef, userAgent, code, contentType, 0, startGen)
+			return resp, attemptRef, err
 		}
 		expected := end - start + 1
 		dir := e.entryDir(id)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return RegisterResp{}, fmt.Errorf("media: create entry dir: %w", err)
+			return RegisterResp{}, attemptRef, fmt.Errorf("media: create entry dir: %w", err)
 		}
 
 		// Write chunk 0 atomically while verifying exact size.
@@ -466,19 +506,19 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 			return ok
 		})
 		if err != nil {
-			return RegisterResp{}, err
+			return RegisterResp{}, attemptRef, err
 		}
 
 		e.mu.Lock()
 		if e.closed {
 			e.mu.Unlock()
 			_ = os.Remove(chunkPath)
-			return RegisterResp{}, errEngineClosed
+			return RegisterResp{}, attemptRef, errEngineClosed
 		}
 		if e.gen != startGen {
 			e.mu.Unlock()
 			_ = os.Remove(chunkPath)
-			return RegisterResp{}, errEntryEvicted
+			return RegisterResp{}, attemptRef, errEntryEvicted
 		}
 
 		ent := e.entries[id]
@@ -491,8 +531,9 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 		}
 		ent.meta = entryMeta{
 			ID:           id,
-			URL:          normURL,
-			Referer:      referer,
+			URL:          candURL,
+			FallbackURLs: append([]string(nil), fallbacks...),
+			Referer:      attemptRef,
 			UserAgent:    userAgent,
 			Code:         code,
 			TotalSize:    total,
@@ -510,7 +551,7 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 		e.mu.Unlock()
 
 		if err := e.saveMeta(metaCopy); err != nil {
-			return RegisterResp{}, fmt.Errorf("media: save meta: %w", err)
+			return RegisterResp{}, attemptRef, fmt.Errorf("media: save meta: %w", err)
 		}
 		e.evictLRU(id)
 
@@ -524,22 +565,56 @@ func (e *Engine) probeAndSeed(id, normURL, referer, userAgent, code string) (Reg
 			CachedBytes: cached,
 			TotalSize:   total,
 			Ready:       true,
-		}, nil
+		}, attemptRef, nil
 
 	case http.StatusOK:
 		total := httpResp.ContentLength
 		if total < 0 {
 			total = 0
 		}
-		return e.registerNonRange(id, normURL, referer, userAgent, code, contentType, total, startGen)
+		resp, err := e.registerNonRange(id, candURL, fallbacks, attemptRef, userAgent, code, contentType, total, startGen)
+		return resp, attemptRef, err
 
 	default:
-		return RegisterResp{}, fmt.Errorf("%w: %d", errUpstreamStatus, httpResp.StatusCode)
+		return RegisterResp{}, attemptRef, fmt.Errorf("%w: %d", errUpstreamStatus, httpResp.StatusCode)
 	}
 }
 
+func (e *Engine) doProbeGET(ctx context.Context, targetURL, referer, userAgent string) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("media: build probe request: %w", err)
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", ChunkSize-1))
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
+
+		resp, err := e.client.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if attempt == 0 && ctx.Err() == nil && isRetryableNetErr(err) {
+			if !sleepWithContext(ctx, retryBackoff) {
+				return nil, fmt.Errorf("media: probe upstream: %w", ctx.Err())
+			}
+			continue
+		}
+		break
+	}
+	return nil, fmt.Errorf("media: probe upstream: %w", lastErr)
+}
+
 func (e *Engine) registerNonRange(
-	id, normURL, referer, userAgent, code, contentType string,
+	id, normURL string,
+	fallbacks []string,
+	referer, userAgent, code, contentType string,
 	total int64,
 	startGen uint64,
 ) (RegisterResp, error) {
@@ -563,6 +638,7 @@ func (e *Engine) registerNonRange(
 	ent.meta = entryMeta{
 		ID:           id,
 		URL:          normURL,
+		FallbackURLs: append([]string(nil), fallbacks...),
 		Referer:      referer,
 		UserAgent:    userAgent,
 		Code:         code,
@@ -917,45 +993,72 @@ func (e *Engine) downloadChunk(
 	ctx, cancel := context.WithTimeout(parentCtx, chunkFetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.URL, nil)
-	if err != nil {
-		return 0, fmt.Errorf("media: build chunk request: %w", err)
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	if meta.Referer != "" {
-		req.Header.Set("Referer", meta.Referer)
-	}
-	if meta.UserAgent != "" {
-		req.Header.Set("User-Agent", meta.UserAgent)
-	}
-
-	resp, err := e.client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusPartialContent {
-		if resp.StatusCode == http.StatusOK && meta.TotalSize == expectedLen && start == 0 {
-			// Acceptable when server sends 200 for a full single-chunk file.
-		} else {
-			return 0, fmt.Errorf("%w: chunk %d status %d", errUpstreamStatus, chunkIdx, resp.StatusCode)
-		}
-	}
-
 	dir := e.entryDir(id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 0, fmt.Errorf("media: create entry dir: %w", err)
 	}
 
-	written, err := writeChunkAtomic(dir, chunkPath, resp.Body, expectedLen, func() bool {
-		e.mu.Lock()
-		ok := !e.closed && e.gen == startGen
-		e.mu.Unlock()
-		return ok
-	})
-	if err != nil {
-		return 0, err
+	var written int64
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.URL, nil)
+		if err != nil {
+			return 0, fmt.Errorf("media: build chunk request: %w", err)
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		if meta.Referer != "" {
+			req.Header.Set("Referer", meta.Referer)
+		}
+		if meta.UserAgent != "" {
+			req.Header.Set("User-Agent", meta.UserAgent)
+		}
+
+		resp, err := e.client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, err)
+			if attempt == 0 && ctx.Err() == nil && isRetryableNetErr(err) {
+				if !sleepWithContext(ctx, retryBackoff) {
+					return 0, fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, ctx.Err())
+				}
+				continue
+			}
+			return 0, lastErr
+		}
+
+		if resp.StatusCode != http.StatusPartialContent {
+			if resp.StatusCode == http.StatusOK && meta.TotalSize == expectedLen && start == 0 {
+				// Acceptable when server sends 200 for a full single-chunk file.
+			} else {
+				resp.Body.Close()
+				return 0, fmt.Errorf("%w: chunk %d status %d", errUpstreamStatus, chunkIdx, resp.StatusCode)
+			}
+		}
+
+		written, err = writeChunkAtomic(dir, chunkPath, resp.Body, expectedLen, func() bool {
+			e.mu.Lock()
+			ok := !e.closed && e.gen == startGen
+			e.mu.Unlock()
+			return ok
+		})
+		resp.Body.Close()
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		if errors.Is(err, errEngineClosed) || errors.Is(err, errEntryEvicted) {
+			return 0, err
+		}
+		lastErr = err
+		if attempt == 0 && ctx.Err() == nil && isRetryableNetErr(err) {
+			if !sleepWithContext(ctx, retryBackoff) {
+				return 0, lastErr
+			}
+			continue
+		}
+		return 0, lastErr
+	}
+	if lastErr != nil {
+		return 0, lastErr
 	}
 
 	if !e.commitChunk(id, chunkIdx, written, startGen) {
@@ -1500,6 +1603,148 @@ func normalizeVideoURL(raw string) (normalized string, host string, err error) {
 	u.Host = strings.ToLower(u.Host)
 	u.Fragment = ""
 	return u.String(), strings.ToLower(u.Hostname()), nil
+}
+
+func buildCandidateURLs(primary string, fallbacks []string) []string {
+	normPrimary, _, err := normalizeVideoURL(primary)
+	if err != nil {
+		return nil
+	}
+
+	out := make([]string, 0, maxCandidateURLs)
+	seen := make(map[string]struct{}, maxCandidateURLs)
+	add := func(raw string) {
+		if len(out) >= maxCandidateURLs {
+			return
+		}
+		if _, dup := seen[raw]; dup {
+			return
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+
+	add(normPrimary)
+
+	if u, err := url.Parse(normPrimary); err == nil {
+		host := strings.ToLower(u.Hostname())
+		port := u.Port()
+		var altHosts []string
+		switch host {
+		case "tencc3001.dmm.co.jp", "tencc3001.dmm.com":
+			altHosts = []string{"cc3001.dmm.co.jp", "cc3001.dmm.com"}
+		case "cc3001.dmm.co.jp":
+			altHosts = []string{"cc3001.dmm.com"}
+		case "cc3001.dmm.com":
+			altHosts = []string{"cc3001.dmm.co.jp"}
+		}
+		for _, alt := range altHosts {
+			clone := *u
+			if port != "" {
+				clone.Host = net.JoinHostPort(alt, port)
+			} else {
+				clone.Host = alt
+			}
+			add(clone.String())
+		}
+	}
+
+	for _, fb := range sanitizeFallbackURLs(fallbacks) {
+		add(fb)
+	}
+	return out
+}
+
+func sanitizeFallbackURLs(fallbacks []string) []string {
+	if len(fallbacks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(fallbacks))
+	seen := make(map[string]struct{}, len(fallbacks))
+	for _, raw := range fallbacks {
+		if len(out) >= maxCandidateURLs {
+			break
+		}
+		norm, host, err := normalizeVideoURL(raw)
+		if err != nil {
+			continue
+		}
+		if isBlockedFallbackHost(host) {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isBlockedFallbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(host)), ".")
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if h == "" || h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+			addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+			cgnatPrefix.Contains(addr) {
+			return true
+		}
+		return false
+	}
+	if !strings.Contains(h, ".") {
+		return true
+	}
+	return false
+}
+
+func isRetryableNetErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "http2: client connection lost") ||
+		strings.Contains(msg, "tls handshake timeout")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func safeHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 func computeID(normalizedURL string) string {

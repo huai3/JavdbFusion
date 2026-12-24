@@ -268,6 +268,68 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
     transform: translate(-50%%, -50%%) scale(1);
   }
 
+  .error-card {
+    position: fixed;
+    top: 50%%;
+    left: 50%%;
+    transform: translate(-50%%, -50%%) scale(0.97);
+    z-index: 35;
+    width: min(360px, calc(100vw - 32px));
+    padding: 22px 24px;
+    border-radius: 16px;
+    background: rgba(24, 24, 28, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(20px) saturate(140%%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%%);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.58);
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+
+  .error-card.show {
+    opacity: 1;
+    transform: translate(-50%%, -50%%) scale(1);
+    pointer-events: auto;
+  }
+
+  .error-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.45;
+  }
+
+  .error-desc {
+    margin-top: 6px;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+
+  .retry-btn {
+    margin-top: 16px;
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: var(--btn-active);
+    color: var(--btn-active-text);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 20px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: opacity 0.16s ease, transform 0.16s ease;
+  }
+
+  .retry-btn:hover {
+    opacity: 0.9;
+  }
+
+  .retry-btn:active {
+    transform: scale(0.97);
+  }
+
   @media (max-width: 720px) {
     .hints {
       display: none;
@@ -304,6 +366,11 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
   </header>
 
   <video id="v" controls autoplay playsinline preload="auto" src="%s"></video>
+  <div class="error-card" id="error-card" role="alert" hidden>
+    <div class="error-title">视频流加载失败，可能源站节点临时波动</div>
+    <div class="error-desc">请点击下方按钮重试加载</div>
+    <button type="button" class="retry-btn" id="retry-btn">重新加载</button>
+  </div>
   <div class="hud" id="hud" aria-live="polite"></div>
 </div>
 <script>
@@ -315,6 +382,9 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
   var video = document.getElementById("v");
   var topbar = document.getElementById("topbar");
   var hud = document.getElementById("hud");
+  var errorCard = document.getElementById("error-card");
+  var retryBtn = document.getElementById("retry-btn");
+  var streamSrc = video.getAttribute("src") || "";
   var rateButtons = Array.prototype.slice.call(document.querySelectorAll(".rate-btn"));
   var idleTimer = null;
   var hudTimer = null;
@@ -412,6 +482,36 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
   });
   video.addEventListener("play", wakeBar);
   video.addEventListener("pause", wakeBar);
+
+  function showErrorCard() {
+    if (!errorCard) return;
+    errorCard.hidden = false;
+    errorCard.classList.add("show");
+    wakeBar();
+  }
+
+  function hideErrorCard() {
+    if (!errorCard) return;
+    errorCard.classList.remove("show");
+    errorCard.hidden = true;
+  }
+
+  video.addEventListener("error", showErrorCard);
+  video.addEventListener("playing", hideErrorCard);
+  video.addEventListener("canplay", hideErrorCard);
+
+  if (retryBtn) {
+    retryBtn.addEventListener("click", function () {
+      hideErrorCard();
+      if (streamSrc) {
+        video.src = streamSrc;
+      }
+      video.load();
+      var p = video.play();
+      if (p && p.catch) p.catch(function () {});
+      wakeBar();
+    });
+  }
 
   function toggleFullscreen() {
     var fsEl = document.fullscreenElement || document.webkitFullscreenElement;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.482-appletv-pro
+// @version      7.483-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -210,7 +210,7 @@
     ensureImageNoReferrer();
     try { setupImgFallbackDelegation(); } catch (e) {}
   }
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.482-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.483-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -23314,6 +23314,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
 
     /* ---------- 预览画廊：详情页灯箱收藏按钮（B 方案） ---------- */
     function initGalleryCollect() {
+      if (IS_LTXLIB_SITE) return;
       if (document.getElementById('efav-gallery-collect')) return; // 幂等
       // document-start 时 <body> 可能尚未解析，其后所有 body 操作（appendChild/observe）都会抛错掐死整个脚本；
       // body 未就绪则整体延后到 DOMContentLoaded（回归套件复现，真机 TM 恰好躲过）。
@@ -30543,6 +30544,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const p = payload || {};
         return req('POST', '/api/media/register', {
           url: String(p.url || ''),
+          fallbackUrls: Array.isArray(p.fallbackUrls) ? p.fallbackUrls.filter(Boolean).slice(0, 6) : [],
           referer: p.referer !== undefined ? String(p.referer || '') : guessReferer(p.url),
           userAgent: String(p.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : '')),
           code: String(p.code || ''),
@@ -32158,6 +32160,32 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       overlay.querySelector('#jfTrailerClose').addEventListener('click', close);
 
       const isHlsUrl = function (u) { return /\.m3u8(\?|#|$)/i.test(u || ''); };
+      const collectFallbackUrls = function (curSrc) {
+        const out = [];
+        const seen = new Set();
+        const curUrl = (curSrc && curSrc.url) ? String(curSrc.url).trim() : '';
+        if (curUrl) seen.add(curUrl);
+        const pushUrl = function (raw) {
+          if (out.length >= 6) return;
+          const u = String(raw || '').trim();
+          if (!u || seen.has(u)) return;
+          if (!/^https?:\/\//i.test(u)) return;
+          if (isHlsUrl(u) || CompanionClient.isLocalLoopbackUrl(u)) return;
+          seen.add(u);
+          out.push(u);
+        };
+        if (curSrc && curSrc.alt) pushUrl(curSrc.alt);
+        const ordered = sources.filter(function (x) {
+          return x && x !== curSrc && !x._dead && !x.isHls && !x.hlsUnsupported;
+        }).sort(function (a, b) {
+          return (a.unverified ? 1 : 0) - (b.unverified ? 1 : 0);
+        });
+        for (let i = 0; i < ordered.length && out.length < 6; i++) {
+          pushUrl(ordered[i].url);
+          if (ordered[i].alt) pushUrl(ordered[i].alt);
+        }
+        return out;
+      };
       const renderCspPanel = function () {
         if (!isCspMode || !cspPanel) return;
         const s = sources[idx];
@@ -32239,6 +32267,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           if (!playUrl && isPubMp4 && c.videoProxy && CompanionClient.isActive()) {
             const reg = await CompanionClient.registerMedia({
               url: s.url,
+              fallbackUrls: collectFallbackUrls(s),
               referer: CompanionClient.guessReferer(s.url),
               code: code
             }, 2000);
@@ -32320,6 +32349,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         renderCspPanel();
         CompanionClient.registerMedia({
           url: s.url,
+          fallbackUrls: collectFallbackUrls(s),
           referer: CompanionClient.guessReferer(s.url),
           code: code
         }, 2500).then(function (reg) {
@@ -32576,6 +32606,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             hintEl.textContent = '已选中 ' + (s.label || ('线路 ' + (i + 1))) + '，后台预注册本地秒拖缓存…';
             CompanionClient.registerMedia({
               url: s.url,
+              fallbackUrls: collectFallbackUrls(s),
               referer: CompanionClient.guessReferer(s.url),
               code: code
             }, 2500).then(function (reg) {
@@ -32625,6 +32656,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           hintEl.textContent = '正在挂载本地秒拖缓存…';
           CompanionClient.registerMedia({
             url: s.url,
+            fallbackUrls: collectFallbackUrls(s),
             referer: CompanionClient.guessReferer(s.url),
             code: code
           }, 2000).then(function (reg) {
@@ -37961,9 +37993,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
     const DEFAULT_JAVDB_ORIGIN = 'https://javdb580.com';
     const LAST_ORIGIN_KEY = 'jf_last_javdb_origin';
     const LTX115_BATCH_SIZE = 50;
+    const DETAIL_ROUTE_RE = /^\/movie\/([^\/?#]+)/i;
     const handledEvtIds = new Set();
     const pendingDiscovered = new Map();
     let flushDiscTimer = 0;
+
+    function isMovieDetailRoute() {
+      if (DETAIL_ROUTE_RE.test(location.pathname || '')) return true;
+      return !!(document.querySelector('.detail-title') && document.querySelector('.quick-acts, .resource-acts'));
+    }
 
     function getJavdbOrigin() {
       const raw = String(GM_getValue(LAST_ORIGIN_KEY, '') || '').trim().replace(/\/+$/, '');
@@ -37985,6 +38023,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       st.textContent = [
         '.jf-ltxlib-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,.08);}',
         'html.jf-ltxlib-light .jf-ltxlib-bar{border-top-color:rgba(0,0,0,.08);}',
+        '.jf-ltxlib-detail-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 6px;padding:9px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.11);background:rgba(255,255,255,.045);backdrop-filter:saturate(140%) blur(10px);-webkit-backdrop-filter:saturate(140%) blur(10px);}',
+        'html.jf-ltxlib-light .jf-ltxlib-detail-bar{border-color:rgba(0,0,0,.09);background:rgba(0,0,0,.028);}',
+        '.jf-ltxlib-detail-bar .jf-ltxlib-pill{height:30px;padding:0 13px;font-size:12.5px;font-weight:600;gap:5px;}',
+        '.jf-ltxlib-detail-bar .jf-ltxlib-pill.is-primary{background:linear-gradient(135deg,rgba(244,63,94,.28),rgba(225,29,72,.2));border-color:rgba(251,113,133,.5);color:#ffe4e6;}',
+        '.jf-ltxlib-detail-bar .jf-ltxlib-pill.is-primary:hover{background:linear-gradient(135deg,rgba(244,63,94,.38),rgba(225,29,72,.3));color:#fff;}',
+        'html.jf-ltxlib-light .jf-ltxlib-detail-bar .jf-ltxlib-pill.is-primary{background:rgba(225,29,72,.12);border-color:rgba(225,29,72,.36);color:#be123c;}',
+        'html.jf-ltxlib-light .jf-ltxlib-detail-bar .jf-ltxlib-pill.is-primary:hover{background:rgba(225,29,72,.2);color:#9f1239;}',
         '.jf-ltxlib-pill{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px;border-radius:999px;font-size:11px;font-weight:600;line-height:1;text-decoration:none!important;cursor:pointer;white-space:nowrap;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#f5f5f7;font-family:inherit;transition:background-color .15s ease,transform .15s ease,border-color .15s ease;}',
         '.jf-ltxlib-pill:hover{transform:translateY(-1px);background:rgba(255,255,255,.16);color:#fff;}',
         '.jf-ltxlib-pill.is-hit.is-emby{background:rgba(48,209,88,.18);border-color:rgba(48,209,88,.45);color:#7ee787;}',
@@ -38084,6 +38129,40 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         actor: actors.join(' '),
         maker: makerEl ? String(makerEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
         slug: sm ? decodeURIComponent(sm[1]) : ''
+      };
+    }
+
+    function extractDetailPageMeta() {
+      const codeBtn = document.querySelector('button.code-pill');
+      let rawCode = codeBtn ? String(codeBtn.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (!rawCode) {
+        const pm = String(location.pathname || '').match(DETAIL_ROUTE_RE);
+        if (pm) {
+          try { rawCode = decodeURIComponent(pm[1]).trim(); } catch (e) { rawCode = pm[1].trim(); }
+        }
+      }
+      const code = FUSION.normalizeCode(rawCode) || rawCode.toUpperCase();
+      const titleEl = document.querySelector('h1.detail-title');
+      const actorNodes = document.querySelectorAll('button.actor-chip');
+      const actors = [];
+      for (let i = 0; i < actorNodes.length && actors.length < 5; i++) {
+        const t = String(actorNodes[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (t && actors.indexOf(t) < 0) actors.push(t);
+      }
+      const makerEl = document.querySelector('button.meta-link');
+      const detailA = document.querySelector('a[href*="/v/"]');
+      const href = detailA ? (detailA.getAttribute('href') || '') : '';
+      const sm = href.match(/\/v\/([^\/?#]+)/);
+      let slug = '';
+      if (sm) {
+        try { slug = decodeURIComponent(sm[1]); } catch (e) { slug = sm[1]; }
+      }
+      return {
+        code: code,
+        title: titleEl ? String(titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        actor: actors.join(' '),
+        maker: makerEl ? String(makerEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        slug: slug
       };
     }
 
@@ -38218,7 +38297,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         for (let i = 0; i < urls.length; i++) {
           const u = urls[i];
           const card = findCardForLink(u, detail && detail.code);
-          const meta = extractCardMeta(card);
+          const meta = card ? extractCardMeta(card) : (isMovieDetailRoute() ? extractDetailPageMeta() : extractCardMeta(null));
           const r = await comp.enqueue115({
             link: u,
             code: meta.code || (detail && detail.code) || '',
@@ -38595,11 +38674,86 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       card.appendChild(bar);
     }
 
+    function decorateMovieDetailPage() {
+      const existing = document.querySelector('.jf-ltxlib-detail-bar');
+      if (!isMovieDetailRoute()) {
+        if (existing) existing.remove();
+        return;
+      }
+      const meta = extractDetailPageMeta();
+      const code = meta.code;
+      if (!code) {
+        if (existing) existing.remove();
+        return;
+      }
+      const codeNorm = FUSION.normalizeCode(code) || code.toUpperCase();
+      if (meta.slug || codeNorm) queueDiscoveredRecord(meta.slug, codeNorm);
+
+      const anchor = document.querySelector('.quick-acts') || document.querySelector('.resource-acts');
+      if (!anchor || !anchor.parentNode) return;
+      if (existing && existing.dataset.jfCode === codeNorm && existing.previousElementSibling === anchor) return;
+      if (existing) existing.remove();
+
+      const bar = document.createElement('div');
+      bar.className = 'jf-ltxlib-detail-bar';
+      bar.dataset.jfCode = codeNorm;
+
+      // 主按钮：预告片（享伴侣多 CDN 容灾 + 影院小窗秒拖 + IINA 硬解）
+      const trBtn = document.createElement('button');
+      trBtn.type = 'button';
+      trBtn.className = 'jf-ltxlib-pill is-trailer is-primary';
+      trBtn.textContent = '▶ 预告片';
+      trBtn.title = codeNorm + ' · 打开融合预告片播放器（多 CDN 容灾 / 小窗秒拖 / IINA 硬解）';
+      trBtn.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        FUSION.openTrailer(codeNorm);
+      });
+      bar.appendChild(trBtn);
+
+      // Emby / Jellyfin 本地索引联动
+      const media = FUSION.lookupMediaLocal(codeNorm);
+      if (media) {
+        const a = document.createElement('a');
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.href = media.url;
+        if (media.hit) {
+          const isJf = media.server.type === 'jellyfin';
+          a.className = 'jf-ltxlib-pill is-hit ' + (isJf ? 'is-jellyfin' : 'is-emby');
+          a.textContent = '▶ 在 ' + (isJf ? 'Jellyfin' : 'Emby') + ' 播放';
+          a.title = '已入库：' + media.names.join('、') + '（点击跳转播放）';
+        } else {
+          a.className = 'jf-ltxlib-pill is-search';
+          a.textContent = '🔍 媒体库搜索';
+          a.title = '在 ' + media.server.name + ' 搜索 ' + codeNorm;
+        }
+        a.addEventListener('click', function (e) { e.stopPropagation(); });
+        bar.appendChild(a);
+      }
+
+      // 115 云盘已存徽章
+      if (FUSION.pan115 && FUSION.pan115.hasCachedHit(codeNorm)) {
+        const b115 = document.createElement('button');
+        b115.type = 'button';
+        b115.className = 'jf-ltxlib-pill is-115';
+        b115.textContent = '115 已存';
+        b115.title = codeNorm + ' · 已在 115 云盘中（点击打开整理/播放面板）';
+        b115.addEventListener('click', function (e) {
+          e.preventDefault(); e.stopPropagation();
+          try { FUSION.pan115.openPanel(codeNorm, ''); } catch (err) {}
+        });
+        bar.appendChild(b115);
+      }
+
+      anchor.parentNode.insertBefore(bar, anchor.nextSibling);
+    }
+
     function scanPage() {
       syncLtxThemeClass();
       rewriteJavdbLinks(document);
       const cards = document.querySelectorAll('article.card[data-code]');
       for (let i = 0; i < cards.length; i++) decorateCard(cards[i]);
+      decorateMovieDetailPage();
     }
 
     function injectFab() {
@@ -38628,9 +38782,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             for (let j = 0; j < added.length; j++) {
               const n = added[j];
               if (!n || n.nodeType !== 1) continue;
-              if (n.classList && (n.classList.contains('jf-ltxlib-bar') || n.id === 'jf-ltxlib-fab' || n.classList.contains('jf-set-mask') || n.classList.contains('jf-trailer-overlay'))) continue;
-              if ((n.matches && (n.matches('article.card[data-code], a[href*="javdb.com/"]') || n.matches('meta[name="ltx-app"]'))) ||
-                  (n.querySelector && n.querySelector('article.card[data-code], a[href*="javdb.com/"]'))) {
+              if (n.classList && (n.classList.contains('jf-ltxlib-bar') || n.classList.contains('jf-ltxlib-detail-bar') || n.id === 'jf-ltxlib-fab' || n.classList.contains('jf-set-mask') || n.classList.contains('jf-trailer-overlay'))) continue;
+              if ((n.matches && (n.matches('article.card[data-code], a[href*="javdb.com/"], .quick-acts, .resource-acts, .detail-title, button.code-pill') || n.matches('meta[name="ltx-app"]'))) ||
+                  (n.querySelector && n.querySelector('article.card[data-code], a[href*="javdb.com/"], .quick-acts, .resource-acts, .detail-title, button.code-pill'))) {
                 if (n.matches && n.matches('meta[name="ltx-app"]')) markProtocolReady();
                 schedule();
                 return;
@@ -38644,6 +38798,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         const themeObs = new MutationObserver(syncLtxThemeClass);
         themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
       }
+      window.addEventListener('popstate', schedule);
     }
 
     // 1. 准备必要样式（不含任何 JAVDB 全局皮肤覆盖）
