@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -315,8 +317,9 @@ func TestRangeExactnessAndCacheControlOverride(t *testing.T) {
 }
 
 func TestCacheHitZeroUpstreamAndSmartPrefetch(t *testing.T) {
-	// 6 chunks (chunks 0..5): Register caches 0 and prefetches [5, 1, 2]; chunk 3 stays cold.
-	total := int(5*ChunkSize) + 8192
+	// 12 chunks (chunks 0..11) with fullPrefetchLimit < total size:
+	// Register caches 0 and prefetches [11, 1..7]; chunks 8..10 stay cold.
+	total := int(11*ChunkSize) + 8192
 	data := makeDeterministicData(total)
 	mock := newMockVideoServer(data, "")
 	defer mock.close()
@@ -326,6 +329,7 @@ func TestCacheHitZeroUpstreamAndSmartPrefetch(t *testing.T) {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
 
 	resp, err := e.Register(RegisterReq{URL: mock.server.URL + "/prefetch.mp4"})
 	if err != nil {
@@ -333,9 +337,9 @@ func TestCacheHitZeroUpstreamAndSmartPrefetch(t *testing.T) {
 	}
 	waitForPrefetchIdle(t, e, 3*time.Second)
 
-	// Verify chunk 0, 1, 2, and last chunk (5) are all cached with zero upstream hits.
+	// Verify chunk 0, 1..7, and last chunk (11) are all cached with zero upstream hits.
 	before := mock.getTotalReqs()
-	for _, chunkIdx := range []int64{0, 1, 2, 5} {
+	for _, chunkIdx := range []int64{0, 1, 2, 7, 11} {
 		start := chunkIdx * ChunkSize
 		end := start + 511
 		rec := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", start, end))
@@ -347,52 +351,52 @@ func TestCacheHitZeroUpstreamAndSmartPrefetch(t *testing.T) {
 		}
 	}
 	if got := mock.getTotalReqs() - before; got != 0 {
-		t.Fatalf("expected 0 upstream requests for prefetched chunks [0,1,2,5], got %d", got)
+		t.Fatalf("expected 0 upstream requests for prefetched chunks [0,1,2,7,11], got %d", got)
 	}
 
-	// Chunk 3 should be cold -> miss triggers 1 upstream request for chunk 3.
-	if mock.getChunkReqs(3) != 0 {
-		t.Fatalf("expected chunk 3 cold before read, got %d reqs", mock.getChunkReqs(3))
+	// Chunk 8 should be cold -> miss triggers 1 upstream request for chunk 8 and prefetches 9..10.
+	if mock.getChunkReqs(8) != 0 {
+		t.Fatalf("expected chunk 8 cold before read, got %d reqs", mock.getChunkReqs(8))
 	}
-	c3Start := 3 * ChunkSize
-	c3End := c3Start + 1023
-	rec1 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c3Start, c3End))
-	if rec1.Code != http.StatusPartialContent || !bytes.Equal(rec1.Body.Bytes(), data[c3Start:c3End+1]) {
-		t.Fatalf("chunk 3 first read failed")
+	c8Start := 8 * ChunkSize
+	c8End := c8Start + 1023
+	rec1 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c8Start, c8End))
+	if rec1.Code != http.StatusPartialContent || !bytes.Equal(rec1.Body.Bytes(), data[c8Start:c8End+1]) {
+		t.Fatalf("chunk 8 first read failed")
 	}
 	waitForPrefetchIdle(t, e, 3*time.Second)
 
-	if got := mock.getChunkReqs(3); got != 1 {
-		t.Fatalf("expected chunk 3 upstream reqs=1 after miss, got %d", got)
+	if got := mock.getChunkReqs(8); got != 1 {
+		t.Fatalf("expected chunk 8 upstream reqs=1 after miss, got %d", got)
 	}
 
-	// Second read of chunk 3 -> strictly 0 upstream requests.
+	// Second read of chunk 8 -> strictly 0 upstream requests.
 	before = mock.getTotalReqs()
-	rec2 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c3Start+100, c3End+200))
-	if rec2.Code != http.StatusPartialContent || !bytes.Equal(rec2.Body.Bytes(), data[c3Start+100:c3End+201]) {
-		t.Fatalf("chunk 3 second read failed")
+	rec2 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c8Start+100, c8End+200))
+	if rec2.Code != http.StatusPartialContent || !bytes.Equal(rec2.Body.Bytes(), data[c8Start+100:c8End+201]) {
+		t.Fatalf("chunk 8 second read failed")
 	}
 	if got := mock.getTotalReqs() - before; got != 0 {
-		t.Fatalf("expected 0 upstream requests on second read of chunk 3, got %d", got)
+		t.Fatalf("expected 0 upstream requests on second read of chunk 8, got %d", got)
 	}
 
-	// Also chunk 4 was prefetched on chunk 3 miss!
-	if mock.getChunkReqs(4) != 1 {
-		t.Fatalf("expected chunk 4 prefetched once on chunk 3 miss, got %d", mock.getChunkReqs(4))
+	// Also chunks 9 and 10 were prefetched on chunk 8 miss!
+	if mock.getChunkReqs(9) != 1 || mock.getChunkReqs(10) != 1 {
+		t.Fatalf("expected chunks 9 & 10 prefetched once on chunk 8 miss, got c9=%d c10=%d", mock.getChunkReqs(9), mock.getChunkReqs(10))
 	}
 
 	st := e.Stats()
-	if st.Hits < 5 || st.Misses != 1 {
+	if st.Hits < 6 || st.Misses != 1 {
 		t.Fatalf("unexpected hit/miss stats: hits=%d misses=%d", st.Hits, st.Misses)
 	}
 }
 
 func TestSingleflightCoalescing(t *testing.T) {
-	// 6 chunks so chunk 3 is NOT part of initial prefetch [last=5, 1, 2].
-	total := int(5*ChunkSize) + 4096
+	// 12 chunks with small fullPrefetchLimit so chunk 9 stays cold after initial prefetch [11, 1..7].
+	total := int(11*ChunkSize) + 4096
 	data := makeDeterministicData(total)
 	mock := newMockVideoServer(data, "")
-	mock.delayByChunk[3] = 80 * time.Millisecond
+	mock.delayByChunk[9] = 80 * time.Millisecond
 	defer mock.close()
 
 	e, err := NewEngine(t.TempDir(), 64*1024*1024, "tok", mock.server.Client())
@@ -400,6 +404,7 @@ func TestSingleflightCoalescing(t *testing.T) {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
 
 	resp, err := e.Register(RegisterReq{URL: mock.server.URL + "/sf.mp4"})
 	if err != nil {
@@ -407,9 +412,9 @@ func TestSingleflightCoalescing(t *testing.T) {
 	}
 	waitForPrefetchIdle(t, e, 3*time.Second)
 
-	c3Start := 3 * ChunkSize
-	c3End := c3Start + 4095
-	rng := fmt.Sprintf("bytes=%d-%d", c3Start, c3End)
+	c9Start := 9 * ChunkSize
+	c9End := c9Start + 4095
+	rng := fmt.Sprintf("bytes=%d-%d", c9Start, c9End)
 
 	const clients = 5
 	var wg sync.WaitGroup
@@ -423,7 +428,7 @@ func TestSingleflightCoalescing(t *testing.T) {
 				errs <- fmt.Errorf("client %d status %d", idx, rec.Code)
 				return
 			}
-			if !bytes.Equal(rec.Body.Bytes(), data[c3Start:c3End+1]) {
+			if !bytes.Equal(rec.Body.Bytes(), data[c9Start:c9End+1]) {
 				errs <- fmt.Errorf("client %d byte mismatch", idx)
 			}
 		}(i)
@@ -434,7 +439,7 @@ func TestSingleflightCoalescing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := mock.getChunkReqs(3); got != 1 {
+	if got := mock.getChunkReqs(9); got != 1 {
 		t.Fatalf("expected singleflight to coalesce 5 concurrent requests into 1 upstream call, got %d", got)
 	}
 }
@@ -541,8 +546,8 @@ func TestNonRangeFallback(t *testing.T) {
 }
 
 func TestPurgeAndLRUEviction(t *testing.T) {
-	// Each video is ~3 MiB (chunk 0 = 2 MiB, chunk 1 = 1 MiB).
-	// maxBytes = 4.5 MiB allows 1 full video, forces eviction of A when B completes.
+	// Each video is ~1.5 MiB (3 x 512 KiB chunks).
+	// maxBytes = 2.2 MiB allows 1 full video, forces eviction of A when B completes.
 	dataA := makeDeterministicData(int(ChunkSize) + 1024*1024)
 	dataB := makeDeterministicData(int(ChunkSize) + 1024*1024 + 7)
 	mockA := newMockVideoServer(dataA, "")
@@ -551,7 +556,7 @@ func TestPurgeAndLRUEviction(t *testing.T) {
 	defer mockB.close()
 
 	cacheDir := t.TempDir()
-	maxBytes := int64(4.5 * float64(1024*1024))
+	maxBytes := int64(2252 * 1024) // ~2.2 MiB
 	e, err := NewEngine(cacheDir, maxBytes, "tok", mockA.server.Client())
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
@@ -646,10 +651,10 @@ func TestRestartPersistence(t *testing.T) {
 }
 
 func TestSingleflightClientCancelDoesNotBreakPeers(t *testing.T) {
-	total := int(5*ChunkSize) + 2048
+	total := int(11*ChunkSize) + 2048
 	data := makeDeterministicData(total)
 	mock := newMockVideoServer(data, "")
-	mock.delayByChunk[3] = 100 * time.Millisecond
+	mock.delayByChunk[9] = 100 * time.Millisecond
 	defer mock.close()
 
 	e, err := NewEngine(t.TempDir(), 64*1024*1024, "tok", mock.server.Client())
@@ -657,6 +662,7 @@ func TestSingleflightClientCancelDoesNotBreakPeers(t *testing.T) {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
 
 	resp, err := e.Register(RegisterReq{URL: mock.server.URL + "/cancel.mp4"})
 	if err != nil {
@@ -664,9 +670,9 @@ func TestSingleflightClientCancelDoesNotBreakPeers(t *testing.T) {
 	}
 	waitForPrefetchIdle(t, e, 3*time.Second)
 
-	c3Start := 3 * ChunkSize
-	c3End := c3Start + 1023
-	rng := fmt.Sprintf("bytes=%d-%d", c3Start, c3End)
+	c9Start := 9 * ChunkSize
+	c9End := c9Start + 1023
+	rng := fmt.Sprintf("bytes=%d-%d", c9Start, c9End)
 
 	var okCount atomic.Int32
 	var wg sync.WaitGroup
@@ -689,7 +695,7 @@ func TestSingleflightClientCancelDoesNotBreakPeers(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			rec := requestStream(e, resp.StreamPath, rng)
-			if rec.Code == http.StatusPartialContent && bytes.Equal(rec.Body.Bytes(), data[c3Start:c3End+1]) {
+			if rec.Code == http.StatusPartialContent && bytes.Equal(rec.Body.Bytes(), data[c9Start:c9End+1]) {
 				okCount.Add(1)
 			}
 		}()
@@ -699,8 +705,8 @@ func TestSingleflightClientCancelDoesNotBreakPeers(t *testing.T) {
 	if okCount.Load() != 3 {
 		t.Fatalf("expected all 3 peer clients to succeed, got %d", okCount.Load())
 	}
-	if got := mock.getChunkReqs(3); got != 1 {
-		t.Fatalf("expected 1 upstream request for chunk 3, got %d", got)
+	if got := mock.getChunkReqs(9); got != 1 {
+		t.Fatalf("expected 1 upstream request for chunk 9, got %d", got)
 	}
 }
 
@@ -767,6 +773,12 @@ func TestServePlayerPageAuthAndHTML(t *testing.T) {
 	}
 	if !strings.Contains(body, "本地分片秒拖缓存") {
 		t.Fatalf("player HTML missing cache badge")
+	}
+	if !strings.Contains(body, `id="cache-badge"`) || !strings.Contains(body, "本地缓存已缓冲 ") || !strings.Contains(body, "全片就绪 · 0卡顿秒拖") {
+		t.Fatalf("player HTML missing live buffer progress badge logic")
+	}
+	if strings.Contains(body, "%!(") || strings.Contains(body, `%%"`) {
+		t.Fatalf("player HTML contains broken format escaping")
 	}
 	for _, label := range []string{"0.75x", "1x", "1.25x", "1.5x", "2x"} {
 		if !strings.Contains(body, label) {
@@ -945,8 +957,8 @@ func TestBuildCandidateURLs(t *testing.T) {
 }
 
 func TestProbeFallbackOnEOFAndAlternateHost(t *testing.T) {
-	// 6 chunks (0..5) so chunk 3 stays cold after initial prefetch [5, 1, 2].
-	total := int(5*ChunkSize) + 4096
+	// 12 chunks (0..11) with small fullPrefetchLimit so chunk 9 stays cold after initial prefetch [11, 1..7].
+	total := int(11*ChunkSize) + 4096
 	data := makeDeterministicData(total)
 
 	var deadHits atomic.Int64
@@ -990,6 +1002,7 @@ func TestProbeFallbackOnEOFAndAlternateHost(t *testing.T) {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
 
 	// 1) Async Register returns in milliseconds.
 	t0 := time.Now()
@@ -1030,32 +1043,32 @@ func TestProbeFallbackOnEOFAndAlternateHost(t *testing.T) {
 		t.Fatalf("expected healthy URL persisted, got %q", persistedURL)
 	}
 
-	// 3) Cold subsequent chunk (chunk 3) hits healthy backup directly and NEVER re-hits dead primary.
+	// 3) Cold subsequent chunk (chunk 9) hits healthy backup directly and NEVER re-hits dead primary.
 	deadHitsBefore := deadHits.Load()
-	c3Start := 3 * ChunkSize
-	c3End := c3Start + 1023
-	rec3 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c3Start, c3End))
+	c9Start := 9 * ChunkSize
+	c9End := c9Start + 1023
+	rec3 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c9Start, c9End))
 	if rec3.Code != http.StatusPartialContent {
-		t.Fatalf("chunk 3 got %d want 206", rec3.Code)
+		t.Fatalf("chunk 9 got %d want 206", rec3.Code)
 	}
-	if !bytes.Equal(rec3.Body.Bytes(), data[c3Start:c3End+1]) {
-		t.Fatalf("chunk 3 byte mismatch")
+	if !bytes.Equal(rec3.Body.Bytes(), data[c9Start:c9End+1]) {
+		t.Fatalf("chunk 9 byte mismatch")
 	}
 	waitForPrefetchIdle(t, e, 3*time.Second)
 
 	if got := deadHits.Load() - deadHitsBefore; got != 0 {
 		t.Fatalf("dead primary must not be hit for subsequent chunks, got %d extra hits", got)
 	}
-	if got := backup.getChunkReqs(3); got != 1 {
-		t.Fatalf("expected backup chunk 3 reqs=1, got %d", got)
+	if got := backup.getChunkReqs(9); got != 1 {
+		t.Fatalf("expected backup chunk 9 reqs=1, got %d", got)
 	}
 }
 
 func TestDownloadChunkRetriesOnceOnEOF(t *testing.T) {
-	total := int(5*ChunkSize) + 2048
+	total := int(11*ChunkSize) + 2048
 	data := makeDeterministicData(total)
 
-	var c3Attempts atomic.Int32
+	var c9Attempts atomic.Int32
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			rng := r.Header.Get("Range")
@@ -1064,7 +1077,7 @@ func TestDownloadChunkRetriesOnceOnEOF(t *testing.T) {
 				return nil, err
 			}
 			chunkIdx := start / ChunkSize
-			if chunkIdx == 3 && c3Attempts.Add(1) == 1 {
+			if chunkIdx == 9 && c9Attempts.Add(1) == 1 {
 				return nil, io.EOF
 			}
 			hdr := make(http.Header)
@@ -1085,6 +1098,7 @@ func TestDownloadChunkRetriesOnceOnEOF(t *testing.T) {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
 
 	resp, err := e.Register(RegisterReq{URL: "https://cdn.example.org/retry.mp4"})
 	if err != nil {
@@ -1092,16 +1106,417 @@ func TestDownloadChunkRetriesOnceOnEOF(t *testing.T) {
 	}
 	waitForPrefetchIdle(t, e, 3*time.Second)
 
-	c3Start := 3 * ChunkSize
-	c3End := c3Start + 511
-	rec := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c3Start, c3End))
+	c9Start := 9 * ChunkSize
+	c9End := c9Start + 511
+	rec := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c9Start, c9End))
 	if rec.Code != http.StatusPartialContent {
-		t.Fatalf("chunk 3 retry got %d want 206", rec.Code)
+		t.Fatalf("chunk 9 retry got %d want 206", rec.Code)
 	}
-	if !bytes.Equal(rec.Body.Bytes(), data[c3Start:c3End+1]) {
-		t.Fatalf("chunk 3 retry body mismatch")
+	if !bytes.Equal(rec.Body.Bytes(), data[c9Start:c9End+1]) {
+		t.Fatalf("chunk 9 retry body mismatch")
 	}
-	if got := c3Attempts.Load(); got != 2 {
-		t.Fatalf("expected 2 attempts for chunk 3 (EOF + retry), got %d", got)
+	if got := c9Attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 attempts for chunk 9 (EOF + retry), got %d", got)
+	}
+}
+
+func TestFullPrefetchAllChunks512KB(t *testing.T) {
+	if ChunkSize != 512*1024 {
+		t.Fatalf("expected ChunkSize=512KiB, got %d", ChunkSize)
+	}
+	// 12 chunks (~6 MiB) under default 128 MiB full-prefetch threshold.
+	total := int(11*ChunkSize) + 12345
+	data := makeDeterministicData(total)
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var mu sync.Mutex
+	var reqCount int64
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			mu.Lock()
+			reqCount++
+			mu.Unlock()
+
+			start, end, _, err := parseRequestRange(r.Header.Get("Range"), int64(total))
+			if err != nil {
+				return nil, err
+			}
+			time.Sleep(15 * time.Millisecond)
+
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "video/mp4")
+			hdr.Set("Accept-Ranges", "bytes")
+			hdr.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			return &http.Response{
+				StatusCode:    http.StatusPartialContent,
+				Header:        hdr,
+				ContentLength: end - start + 1,
+				Body:          io.NopCloser(bytes.NewReader(data[start : end+1])),
+			}, nil
+		}),
+	}
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "full-tok", client)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	resp, err := e.Register(RegisterReq{URL: "https://cdn.example.org/trailer.mp4"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPrefetchIdle(t, e, 5*time.Second)
+
+	st := e.Stats()
+	if st.DiskBytes != int64(total) {
+		t.Fatalf("expected full file cached (%d bytes), got %d", total, st.DiskBytes)
+	}
+	if peak := maxInFlight.Load(); peak < 2 || peak > maxPerEntryPrefetch {
+		t.Fatalf("expected per-entry concurrent prefetch between 2 and %d, got peak=%d", maxPerEntryPrefetch, peak)
+	}
+
+	// Seeking to any chunk must incur strictly 0 upstream requests.
+	mu.Lock()
+	before := reqCount
+	mu.Unlock()
+	for chunkIdx := int64(0); chunkIdx < 12; chunkIdx++ {
+		s := chunkIdx * ChunkSize
+		en := s + 1023
+		if en >= int64(total) {
+			en = int64(total) - 1
+		}
+		rec := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", s, en))
+		if rec.Code != http.StatusPartialContent || !bytes.Equal(rec.Body.Bytes(), data[s:en+1]) {
+			t.Fatalf("seek chunk %d failed", chunkIdx)
+		}
+	}
+	mu.Lock()
+	after := reqCount
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("expected 0 upstream requests across full-file seeks, got %d", after-before)
+	}
+}
+
+func TestStreamThroughWhileCaching(t *testing.T) {
+	total := int(11*ChunkSize) + 4096
+	data := makeDeterministicData(total)
+
+	firstSliceSent := make(chan struct{})
+	releaseTail := make(chan struct{})
+	var upstreamHits atomic.Int64
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, isRange, err := parseRequestRange(r.Header.Get("Range"), int64(total))
+		if err != nil || !isRange {
+			http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		chunkIdx := start / ChunkSize
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+
+		if chunkIdx != 9 {
+			_, _ = w.Write(data[start : end+1])
+			return
+		}
+
+		upstreamHits.Add(1)
+		flusher, _ := w.(http.Flusher)
+		split := start + 32*1024
+		_, _ = w.Write(data[start:split])
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-firstSliceSent:
+		default:
+			close(firstSliceSent)
+		}
+
+		// Hold remaining 480KB until client verifies first 32KB already arrived!
+		select {
+		case <-releaseTail:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write(data[split : end+1])
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "stream-tok", server.Client())
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
+
+	resp, err := e.Register(RegisterReq{URL: server.URL + "/slow-chunk.mp4"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPrefetchIdle(t, e, 3*time.Second)
+
+	// Start a real HTTP streaming request via httptest.NewServer wrapping ServeStream.
+	localSrv := httptest.NewServer(http.HandlerFunc(e.ServeStream))
+	defer localSrv.Close()
+
+	c9Start := 9 * ChunkSize
+	c9End := c9Start + ChunkSize - 1
+	req, _ := http.NewRequest(http.MethodGet, localSrv.URL+resp.StreamPath, nil)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", c9Start, c9End))
+
+	httpResp, err := localSrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer httpResp.Body.Close()
+
+	if httpResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status got %d want 206", httpResp.StatusCode)
+	}
+
+	// Read first 32KB BEFORE releaseTail is closed (proves true stream-through, not wait-for-full-512KB!).
+	first32 := make([]byte, 32*1024)
+	readDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadFull(httpResp.Body, first32)
+		readDone <- rerr
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("early 32KB read failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseTail)
+		t.Fatalf("stream-through stalled: did not receive first 32KB before full 512KB finished")
+	}
+
+	if !bytes.Equal(first32, data[c9Start:c9Start+32*1024]) {
+		close(releaseTail)
+		t.Fatalf("first 32KB mismatch")
+	}
+
+	// Release remaining 480KB and verify full chunk matches and commits atomically.
+	close(releaseTail)
+	rest, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		t.Fatalf("read remaining chunk: %v", err)
+	}
+	full := append(first32, rest...)
+	if !bytes.Equal(full, data[c9Start:c9End+1]) {
+		t.Fatalf("full streamed chunk mismatch: got len %d want %d", len(full), ChunkSize)
+	}
+	waitForPrefetchIdle(t, e, 3*time.Second)
+
+	// Confirm chunk 9 is now cached on disk (0 extra upstream requests).
+	hitsBefore := upstreamHits.Load()
+	rec2 := requestStream(e, resp.StreamPath, fmt.Sprintf("bytes=%d-%d", c9Start, c9Start+4095))
+	if rec2.Code != http.StatusPartialContent || !bytes.Equal(rec2.Body.Bytes(), data[c9Start:c9Start+4096]) {
+		t.Fatalf("cached re-read of chunk 9 failed")
+	}
+	if got := upstreamHits.Load() - hitsBefore; got != 0 {
+		t.Fatalf("expected 0 upstream hits on cached chunk 9 re-read, got %d", got)
+	}
+}
+
+func TestStreamThroughCancelCleansTempFile(t *testing.T) {
+	total := int(11*ChunkSize) + 2048
+	data := makeDeterministicData(total)
+
+	releaseTail := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, isRange, err := parseRequestRange(r.Header.Get("Range"), int64(total))
+		if err != nil || !isRange {
+			http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		chunkIdx := start / ChunkSize
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		if chunkIdx != 9 {
+			_, _ = w.Write(data[start : end+1])
+			return
+		}
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write(data[start : start+32*1024])
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-releaseTail:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(releaseTail)
+
+	e, err := NewEngine(t.TempDir(), 64*1024*1024, "cancel-tmp-tok", server.Client())
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+	e.fullPrefetchLimit = 4 * ChunkSize
+
+	resp, err := e.Register(RegisterReq{URL: server.URL + "/abort.mp4"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPrefetchIdle(t, e, 3*time.Second)
+
+	localSrv := httptest.NewServer(http.HandlerFunc(e.ServeStream))
+	defer localSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c9Start := 9 * ChunkSize
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, localSrv.URL+resp.StreamPath, nil)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", c9Start, c9Start+ChunkSize-1))
+	httpResp, err := localSrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	buf := make([]byte, 32*1024)
+	if _, err := io.ReadFull(httpResp.Body, buf); err != nil {
+		t.Fatalf("read first 32KB: %v", err)
+	}
+	cancel()
+	_ = httpResp.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		files, _ := os.ReadDir(e.entryDir(resp.ID))
+		leftover := false
+		for _, f := range files {
+			if strings.HasPrefix(f.Name(), ".tmp-") || f.Name() == "chunk_9.bin" {
+				leftover = true
+				break
+			}
+		}
+		if !leftover {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected temp file and partial chunk_9.bin cleaned up after client cancel")
+}
+
+func TestLegacyChunkSizeMetaPurged(t *testing.T) {
+	cacheDir := t.TempDir()
+
+	// 1) Legacy dir with missing chunkSize field.
+	legacyMissingID := "1111111111111111"
+	legacyMissingDir := filepath.Join(cacheDir, legacyMissingID)
+	if err := os.MkdirAll(legacyMissingDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacyMissing: %v", err)
+	}
+	missingRaw, _ := json.Marshal(map[string]any{
+		"id":           legacyMissingID,
+		"url":          "https://cdn.example.org/old-missing.mp4",
+		"totalSize":    4 * 1024 * 1024,
+		"acceptRanges": true,
+		"probed":       true,
+	})
+	_ = os.WriteFile(filepath.Join(legacyMissingDir, metaFileName), missingRaw, 0o644)
+	_ = os.WriteFile(filepath.Join(legacyMissingDir, "chunk_0.bin"), make([]byte, 2*1024*1024), 0o644)
+
+	// 2) Legacy dir with old 2 MiB chunkSize.
+	legacy2MBID := "2222222222222222"
+	legacy2MBDir := filepath.Join(cacheDir, legacy2MBID)
+	if err := os.MkdirAll(legacy2MBDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy2MB: %v", err)
+	}
+	old2MBRaw, _ := json.Marshal(entryMeta{
+		ID:           legacy2MBID,
+		URL:          "https://cdn.example.org/old-2mb.mp4",
+		ChunkSize:    2 * 1024 * 1024,
+		TotalSize:    4 * 1024 * 1024,
+		AcceptRanges: true,
+		Probed:       true,
+	})
+	_ = os.WriteFile(filepath.Join(legacy2MBDir, metaFileName), old2MBRaw, 0o644)
+	_ = os.WriteFile(filepath.Join(legacy2MBDir, "chunk_0.bin"), make([]byte, 2*1024*1024), 0o644)
+
+	// 3) Valid dir matching current 512 KiB ChunkSize.
+	validID := "3333333333333333"
+	validDir := filepath.Join(cacheDir, validID)
+	if err := os.MkdirAll(validDir, 0o755); err != nil {
+		t.Fatalf("mkdir valid: %v", err)
+	}
+	validRaw, _ := json.Marshal(entryMeta{
+		ID:           validID,
+		URL:          "https://cdn.example.org/new-512k.mp4",
+		ChunkSize:    ChunkSize,
+		TotalSize:    ChunkSize,
+		AcceptRanges: true,
+		Probed:       true,
+	})
+	_ = os.WriteFile(filepath.Join(validDir, metaFileName), validRaw, 0o644)
+	_ = os.WriteFile(filepath.Join(validDir, "chunk_0.bin"), makeDeterministicData(int(ChunkSize)), 0o644)
+
+	e, err := NewEngine(cacheDir, 64*1024*1024, "tok", nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	if _, err := os.Stat(legacyMissingDir); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy missing-chunkSize dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(legacy2MBDir); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy 2MB dir removed, stat err=%v", err)
+	}
+	st := e.Stats()
+	if st.Entries != 1 || st.DiskBytes != ChunkSize {
+		t.Fatalf("expected only valid 512KB entry retained, got %+v", st)
+	}
+}
+
+func TestSeekPriorityBoostFrontInsert(t *testing.T) {
+	e := &Engine{
+		queued:      make(map[string]struct{}),
+		runningByID: make(map[string]int),
+	}
+	e.poolCond = sync.NewCond(&e.poolMu)
+
+	ctx := context.Background()
+	e.enqueuePrefetchPriority("vid1", []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1, ctx, false)
+	// Seek jumps to chunk 7 -> promote [8, 9, 10] from tail to very front.
+	e.enqueuePrefetchPriority("vid1", []int64{8, 9, 10}, 1, ctx, true)
+
+	got := make([]int64, len(e.pending))
+	for i, job := range e.pending {
+		got[i] = job.chunkIdx
+	}
+	want := []int64{8, 9, 10, 1, 2, 3, 4, 5, 6, 7}
+	if len(got) != len(want) {
+		t.Fatalf("len got %d want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("pending[%d] got %d want %d (full=%v)", i, got[i], want[i], got)
+		}
 	}
 }

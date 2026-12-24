@@ -346,7 +346,7 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
     <div class="topbar-inner">
       <div class="brand">
         <span class="code">%s</span>
-        <span class="badge">⚡ 本地分片秒拖缓存</span>
+        <span class="badge" id="cache-badge">⚡ 本地分片秒拖缓存</span>
       </div>
       <div class="controls">
         <div class="rates" role="group" aria-label="播放倍速">
@@ -382,6 +382,7 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
   var video = document.getElementById("v");
   var topbar = document.getElementById("topbar");
   var hud = document.getElementById("hud");
+  var cacheBadge = document.getElementById("cache-badge");
   var errorCard = document.getElementById("error-card");
   var retryBtn = document.getElementById("retry-btn");
   var streamSrc = video.getAttribute("src") || "";
@@ -482,6 +483,44 @@ const playerPageHTMLTemplate = `<!DOCTYPE html>
   });
   video.addEventListener("play", wakeBar);
   video.addEventListener("pause", wakeBar);
+
+  function updateBufferBadge() {
+    if (!cacheBadge) return;
+    var dur = video.duration;
+    if (!isFinite(dur) || dur <= 0 || !video.buffered || video.buffered.length === 0) {
+      return;
+    }
+    var ranges = [];
+    for (var i = 0; i < video.buffered.length; i++) {
+      var st = Math.max(0, Math.min(dur, video.buffered.start(i)));
+      var en = Math.max(0, Math.min(dur, video.buffered.end(i)));
+      if (en > st) ranges.push([st, en]);
+    }
+    if (ranges.length === 0) return;
+    ranges.sort(function (a, b) { return a[0] - b[0]; });
+    var covered = 0;
+    var curStart = ranges[0][0];
+    var curEnd = ranges[0][1];
+    for (var j = 1; j < ranges.length; j++) {
+      if (ranges[j][0] > curEnd) {
+        covered += curEnd - curStart;
+        curStart = ranges[j][0];
+        curEnd = ranges[j][1];
+      } else if (ranges[j][1] > curEnd) {
+        curEnd = ranges[j][1];
+      }
+    }
+    covered += curEnd - curStart;
+    var pct = Math.max(0, Math.min(100, Math.round((covered / dur) * 100)));
+    if (pct >= 99) {
+      cacheBadge.textContent = "⚡ 全片就绪 · 0卡顿秒拖";
+    } else {
+      cacheBadge.textContent = "⚡ 本地缓存已缓冲 " + pct + "%%";
+    }
+  }
+  video.addEventListener("progress", updateBufferBadge);
+  video.addEventListener("loadedmetadata", updateBufferBadge);
+  video.addEventListener("timeupdate", updateBufferBadge);
 
   function showErrorCard() {
     if (!errorCard) return;

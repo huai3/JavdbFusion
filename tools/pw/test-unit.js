@@ -1316,10 +1316,10 @@ async function runAll() {
     const src = javdbSrc;
     const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
 
-    // 1. 版本号同步 7.483-appletv-pro
-    assert.ok(/\/\/\s*@version\s+7\.483-appletv-pro\b/.test(src), 'userscript @version must be 7.483-appletv-pro');
-    assert.ok(src.includes(": '7.483-appletv-pro';"), 'VERSION fallback must be 7.483-appletv-pro');
-    assert.ok(readmeSrc.includes('7.483-appletv-pro'), 'README.md must sync version 7.483-appletv-pro');
+    // 1. 版本号同步 >= 7.483-appletv-pro（当前版本校验见 v7.490 单测）
+    assert.ok(/\/\/\s*@version\s+7\.(48[3-9]|49\d|5\d\d)-appletv-pro\b/.test(src), 'userscript @version must be >= 7.483-appletv-pro');
+    assert.ok(/: '7\.(48[3-9]|49\d|5\d\d)-appletv-pro';/.test(src), 'VERSION fallback must be >= 7.483-appletv-pro');
+    assert.ok(/7\.(48[3-9]|49\d|5\d\d)-appletv-pro/.test(readmeSrc), 'README.md must sync version >= 7.483-appletv-pro');
 
     // 2. initGalleryCollect 入口第一行避让 IS_LTXLIB_SITE
     const gcIdx = src.indexOf('function initGalleryCollect()');
@@ -1561,6 +1561,75 @@ async function runAll() {
     mockState = { pathname: '/', codeText: '', titleText: '', actors: [], makerText: '', javdbHref: '' };
     ctx.decorateMovieDetailPage();
     assert.strictEqual(mockDoc.querySelector('.jf-ltxlib-detail-bar'), null);
+  });
+
+  await test('[JavdbFusion/v7.490] CompanionClient: defaultIina 与 playerOnTop 透传 + openPlayer 请求体校验', async () => {
+    const src = javdbSrc;
+    const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+
+    // 1. 版本号同步 7.490-appletv-pro
+    assert.ok(/\/\/\s*@version\s+7\.490-appletv-pro\b/.test(src), 'userscript @version must be 7.490-appletv-pro');
+    assert.ok(src.includes(": '7.490-appletv-pro';"), 'VERSION fallback must be 7.490-appletv-pro');
+    assert.ok(readmeSrc.includes('7.490-appletv-pro'), 'README.md must sync version 7.490-appletv-pro');
+
+    // 2. 运行真实 CompanionClient 校验 KEYS / 默认值 / openPlayer 请求体 onTop 透传
+    const captured = [];
+    const env = createMockEnv({
+      pathname: '/v/ontop',
+      xhrHandler(opt) {
+        captured.push({ method: opt.method, url: opt.url, body: opt.data ? JSON.parse(opt.data) : null });
+        setTimeout(() => {
+          if (opt.onload) opt.onload({ status: 200, statusText: 'OK', responseText: JSON.stringify({ ok: true }) });
+        }, 1);
+        return { abort() {} };
+      }
+    });
+    vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), env.sandbox);
+    const comp = env.sandbox.__F ? env.sandbox.__F.companion : null;
+    assert.ok(comp && comp.KEYS, 'FUSION.companion must be exposed');
+    assert.strictEqual(comp.KEYS.defaultIina, 'jf_companion_default_iina');
+    assert.strictEqual(comp.KEYS.playerOnTop, 'jf_companion_player_ontop');
+    assert.strictEqual(comp.conf().defaultIina, false, 'defaultIina must default to false');
+    assert.strictEqual(comp.conf().playerOnTop, true, 'playerOnTop must default to true');
+
+    comp.setConf(comp.KEYS.enabled, true);
+    comp.setConf(comp.KEYS.token, 'tok_ontop_test');
+    const r1 = await comp.openPlayer({ url: 'http://127.0.0.1:18755/media/stream?id=1', player: 'iina', title: 'SSIS-001' });
+    assert.strictEqual(r1.ok, true);
+    assert.strictEqual(captured[0].url, 'http://127.0.0.1:18755/api/player/open');
+    assert.strictEqual(captured[0].body.onTop, true, 'openPlayer must default onTop to true');
+
+    comp.setConf(comp.KEYS.playerOnTop, false);
+    assert.strictEqual(comp.conf().playerOnTop, false);
+    await comp.openPlayer({ url: 'http://127.0.0.1:18755/media/stream?id=2', player: 'mpv', title: 'SSIS-002' });
+    assert.strictEqual(captured[1].body.onTop, false, 'openPlayer must reflect playerOnTop=false');
+    assert.strictEqual(captured[1].body.player, 'mpv');
+
+    await comp.openPlayer({ url: 'http://127.0.0.1:18755/media/stream?id=3', onTop: true, title: 'SSIS-003' });
+    assert.strictEqual(captured[2].body.onTop, true, 'explicit payload.onTop must override conf');
+
+    // 3. openTrailerPlayer 守卫：defaultIina 自动拉起且避免网页 <video> 双重出声 + 现场快捷开关 + 设置页开关
+    const otIdx = src.indexOf('function openTrailerPlayer(code)');
+    assert.ok(otIdx >= 0, 'openTrailerPlayer not found');
+    const otEnd = src.indexOf('const MAG_ICONS =', otIdx);
+    const otSrc = src.slice(otIdx, otEnd > otIdx ? otEnd : otIdx + 40000);
+    assert.ok(otSrc.includes('const isGlobalDefaultIina = function ()'), 'missing isGlobalDefaultIina');
+    assert.ok(otSrc.includes('CompanionClient.conf().defaultIina'), 'isGlobalDefaultIina must check CompanionClient.conf().defaultIina');
+    assert.ok(otSrc.includes('onTop: c.playerOnTop'), 'launchExternalPlayer must forward onTop: c.playerOnTop');
+    assert.ok(otSrc.includes('const effOpts = autoExt ? Object.assign({}, opts, { play: false, skipPreload: true }) : opts;'), 'must skip <video> autoplay and preload when autoExt is active');
+    assert.ok(otSrc.includes('play: (isCspMode || autoToExternal) ? false : (started || TrConf.autoplay)'), 'receiveSources must suppress <video> autoplay when defaultIina is active');
+    assert.ok(otSrc.includes('id="jfTrailerDefaultIina"') && otSrc.includes('id="jfTrailerPlayerOnTop"'), 'trailer footer must expose quick toggles');
+    assert.ok(otSrc.includes('id="jfTrailerLtxAutoIina"') && otSrc.includes('id="jfTrailerCspOnTop"'), 'CSP panel must expose quick toggles');
+    assert.ok(otSrc.includes('置顶浮窗') && otSrc.includes('全片并发预读中'), 'toast copy must indicate on-top floating window and prefetch');
+
+    // 4. renderCompanionTab 同步提供开关
+    const rtIdx = src.indexOf('function renderCompanionTab()');
+    assert.ok(rtIdx >= 0, 'renderCompanionTab not found');
+    const rtEnd = src.indexOf('function ensureFusionStyle()', rtIdx);
+    const rtSrc = src.slice(rtIdx, rtEnd > rtIdx ? rtEnd : rtIdx + 12000);
+    assert.ok(rtSrc.includes('id="jfCompDefaultIina"'), 'renderCompanionTab missing #jfCompDefaultIina');
+    assert.ok(rtSrc.includes('id="jfCompPlayerOnTop"'), 'renderCompanionTab missing #jfCompPlayerOnTop');
+    assert.ok(rtSrc.includes('512KB 4 路并发全片预读'), 'renderCompanionTab description must mention 512KB 4-way prefetch');
   });
 
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);

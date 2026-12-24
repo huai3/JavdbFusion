@@ -2,7 +2,7 @@
 
 面向 **JAVDB** 与 **115 网盘** 的 Apple TV+ / tvOS 18 影院级双端联动 Tampermonkey 用户脚本套件：
 
-- **`JavdbFusion.user.js`（当前版本：`7.483-appletv-pro`）**：运行于 JAVDB 及镜像站与 **`ltxlib.dpdns.org` 资源库**，融合 Apple TV+ 影院级 UI、Emby/Jellyfin 媒体库联动、115 云盘命中检测与 **IINA / PotPlayer / mpv / Infuse** 免 Cookie 专属 UA 签名原画直调（适配 `se=u,ua` 防盗链校验）、离线秒传自动归档（默认纯番号 `${code}` 洁净改名 + AV-Wiki 素人女优真名补全）、列表海报悬停内嵌直播预告片、多维净化黑名单、五源磁力聚合，以及可选的**本机 Go 伴侣代理（`127.0.0.1:18755`）无缝对接**。
+- **`JavdbFusion.user.js`（当前版本：`7.490-appletv-pro`）**：运行于 JAVDB 及镜像站与 **`ltxlib.dpdns.org` 资源库**，融合 Apple TV+ 影院级 UI、Emby/Jellyfin 媒体库联动、115 云盘命中检测与 **IINA / PotPlayer / mpv / Infuse** 免 Cookie 专属 UA 签名原画直调（适配 `se=u,ua` 防盗链校验）、离线秒传自动归档（默认纯番号 `${code}` 洁净改名 + AV-Wiki 素人女优真名补全）、列表海报悬停内嵌直播预告片、多维净化黑名单、五源磁力聚合，以及可选的**本机 Go 伴侣代理（`127.0.0.1:18755`）无缝对接**。
 - **`115Fusion.user.js`（当前版本：`1.1.1-appletv-pro`）**：独立运行于 `115.com`，提供 **Apple TV+ 海报墙**、光标横向滑动实时预览 10+ 张高清剧照与灯箱、本地播放器 `libmpv` / `Lavf` 专属 UA 签名原画直连（内置差分 UA 探测与 IINA `mpv.conf` 一键同步引导），以及存量番号视频与外挂字幕批量智能整理归档（**JAVDB + JavBus + AV-Wiki 三源女优识别**、拒绝生成「佚名」垃圾目录、纯番号洁净改名与同目录重名自动消歧，采用无限容量 `IndexedDB` + DMM 确定性直链零搜索预测 + 视口懒加载防风控队列，千部大目录永不失效）。
 
 ## 功能
@@ -23,6 +23,7 @@
 - **`ltxlib.dpdns.org` 资源库深度适配（v7.480 新增）**：独立零污染路由（绝不加载 JAVDB 皮肤或破坏 Vue 3 原生页面），原生接管 `ltx115:add` / `ltx115:test` / `ltx115:result` 协议（优先投递本机 Go 伴侣 115 守护队列并自动携带卡片元数据与归档模板，离线/无 Cookie 秒级降级浏览器 `clouddownload.115.com/web/` 分片批量直推，同时完整兼容 `qbit` 与 `aria2`）；为每张 `article.card[data-code]` 注入 Emby/Jellyfin 本地索引直跳、`115 已存` 徽章与 `▶ 预告片`（直连伴侣分片秒拖 + IINA）；自动将 `javdb.com/v/...` 重写为最近可用的镜像站域名，并防抖反向沉淀至 `jf_ltx_discovered_v1`；右下角提供自适应深浅双主题的 `⚡ 融合设置` 悬浮按钮。
 - **`ltxlib.dpdns.org` CSP 友好播控与启动避让（v7.481 修复）**：针对 `ltxlib.dpdns.org` 响应头 `Content-Security-Policy: default-src 'none'` 禁止页内 `<video>` 加载的问题，`openTrailerPlayer` 在 `IS_LTXLIB_SITE` 下自动切换为「外部/伴侣秒拖播放面板」（绝不向页内 `<video>` 赋值，不触发 CSP 红错或污染 `dmmHostErrors`），提供「🗗 影院小窗秒拖播放」（复用 `jf_companion_player` 命名小窗，自动基于 `/media/stream` 兜底生成 `/player?...&code=`）、「▶ IINA/mpv 硬解播放」、「↗ 新标签直播原链」三键及 `jf_ltxlib_auto_iina` 自动直拉开关；同时阻止 `GfriendsAvatarService` 在 `ltxlib.dpdns.org` 预热下载 4.6MB `Filetree.json`。
 - **`ltxlib.dpdns.org` 详情页深度适配与多 CDN 容灾（v7.483 增强）**：`CompanionClient.registerMedia` 全链路透传 `fallbackUrls`（最多 6 条去重备用流，优先 `curSrc.alt` 及其他已验证非 HLS 非回环线路），彻底根治单节点 `EOF` 黑屏；完整适配 `/movie/<CODE>` 单片详情页（幂等注入双模 `.jf-ltxlib-detail-bar`，支持 `▶ 预告片` / Emby·Jellyfin 播放或搜索 / `115 已存` 徽章，兼容 Vue SPA 切换自动刷新，反向沉淀 `/v/<slug>` 至 `jf_ltx_discovered_v1`，并在详情页推送 115 下载时通过 `extractDetailPageMeta()` 补全女优/标题/片商）；同时在 `initGalleryCollect()` 入口避让 `IS_LTXLIB_SITE`，消除漏网 `efav-gallery-collect` 按钮。
+- **全站默认 IINA 置顶浮窗（v7.490 升级）**：`CompanionClient` 新增 `defaultIina`（`jf_companion_default_iina`，默认关闭）与 `playerOnTop`（`jf_companion_player_ontop`，默认开启），`openPlayer` 透传 `onTop` 对接伴侣 Go 端 `--mpv-ontop=yes` + `150MiB` 缓冲与 **512KB 4 路并发全片预读 + 边下边吐**；开启后全站（JAVDB + `ltxlib.dpdns.org`）点预告片自动跳过页内 `<video>` 播放并直调 IINA/mpv 置顶浮窗（伴侣离线 100% 降级回网页播），并在预告片弹窗页脚、CSP 播控面板与「伴侣服务」设置页提供双向同步开关。
 - **LTX 标签**：详情页「LTX破解」類別高亮；在女优作品、搜索、榜单、TOP250 等列表页，顶部 `LTX` 按钮可同步标签索引后切换「只看 LTX」(Shift+点击强制更新；设置里也有「立即同步 LTX 索引」)，命中影片加红框 / LTX 角标（同步会自动使用当前站点域名，javdb580 等镜像站请在该站登录；索引缓存 7 天）。
 - **收藏管理**、TOP250 / 热播榜入口、评论与清单加载、演员与影片信息、筛选、快捷搜索、无缝翻页等。
 

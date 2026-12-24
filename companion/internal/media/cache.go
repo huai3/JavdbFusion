@@ -25,20 +25,25 @@ import (
 )
 
 const (
-	// ChunkSize is the fixed disk cache shard size (2 MiB).
-	ChunkSize int64 = 2 * 1024 * 1024
+	// ChunkSize is the fixed disk cache shard size (512 KiB).
+	ChunkSize int64 = 512 * 1024
 
-	streamSigTTL       = 6 * time.Hour
-	maxPrefetchWorkers = 3
-	defaultMaxBytes    = 1024 * 1024 * 1024 // 1 GiB
-	defaultContentType = "video/mp4"
-	defaultDMMReferer  = "https://www.dmm.co.jp/"
-	defaultUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	metaFileName       = "meta.json"
-	chunkFetchTimeout  = 60 * time.Second
-	probeTimeout       = 30 * time.Second
-	maxCandidateURLs   = 8
-	retryBackoff       = 120 * time.Millisecond
+	streamSigTTL               = 6 * time.Hour
+	maxPrefetchWorkers         = 6
+	maxPerEntryPrefetch        = 4
+	maxFullPrefetchSize  int64 = 128 * 1024 * 1024 // 128 MiB
+	largeInitialPrefetch       = 7                 // chunks 1..7 (+ chunk 0 from probe = 4 MiB) + lastChunk
+	seekAheadChunks            = 8                 // 8 * 512 KiB = 4 MiB ahead
+	streamThroughBufSize       = 32 * 1024         // 32 KiB stream-through read buffer
+	defaultMaxBytes            = 1024 * 1024 * 1024 // 1 GiB
+	defaultContentType         = "video/mp4"
+	defaultDMMReferer          = "https://www.dmm.co.jp/"
+	defaultUserAgent           = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	metaFileName               = "meta.json"
+	chunkFetchTimeout          = 60 * time.Second
+	probeTimeout               = 30 * time.Second
+	maxCandidateURLs           = 8
+	retryBackoff               = 120 * time.Millisecond
 )
 
 var (
@@ -86,6 +91,7 @@ type entryMeta struct {
 	Referer      string   `json:"referer"`
 	UserAgent    string   `json:"userAgent"`
 	Code         string   `json:"code,omitempty"`
+	ChunkSize    int64    `json:"chunkSize,omitempty"`
 	TotalSize    int64    `json:"totalSize"`
 	ContentType  string   `json:"contentType"`
 	AcceptRanges bool     `json:"acceptRanges"`
@@ -109,9 +115,11 @@ type prefetchJob struct {
 }
 
 type sfCall struct {
-	done chan struct{}
-	size int64
-	err  error
+	done    chan struct{}
+	size    int64
+	err     error
+	waiters atomic.Int32
+	aborted bool // protected by Engine.sfMu
 }
 
 type probeCall struct {
@@ -122,10 +130,11 @@ type probeCall struct {
 
 // Engine manages a disk-backed, range-sharded HTTP video cache with smart prefetching.
 type Engine struct {
-	cacheDir string
-	maxBytes int64
-	token    string
-	client   *http.Client
+	cacheDir          string
+	maxBytes          int64
+	fullPrefetchLimit int64
+	token             string
+	client            *http.Client
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -145,13 +154,14 @@ type Engine struct {
 	probeMu sync.Mutex
 	probes  map[string]*probeCall
 
-	poolMu     sync.Mutex
-	poolCond   *sync.Cond
-	pending    []prefetchJob
-	queued     map[string]struct{}
-	running    int
-	poolClosed bool
-	wg         sync.WaitGroup
+	poolMu      sync.Mutex
+	poolCond    *sync.Cond
+	pending     []prefetchJob
+	queued      map[string]struct{}
+	running     int
+	runningByID map[string]int
+	poolClosed  bool
+	wg          sync.WaitGroup
 
 	hits            atomic.Int64
 	misses          atomic.Int64
@@ -185,18 +195,20 @@ func NewEngine(cacheDir string, maxBytes int64, token string, client *http.Clien
 	batchCtx, batchCancel := context.WithCancel(ctx)
 
 	e := &Engine{
-		cacheDir:    cacheDir,
-		maxBytes:    maxBytes,
-		token:       token,
-		client:      client,
-		ctx:         ctx,
-		cancel:      cancel,
-		entries:     make(map[string]*entry),
-		batchCtx:    batchCtx,
-		batchCancel: batchCancel,
-		flights:     make(map[string]*sfCall),
-		probes:      make(map[string]*probeCall),
-		queued:      make(map[string]struct{}),
+		cacheDir:          cacheDir,
+		maxBytes:          maxBytes,
+		fullPrefetchLimit: maxFullPrefetchSize,
+		token:             token,
+		client:            client,
+		ctx:               ctx,
+		cancel:            cancel,
+		entries:           make(map[string]*entry),
+		batchCtx:          batchCtx,
+		batchCancel:       batchCancel,
+		flights:           make(map[string]*sfCall),
+		probes:            make(map[string]*probeCall),
+		queued:            make(map[string]struct{}),
+		runningByID:       make(map[string]int),
 	}
 	e.poolCond = sync.NewCond(&e.poolMu)
 
@@ -300,6 +312,7 @@ func (e *Engine) Register(req RegisterReq) (RegisterResp, error) {
 					Referer:      referer,
 					UserAgent:    userAgent,
 					Code:         code,
+					ChunkSize:    ChunkSize,
 					Probed:       false,
 					LastAccess:   e.nextAccessLocked(),
 				},
@@ -536,6 +549,7 @@ func (e *Engine) tryProbeCandidate(
 			Referer:      attemptRef,
 			UserAgent:    userAgent,
 			Code:         code,
+			ChunkSize:    ChunkSize,
 			TotalSize:    total,
 			ContentType:  contentType,
 			AcceptRanges: true,
@@ -642,6 +656,7 @@ func (e *Engine) registerNonRange(
 		Referer:      referer,
 		UserAgent:    userAgent,
 		Code:         code,
+		ChunkSize:    ChunkSize,
 		TotalSize:    total,
 		ContentType:  contentType,
 		AcceptRanges: false,
@@ -750,6 +765,7 @@ func (e *Engine) ServeStream(w http.ResponseWriter, r *http.Request) {
 	endChunk := end / ChunkSize
 	flusher, _ := w.(http.Flusher)
 	headersSent := false
+	usedStreamThrough := false
 
 	for chunkIdx := startChunk; chunkIdx <= endChunk; chunkIdx++ {
 		if r.Context().Err() != nil {
@@ -774,24 +790,60 @@ func (e *Engine) ServeStream(w http.ResponseWriter, r *http.Request) {
 		f, err := e.openCachedChunk(ent, chunkIdx, expectedLen)
 		if err == nil {
 			e.hits.Add(1)
+			if chunkIdx == startChunk {
+				e.boostQueuedAhead(id, chunkIdx, meta.TotalSize)
+			}
 		} else {
 			e.misses.Add(1)
 			e.triggerMissPrefetch(id, chunkIdx, meta.TotalSize)
-			if err := e.fetchChunkSingleflight(r.Context(), id, chunkIdx, meta, false); err != nil {
-				if !headersSent {
-					if r.Context().Err() != nil {
+
+			if !usedStreamThrough {
+				usedStreamThrough = true
+				streamed, err := e.streamAndCacheChunk(
+					r.Context(), w, flusher, &headersSent,
+					hasRange, start, end, length, contentType,
+					meta, chunkIdx, readOffset, toCopy,
+				)
+				if streamed {
+					if err != nil {
 						return
 					}
-					http.Error(w, "upstream error", http.StatusBadGateway)
+					continue
 				}
-				return
-			}
-			f, err = os.Open(e.chunkPath(id, chunkIdx))
-			if err != nil {
-				if !headersSent {
-					http.Error(w, "cache read error", http.StatusInternalServerError)
+				if err != nil {
+					if !headersSent {
+						if r.Context().Err() != nil {
+							return
+						}
+						http.Error(w, "upstream error", http.StatusBadGateway)
+					}
+					return
 				}
-				return
+				// Another flight already owns this chunk (or it just appeared on disk).
+				f, err = e.openCachedChunk(ent, chunkIdx, expectedLen)
+				if err != nil {
+					if !headersSent {
+						http.Error(w, "cache read error", http.StatusInternalServerError)
+					}
+					return
+				}
+			} else {
+				if err := e.fetchChunkSingleflight(r.Context(), id, chunkIdx, meta, false); err != nil {
+					if !headersSent {
+						if r.Context().Err() != nil {
+							return
+						}
+						http.Error(w, "upstream error", http.StatusBadGateway)
+					}
+					return
+				}
+				f, err = os.Open(e.chunkPath(id, chunkIdx))
+				if err != nil {
+					if !headersSent {
+						http.Error(w, "cache read error", http.StatusInternalServerError)
+					}
+					return
+				}
 			}
 		}
 
@@ -929,7 +981,9 @@ func (e *Engine) fetchChunkSingleflight(
 
 	e.sfMu.Lock()
 	if call, ok := e.flights[key]; ok {
+		call.waiters.Add(1)
 		e.sfMu.Unlock()
+		defer call.waiters.Add(-1)
 		select {
 		case <-call.done:
 			return call.err
@@ -963,10 +1017,293 @@ func (e *Engine) fetchChunkSingleflight(
 	close(call.done)
 
 	e.sfMu.Lock()
-	delete(e.flights, key)
+	if e.flights[key] == call {
+		delete(e.flights, key)
+	}
 	e.sfMu.Unlock()
 
 	return fetchErr
+}
+
+// streamAndCacheChunk fetches a missing chunk and streams bytes belonging to
+// [readOffset, readOffset+toCopy) directly to w as 32KB slices arrive while
+// simultaneously buffering the full chunk to a temp file for atomic commit.
+// If another singleflight download for id:chunkIdx is already running, it waits
+// for that flight instead of issuing a duplicate upstream request and returns
+// streamed=false so the caller reads from disk cache.
+func (e *Engine) streamAndCacheChunk(
+	clientCtx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	headersSent *bool,
+	hasRange bool,
+	reqStart, reqEnd, reqLength int64,
+	contentType string,
+	meta entryMeta,
+	chunkIdx, readOffset, toCopy int64,
+) (streamed bool, retErr error) {
+	id := meta.ID
+	expectedLen := expectedChunkSize(meta.TotalSize, chunkIdx)
+	if expectedLen <= 0 {
+		return false, errInvalidRange
+	}
+	key := fmt.Sprintf("%s:%d", id, chunkIdx)
+
+	e.sfMu.Lock()
+	if existing, ok := e.flights[key]; ok {
+		existing.waiters.Add(1)
+		e.sfMu.Unlock()
+		defer existing.waiters.Add(-1)
+		select {
+		case <-existing.done:
+			return false, existing.err
+		case <-clientCtx.Done():
+			return false, clientCtx.Err()
+		}
+	}
+	call := &sfCall{done: make(chan struct{})}
+	e.flights[key] = call
+	e.sfMu.Unlock()
+
+	e.mu.Lock()
+	startGen := e.gen
+	parentCtx := e.ctx
+	closed := e.closed
+	e.mu.Unlock()
+
+	var fetchSize int64
+	var fetchErr error
+	defer func() {
+		call.size = fetchSize
+		call.err = fetchErr
+		close(call.done)
+		e.sfMu.Lock()
+		if e.flights[key] == call {
+			delete(e.flights, key)
+		}
+		e.sfMu.Unlock()
+	}()
+
+	if closed {
+		fetchErr = errEngineClosed
+		return false, fetchErr
+	}
+
+	// Re-check disk cache after claiming singleflight slot.
+	chunkPath := e.chunkPath(id, chunkIdx)
+	if info, err := os.Stat(chunkPath); err == nil && info.Size() == expectedLen {
+		if e.commitChunk(id, chunkIdx, info.Size(), startGen) {
+			fetchSize = info.Size()
+			return false, nil
+		}
+		fetchErr = errEntryEvicted
+		return false, fetchErr
+	}
+
+	fetchCtx, fetchCancel := context.WithTimeout(parentCtx, chunkFetchTimeout)
+	defer fetchCancel()
+
+	// Abort the upstream fetch only if this client cancels AND no peers joined the flight.
+	stopCancel := context.AfterFunc(clientCtx, func() {
+		e.sfMu.Lock()
+		if !call.aborted && call.waiters.Load() == 0 && e.flights[key] == call {
+			call.aborted = true
+			delete(e.flights, key)
+			e.sfMu.Unlock()
+			fetchCancel()
+			return
+		}
+		e.sfMu.Unlock()
+	})
+	defer stopCancel()
+
+	dir := e.entryDir(id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fetchErr = fmt.Errorf("media: create entry dir: %w", err)
+		return false, fetchErr
+	}
+
+	chunkStart := chunkIdx * ChunkSize
+	chunkEnd := chunkStart + expectedLen - 1
+
+	var resp *http.Response
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, meta.URL, nil)
+		if err != nil {
+			fetchErr = fmt.Errorf("media: build chunk request: %w", err)
+			return false, fetchErr
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", chunkStart, chunkEnd))
+		if meta.Referer != "" {
+			req.Header.Set("Referer", meta.Referer)
+		}
+		if meta.UserAgent != "" {
+			req.Header.Set("User-Agent", meta.UserAgent)
+		}
+
+		r, err := e.client.Do(req)
+		if err == nil {
+			resp = r
+			lastErr = nil
+			break
+		}
+		lastErr = fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, err)
+		if attempt == 0 && fetchCtx.Err() == nil && isRetryableNetErr(err) {
+			if !sleepWithContext(fetchCtx, retryBackoff) {
+				fetchErr = fmt.Errorf("media: fetch chunk %d: %w", chunkIdx, fetchCtx.Err())
+				return false, fetchErr
+			}
+			continue
+		}
+		break
+	}
+	if lastErr != nil {
+		fetchErr = lastErr
+		return false, fetchErr
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent {
+		if resp.StatusCode == http.StatusOK && meta.TotalSize == expectedLen && chunkStart == 0 {
+			// Acceptable when server sends 200 for a full single-chunk file.
+		} else {
+			fetchErr = fmt.Errorf("%w: chunk %d status %d", errUpstreamStatus, chunkIdx, resp.StatusCode)
+			return false, fetchErr
+		}
+	}
+
+	// Send response headers immediately upon receiving 206/200 so TTFB is minimal.
+	clientGone := clientCtx.Err() != nil
+	if !clientGone && !*headersSent {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Content-Length", strconv.FormatInt(reqLength, 10))
+		if hasRange {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", reqStart, reqEnd, meta.TotalSize))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		*headersSent = true
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	tmp, err := os.CreateTemp(dir, ".tmp-chunk-*")
+	if err != nil {
+		fetchErr = fmt.Errorf("media: create temp chunk: %w", err)
+		return *headersSent, fetchErr
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	sliceStart := readOffset
+	sliceEnd := readOffset + toCopy
+	buf := make([]byte, streamThroughBufSize)
+	var pos int64
+	var clientErr error
+	streamed = *headersSent
+
+	for {
+		nr, rerr := resp.Body.Read(buf)
+		if nr > 0 {
+			if pos+int64(nr) > expectedLen {
+				cleanupTmp()
+				fetchErr = fmt.Errorf("media: chunk %d exceeded expected size %d", chunkIdx, expectedLen)
+				return true, fetchErr
+			}
+			if _, werr := tmp.Write(buf[:nr]); werr != nil {
+				cleanupTmp()
+				fetchErr = fmt.Errorf("media: write temp chunk: %w", werr)
+				return true, fetchErr
+			}
+
+			if !clientGone {
+				chunkLo := pos
+				chunkHi := pos + int64(nr)
+				sendLo := chunkLo
+				if sliceStart > sendLo {
+					sendLo = sliceStart
+				}
+				sendHi := chunkHi
+				if sliceEnd < sendHi {
+					sendHi = sliceEnd
+				}
+				if sendHi > sendLo {
+					if cerr := clientCtx.Err(); cerr != nil {
+						clientGone = true
+						clientErr = cerr
+					} else {
+						if _, werr := w.Write(buf[sendLo-chunkLo : sendHi-chunkLo]); werr != nil {
+							clientGone = true
+							clientErr = werr
+						} else {
+							streamed = true
+							if flusher != nil {
+								flusher.Flush()
+							}
+						}
+					}
+				}
+			}
+			pos += int64(nr)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			cleanupTmp()
+			fetchErr = fmt.Errorf("media: stream chunk %d: %w", chunkIdx, rerr)
+			return streamed || *headersSent, fetchErr
+		}
+	}
+
+	if pos != expectedLen {
+		cleanupTmp()
+		fetchErr = fmt.Errorf("media: incomplete chunk write: got %d want %d", pos, expectedLen)
+		return streamed || *headersSent, fetchErr
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		fetchErr = fmt.Errorf("media: close temp chunk: %w", err)
+		return streamed || *headersSent, fetchErr
+	}
+
+	e.mu.Lock()
+	stillValid := !e.closed && e.gen == startGen
+	e.mu.Unlock()
+	if !stillValid {
+		_ = os.Remove(tmpPath)
+		fetchErr = errEntryEvicted
+		return streamed || *headersSent, fetchErr
+	}
+
+	if err := os.Rename(tmpPath, chunkPath); err != nil {
+		_ = os.Remove(tmpPath)
+		fetchErr = fmt.Errorf("media: commit chunk: %w", err)
+		return streamed || *headersSent, fetchErr
+	}
+	if !e.commitChunk(id, chunkIdx, pos, startGen) {
+		_ = os.Remove(chunkPath)
+		fetchErr = errEntryEvicted
+		return streamed || *headersSent, fetchErr
+	}
+	e.evictLRU(id)
+	fetchSize = pos
+
+	if clientErr != nil {
+		return true, clientErr
+	}
+	if clientGone {
+		return true, clientCtx.Err()
+	}
+	return true, nil
 }
 
 func (e *Engine) downloadChunk(
@@ -1102,7 +1439,31 @@ func (e *Engine) missingInitialPrefetchLocked(ent *entry) []int64 {
 		return nil
 	}
 	lastChunk := (ent.meta.TotalSize - 1) / ChunkSize
-	candidates := []int64{lastChunk, 1, 2}
+	limit := e.fullPrefetchLimit
+	if limit <= 0 {
+		limit = maxFullPrefetchSize
+	}
+
+	var candidates []int64
+	if ent.meta.TotalSize <= limit {
+		// Optimal full-prefetch order: moov tail chunk first, then sequential 1..lastChunk-1.
+		candidates = make([]int64, 0, lastChunk)
+		if lastChunk > 0 {
+			candidates = append(candidates, lastChunk)
+		}
+		for idx := int64(1); idx < lastChunk; idx++ {
+			candidates = append(candidates, idx)
+		}
+	} else {
+		candidates = make([]int64, 0, largeInitialPrefetch+1)
+		if lastChunk > 0 {
+			candidates = append(candidates, lastChunk)
+		}
+		for idx := int64(1); idx <= largeInitialPrefetch && idx <= lastChunk; idx++ {
+			candidates = append(candidates, idx)
+		}
+	}
+
 	seen := make(map[int64]struct{}, len(candidates))
 	var out []int64
 	for _, idx := range candidates {
@@ -1136,11 +1497,12 @@ func (e *Engine) triggerMissPrefetch(id string, chunkIdx, totalSize int64) {
 		e.mu.Unlock()
 		return
 	}
-	var out []int64
-	for _, idx := range []int64{chunkIdx + 1, chunkIdx + 2} {
-		if idx > lastChunk {
-			continue
-		}
+	maxAhead := chunkIdx + seekAheadChunks
+	if maxAhead > lastChunk {
+		maxAhead = lastChunk
+	}
+	out := make([]int64, 0, seekAheadChunks)
+	for idx := chunkIdx + 1; idx <= maxAhead; idx++ {
 		if _, cached := ent.chunks[idx]; cached {
 			continue
 		}
@@ -1151,48 +1513,151 @@ func (e *Engine) triggerMissPrefetch(id string, chunkIdx, totalSize int64) {
 	e.mu.Unlock()
 
 	if len(out) > 0 {
-		e.enqueuePrefetch(id, out, gen, batchCtx)
+		e.enqueuePrefetchPriority(id, out, gen, batchCtx, true)
 	}
 }
 
+func (e *Engine) boostQueuedAhead(id string, chunkIdx, totalSize int64) {
+	if totalSize <= 0 {
+		return
+	}
+	lastChunk := (totalSize - 1) / ChunkSize
+	maxAhead := chunkIdx + seekAheadChunks
+	if maxAhead > lastChunk {
+		maxAhead = lastChunk
+	}
+	if chunkIdx >= maxAhead {
+		return
+	}
+
+	e.poolMu.Lock()
+	defer e.poolMu.Unlock()
+	if e.poolClosed || len(e.pending) == 0 {
+		return
+	}
+	boostKeys := make(map[string]struct{}, maxAhead-chunkIdx)
+	for idx := chunkIdx + 1; idx <= maxAhead; idx++ {
+		key := fmt.Sprintf("%s:%d", id, idx)
+		if _, exists := e.queued[key]; exists {
+			boostKeys[key] = struct{}{}
+		}
+	}
+	if len(boostKeys) == 0 {
+		return
+	}
+	promoted := make([]prefetchJob, 0, len(boostKeys))
+	remaining := make([]prefetchJob, 0, len(e.pending))
+	for _, job := range e.pending {
+		key := fmt.Sprintf("%s:%d", job.id, job.chunkIdx)
+		if _, ok := boostKeys[key]; ok {
+			promoted = append(promoted, job)
+		} else {
+			remaining = append(remaining, job)
+		}
+	}
+	// Preserve ascending chunk order among promoted jobs.
+	sort.SliceStable(promoted, func(i, j int) bool {
+		return promoted[i].chunkIdx < promoted[j].chunkIdx
+	})
+	e.pending = append(promoted, remaining...)
+}
+
 func (e *Engine) enqueuePrefetch(id string, chunks []int64, gen uint64, ctx context.Context) {
+	e.enqueuePrefetchPriority(id, chunks, gen, ctx, false)
+}
+
+func (e *Engine) enqueuePrefetchPriority(id string, chunks []int64, gen uint64, ctx context.Context, front bool) {
+	if len(chunks) == 0 {
+		return
+	}
 	e.poolMu.Lock()
 	defer e.poolMu.Unlock()
 	if e.poolClosed {
 		return
 	}
+	if !front {
+		for _, idx := range chunks {
+			key := fmt.Sprintf("%s:%d", id, idx)
+			if _, exists := e.queued[key]; exists {
+				continue
+			}
+			e.queued[key] = struct{}{}
+			e.pending = append(e.pending, prefetchJob{
+				id:       id,
+				chunkIdx: idx,
+				gen:      gen,
+				ctx:      ctx,
+			})
+		}
+		e.poolCond.Broadcast()
+		return
+	}
+
+	boostKeys := make(map[string]struct{}, len(chunks))
+	boostJobs := make([]prefetchJob, 0, len(chunks))
 	for _, idx := range chunks {
 		key := fmt.Sprintf("%s:%d", id, idx)
-		if _, exists := e.queued[key]; exists {
+		if _, dup := boostKeys[key]; dup {
 			continue
 		}
+		boostKeys[key] = struct{}{}
 		e.queued[key] = struct{}{}
-		e.pending = append(e.pending, prefetchJob{
+		boostJobs = append(boostJobs, prefetchJob{
 			id:       id,
 			chunkIdx: idx,
 			gen:      gen,
 			ctx:      ctx,
 		})
 	}
+	remaining := make([]prefetchJob, 0, len(e.pending))
+	for _, job := range e.pending {
+		key := fmt.Sprintf("%s:%d", job.id, job.chunkIdx)
+		if _, promoted := boostKeys[key]; promoted {
+			continue
+		}
+		remaining = append(remaining, job)
+	}
+	e.pending = append(boostJobs, remaining...)
 	e.poolCond.Broadcast()
+}
+
+func (e *Engine) nextRunnablePrefetchJobLocked() (prefetchJob, bool) {
+	for i, job := range e.pending {
+		if e.runningByID[job.id] < maxPerEntryPrefetch {
+			copy(e.pending[i:], e.pending[i+1:])
+			e.pending[len(e.pending)-1] = prefetchJob{}
+			e.pending = e.pending[:len(e.pending)-1]
+			return job, true
+		}
+	}
+	return prefetchJob{}, false
 }
 
 func (e *Engine) prefetchWorker() {
 	defer e.wg.Done()
 	for {
 		e.poolMu.Lock()
-		for len(e.pending) == 0 && !e.poolClosed {
+		var job prefetchJob
+		for {
+			if e.poolClosed && len(e.pending) == 0 {
+				e.poolMu.Unlock()
+				return
+			}
+			var ok bool
+			job, ok = e.nextRunnablePrefetchJobLocked()
+			if ok {
+				break
+			}
+			if e.poolClosed {
+				e.poolMu.Unlock()
+				return
+			}
 			e.poolCond.Wait()
 		}
-		if e.poolClosed && len(e.pending) == 0 {
-			e.poolMu.Unlock()
-			return
-		}
-		job := e.pending[0]
-		e.pending = e.pending[1:]
 		key := fmt.Sprintf("%s:%d", job.id, job.chunkIdx)
 		delete(e.queued, key)
 		e.running++
+		e.runningByID[job.id]++
 		e.prefetchRunning.Add(1)
 		e.poolMu.Unlock()
 
@@ -1201,6 +1666,11 @@ func (e *Engine) prefetchWorker() {
 		e.prefetchRunning.Add(-1)
 		e.poolMu.Lock()
 		e.running--
+		if e.runningByID[job.id] <= 1 {
+			delete(e.runningByID, job.id)
+		} else {
+			e.runningByID[job.id]--
+		}
 		e.poolCond.Broadcast()
 		e.poolMu.Unlock()
 	}
@@ -1406,6 +1876,11 @@ func (e *Engine) loadFromDisk() error {
 		}
 		var meta entryMeta
 		if err := json.Unmarshal(raw, &meta); err != nil || meta.URL == "" {
+			continue
+		}
+		if meta.ChunkSize != ChunkSize {
+			log.Printf("[media] purging legacy cache dir %s (chunkSize=%d want=%d)", id, meta.ChunkSize, ChunkSize)
+			_ = os.RemoveAll(dir)
 			continue
 		}
 		meta.ID = id

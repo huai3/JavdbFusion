@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.483-appletv-pro
+// @version      7.490-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -210,7 +210,7 @@
     ensureImageNoReferrer();
     try { setupImgFallbackDelegation(); } catch (e) {}
   }
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.483-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.490-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -30410,7 +30410,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         token: 'jf_companion_token',
         videoProxy: 'jf_companion_video_proxy',
         queue115: 'jf_companion_115_queue',
-        player: 'jf_companion_player'
+        player: 'jf_companion_player',
+        defaultIina: 'jf_companion_default_iina',
+        playerOnTop: 'jf_companion_player_ontop'
       };
       const OFFLINE_COOLDOWN_MS = 20000;
       let offlineUntil = 0;
@@ -30429,7 +30431,9 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           token: String(GM_getValue(KEYS.token, '') || '').trim(),
           videoProxy: GM_getValue(KEYS.videoProxy, true) !== false,
           queue115: GM_getValue(KEYS.queue115, true) !== false,
-          player: pl === 'mpv' ? 'mpv' : 'iina'
+          player: pl === 'mpv' ? 'mpv' : 'iina',
+          defaultIina: GM_getValue(KEYS.defaultIina, false) === true,
+          playerOnTop: GM_getValue(KEYS.playerOnTop, true) !== false
         };
       }
       function setConf(k, v) {
@@ -30560,6 +30564,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return req('POST', '/api/player/open', {
           url: String(p.url || ''),
           player: p.player || c.player || 'iina',
+          onTop: p.onTop !== undefined ? Boolean(p.onTop) : Boolean(c.playerOnTop),
           referer: p.referer !== undefined ? String(p.referer || '') : guessReferer(p.url),
           userAgent: String(p.userAgent || ''),
           title: String(p.title || '')
@@ -31968,6 +31973,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const isLtxAutoIinaEnabled = function () {
         try { return GM_getValue('jf_ltxlib_auto_iina', false) === true; } catch (e) { return false; }
       };
+      const isGlobalDefaultIina = function () {
+        if (!CompanionClient.isActive()) return false;
+        if (CompanionClient.conf().defaultIina) return true;
+        return isCspMode && isLtxAutoIinaEnabled();
+      };
       const buildCompanionPlayerUrl = function (streamUrl, codeStr) {
         const raw = String(streamUrl || '').trim();
         if (!raw) return '';
@@ -31977,7 +31987,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         }
         return pu;
       };
-      const initPlLabel = CompanionClient.conf().player === 'mpv' ? 'mpv' : 'IINA';
+      const initCompConf = CompanionClient.conf();
+      const initPlLabel = initCompConf.player === 'mpv' ? 'mpv' : 'IINA';
+      const initDefaultIinaChecked = isCspMode ? (initCompConf.defaultIina || isLtxAutoIinaEnabled()) : initCompConf.defaultIina;
+      const initPlayerOnTopChecked = initCompConf.playerOnTop;
 
       const overlay = document.createElement('div');
       overlay.className = 'jf-trailer-overlay';
@@ -32010,17 +32023,27 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
                     '<button type="button" class="jf-trailer-csp-btn is-secondary" id="jfTrailerCspExt">▶ ' + initPlLabel + ' 硬解播放</button>' +
                     '<button type="button" class="jf-trailer-csp-btn is-ghost" id="jfTrailerCspTab">↗ 新标签直播原链</button>' +
                   '</div>' +
-                  '<label class="jf-trailer-csp-auto">' +
-                    '<input type="checkbox" id="jfTrailerLtxAutoIina"' + (isLtxAutoIinaEnabled() ? ' checked' : '') + '>' +
-                    '<span>在 ltxlib 点预告片时，解析到片源后自动用 ' + initPlLabel + ' 播放</span>' +
-                  '</label>' +
+                  '<div class="jf-trailer-csp-opts">' +
+                    '<label class="jf-trailer-csp-auto">' +
+                      '<input type="checkbox" id="jfTrailerLtxAutoIina"' + (initDefaultIinaChecked ? ' checked' : '') + '>' +
+                      '<span class="jf-pl-default-txt">默认直调 ' + initPlLabel + '</span>' +
+                    '</label>' +
+                    '<label class="jf-trailer-csp-auto">' +
+                      '<input type="checkbox" id="jfTrailerCspOnTop"' + (initPlayerOnTopChecked ? ' checked' : '') + '>' +
+                      '<span class="jf-pl-ontop-txt">' + initPlLabel + ' 置顶浮窗</span>' +
+                    '</label>' +
+                  '</div>' +
                 '</div>'
               : '') +
             '<div class="jf-trailer-loading" id="jfTrailerLoading"><div class="jf-spinner"></div><div>正在后台解析片源…</div></div>' +
           '</div>' +
           '<div class="jf-trailer-foot">' +
             '<span class="jf-trailer-foot-hint" id="jfTrailerHint">' + (isCspMode ? 'CSP 友好模式：已跳过页内 <video> 加载，推荐伴侣小窗或本地播放器。' : '默认不自动播放；解析在后台进行，关闭弹窗不会中断。') + '</span>' +
-            '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerAuto"' + (TrConf.autoplay ? ' checked' : '') + '> 自动播放</label>' +
+            '<div class="jf-trailer-foot-opts">' +
+              '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerDefaultIina"' + (initDefaultIinaChecked ? ' checked' : '') + '><span class="jf-pl-default-txt">默认直调 ' + initPlLabel + '</span></label>' +
+              '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerPlayerOnTop"' + (initPlayerOnTopChecked ? ' checked' : '') + '><span class="jf-pl-ontop-txt">' + initPlLabel + ' 置顶浮窗</span></label>' +
+              '<label class="jf-trailer-auto"' + (isCspMode ? ' hidden' : '') + '><input type="checkbox" id="jfTrailerAuto"' + (TrConf.autoplay ? ' checked' : '') + '> 自动播放</label>' +
+            '</div>' +
           '</div>' +
         '</div>';
       document.body.appendChild(overlay);
@@ -32062,6 +32085,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const pipBtn = overlay.querySelector('#jfTrailerPip');
       const extBtn = overlay.querySelector('#jfTrailerExt');
       const autoBox = overlay.querySelector('#jfTrailerAuto');
+      const footDefaultIinaBox = overlay.querySelector('#jfTrailerDefaultIina');
+      const footOnTopBox = overlay.querySelector('#jfTrailerPlayerOnTop');
       const cspPanel = overlay.querySelector('#jfTrailerCsp');
       const cspBadge = overlay.querySelector('#jfTrailerCspBadge');
       const cspMeta = overlay.querySelector('#jfTrailerCspMeta');
@@ -32069,6 +32094,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       const cspExtBtn = overlay.querySelector('#jfTrailerCspExt');
       const cspTabBtn = overlay.querySelector('#jfTrailerCspTab');
       const cspAutoIinaBox = overlay.querySelector('#jfTrailerLtxAutoIina');
+      const cspOnTopBox = overlay.querySelector('#jfTrailerCspOnTop');
       if (isCspMode) {
         video.hidden = true;
         video.style.display = 'none';
@@ -32264,7 +32290,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         try {
           let playUrl = s._companionStreamUrl || '';
           const isPubMp4 = /^https?:\/\//i.test(s.url) && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
-          if (!playUrl && isPubMp4 && c.videoProxy && CompanionClient.isActive()) {
+          if (!playUrl && isPubMp4 && c.videoProxy && CompanionClient.isActive() && !s._cspRegisterError) {
             const reg = await CompanionClient.registerMedia({
               url: s.url,
               fallbackUrls: collectFallbackUrls(s),
@@ -32282,6 +32308,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           const res = await CompanionClient.openPlayer({
             url: playUrl,
             player: c.player,
+            onTop: c.playerOnTop,
             referer: (playUrl === s.url) ? CompanionClient.guessReferer(s.url) : '',
             title: code
           });
@@ -32289,8 +32316,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             if (!isCspMode) {
               try { if (!video.paused) video.pause(); } catch (e) {}
             }
-            ftoast('🎬 已拉起 ' + plLabel + ' 播放' + (playUrl !== s.url ? '（本地缓存流）' : ''));
-            if (isCspMode) hintEl.textContent = '已拉起 ' + plLabel + ' 播放 ' + code + (playUrl !== s.url ? '（本地缓存流）' : '');
+            const proxied = playUrl !== s.url;
+            const winLabel = c.playerOnTop ? (plLabel + ' 置顶浮窗') : plLabel;
+            const tail = proxied ? '（全片并发预读中）' : '';
+            ftoast('🎬 已在 ' + winLabel + ' 播放 ' + code + tail);
+            hintEl.textContent = '已在 ' + winLabel + ' 播放 ' + code + '，切换上方线路可立即换源，按 Esc 关闭面板';
             return true;
           }
           if (!isAuto) ftoast('❌ 拉起 ' + plLabel + ' 失败：' + ((res && res.error) || '伴侣未响应'));
@@ -32374,14 +32404,39 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         });
       };
 
-      const maybeAutoLaunchIina = function (s) {
-        if (!isCspMode || closed || autoIinaTriggered) return;
-        if (!isLtxAutoIinaEnabled()) return;
-        if (!s || !s.url || s.unverified || s._dead) return;
-        if (!CompanionClient.isActive()) return;
+      const maybeAutoLaunchIina = function (s, allowUnverifiedFallback) {
+        if (closed || autoIinaTriggered) return;
+        if (!isGlobalDefaultIina()) return;
+        if (!s || !s.url || s._dead) return;
+        if (s.unverified && !allowUnverifiedFallback) return;
         if (s._cspRegistering) return;
         autoIinaTriggered = true;
         launchExternalPlayer(s, true, null);
+      };
+      const syncDefaultIinaToggle = function (on) {
+        CompanionClient.setConf(CompanionClient.KEYS.defaultIina, on);
+        if (isCspMode) {
+          try { GM_setValue('jf_ltxlib_auto_iina', on); } catch (e) {}
+        }
+        if (footDefaultIinaBox) footDefaultIinaBox.checked = on;
+        if (cspAutoIinaBox) cspAutoIinaBox.checked = on;
+        const plLabel = CompanionClient.conf().player === 'mpv' ? 'mpv' : 'IINA';
+        if (on && !CompanionClient.isConfigured()) {
+          hintEl.textContent = '已开启默认直调 ' + plLabel + '（请先在「伴侣服务」开启并填 Token，离线自动降级网页播）';
+        } else {
+          hintEl.textContent = on
+            ? ('已开启：解析到片源后默认直调 ' + plLabel + (CompanionClient.conf().playerOnTop ? ' 置顶浮窗' : '') + ' 播放')
+            : ('已关闭默认直调 ' + plLabel + ' 播放');
+        }
+      };
+      const syncPlayerOnTopToggle = function (on) {
+        CompanionClient.setConf(CompanionClient.KEYS.playerOnTop, on);
+        if (footOnTopBox) footOnTopBox.checked = on;
+        if (cspOnTopBox) cspOnTopBox.checked = on;
+        const plLabel = CompanionClient.conf().player === 'mpv' ? 'mpv' : 'IINA';
+        hintEl.textContent = on
+          ? ('已开启 ' + plLabel + ' 窗口置顶浮窗（悬浮在浏览器上方）')
+          : ('已关闭 ' + plLabel + ' 窗口置顶浮窗');
       };
 
       video.addEventListener('volumechange', function () { TrConf.volume = video.volume; });
@@ -32389,6 +32444,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         extBtn.addEventListener('click', function () {
           launchExternalPlayer(sources[idx], false, extBtn);
         });
+      }
+      if (footDefaultIinaBox) {
+        footDefaultIinaBox.addEventListener('change', function () { syncDefaultIinaToggle(!!footDefaultIinaBox.checked); });
+      }
+      if (footOnTopBox) {
+        footOnTopBox.addEventListener('change', function () { syncPlayerOnTopToggle(!!footOnTopBox.checked); });
       }
       if (isCspMode) {
         if (cspWinBtn) cspWinBtn.addEventListener('click', openCompanionWindow);
@@ -32402,14 +32463,10 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           });
         }
         if (cspAutoIinaBox) {
-          cspAutoIinaBox.addEventListener('change', function () {
-            const on = !!cspAutoIinaBox.checked;
-            try { GM_setValue('jf_ltxlib_auto_iina', on); } catch (e) {}
-            const plLabel = CompanionClient.conf().player === 'mpv' ? 'mpv' : 'IINA';
-            hintEl.textContent = on
-              ? ('已开启：在 ltxlib 解析到已验证片源后自动用 ' + plLabel + ' 播放')
-              : ('已关闭自动用 ' + plLabel + ' 播放');
-          });
+          cspAutoIinaBox.addEventListener('change', function () { syncDefaultIinaToggle(!!cspAutoIinaBox.checked); });
+        }
+        if (cspOnTopBox) {
+          cspOnTopBox.addEventListener('change', function () { syncPlayerOnTopToggle(!!cspOnTopBox.checked); });
         }
       }
       if (!document.pictureInPictureEnabled || typeof video.requestPictureInPicture !== 'function') pipBtn.hidden = true;
@@ -32550,7 +32607,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           video.dataset.jfSrc = playUrl;
           video.dataset.jfProxy = isProxy ? '1' : '';
           video.referrerPolicy = isProxy ? 'no-referrer' : (isHlsUrl(playUrl) ? 'origin' : 'no-referrer');
-          video.preload = opts.play ? 'auto' : 'metadata';
+          video.preload = opts.skipPreload ? 'none' : (opts.play ? 'auto' : 'metadata');
           video.src = playUrl;
           video.load();
           // 未验证猜测直链快速切换：仅在用户主动播放中 4.5s 无元数据才切下一条，不误杀慢源且不计入域名错误
@@ -32624,32 +32681,41 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
                   ? '本地秒拖缓存已就绪，点击「影院小窗秒拖播放」即可秒开。'
                   : '已就绪，可通过 IINA 或新标签直播原链播放。';
               }
-              maybeAutoLaunchIina(s);
+              maybeAutoLaunchIina(s, resolutionComplete && !sources.some(function (x) { return !x.unverified && !x._dead; }));
             }).catch(function () {
               s._cspRegistering = false;
               s._cspRegisterError = 'register_failed';
               if (closed) return;
               if (sources[idx] === s) renderCspPanel();
-              maybeAutoLaunchIina(s);
+              maybeAutoLaunchIina(s, resolutionComplete && !sources.some(function (x) { return !x.unverified && !x._dead; }));
             });
           } else {
             renderCspPanel();
             hintEl.textContent = s._companionPlayerUrl
               ? '本地秒拖缓存已就绪，点击「影院小窗秒拖播放」即可秒开。'
               : (CompanionClient.isActive() ? '已就绪，请选择小窗 / 本地播放器 / 新标签打开。' : '伴侣离线：点击「新标签直播原链」直接由 Chrome 播放。');
-            maybeAutoLaunchIina(s);
+            maybeAutoLaunchIina(s, resolutionComplete && !sources.some(function (x) { return !x.unverified && !x._dead; }));
           }
           return;
         }
         const prevTime = (typeof opts.seekTo === 'number')
           ? opts.seekTo
           : ((started && isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : resumeTime);
+        const autoExt = isGlobalDefaultIina();
+        const effOpts = autoExt ? Object.assign({}, opts, { play: false, skipPreload: true }) : opts;
+        const allowFallback = resolutionComplete && !sources.some(function (x) { return !x.unverified && !x._dead; });
+        const afterExternal = function () {
+          if (closed || sources[idx] !== s || !autoExt) return;
+          if (!autoIinaTriggered) maybeAutoLaunchIina(s, allowFallback);
+          else if (opts.manual) launchExternalPlayer(s, false, null);
+        };
         const canUseProxy = !opts.skipProxy && !s._skipProxyOnce &&
           CompanionClient.isActive() && CompanionClient.conf().videoProxy &&
           /^https?:\/\//i.test(s.url || '') && !isHlsUrl(s.url) && !CompanionClient.isLocalLoopbackUrl(s.url);
         const myProxyToken = ++proxyReqToken;
         if (canUseProxy && s._companionStreamUrl) {
-          applyVideoSource(s, s._companionStreamUrl, true, opts, prevTime);
+          applyVideoSource(s, s._companionStreamUrl, true, effOpts, prevTime);
+          afterExternal();
           return;
         }
         if (canUseProxy) {
@@ -32663,17 +32729,22 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             if (closed || myProxyToken !== proxyReqToken || sources[idx] !== s) return;
             if (reg && reg.ok && reg.streamUrl) {
               s._companionStreamUrl = reg.streamUrl;
-              applyVideoSource(s, reg.streamUrl, true, opts, prevTime);
+              applyVideoSource(s, reg.streamUrl, true, effOpts, prevTime);
             } else {
-              applyVideoSource(s, s.url, false, opts, prevTime);
+              s._cspRegisterError = (reg && reg.error) || 'register_failed';
+              applyVideoSource(s, s.url, false, effOpts, prevTime);
             }
+            afterExternal();
           }).catch(function () {
             if (closed || myProxyToken !== proxyReqToken || sources[idx] !== s) return;
-            applyVideoSource(s, s.url, false, opts, prevTime);
+            s._cspRegisterError = 'register_failed';
+            applyVideoSource(s, s.url, false, effOpts, prevTime);
+            afterExternal();
           });
           return;
         }
-        applyVideoSource(s, s.url, false, opts, prevTime);
+        applyVideoSource(s, s.url, false, effOpts, prevTime);
+        afterExternal();
       };
       const showDiag = function (kind) {
         clearStallTimer();
@@ -32979,13 +33050,16 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         // 用户已主动拖动过进度条/操作后，不再强行覆盖当前 video.src
         const needUpgrade = !started && !userInteracted && cur && cur.unverified && hasVerifiedAlive;
         const needSelect = isCspMode ? (!cspSelected || currentDead || needUpgrade) : (!sourceLoaded || currentDead || needUpgrade || (hadFailed && hasNewVerified));
+        const autoToExternal = isGlobalDefaultIina();
         if (sources.length && needSelect) {
           const prefer = preferredIndex();
           const target = prefer >= 0 ? prefer : 0;
-          selectSource(target, { play: isCspMode ? false : (started || TrConf.autoplay), resetFail: hasNewVerified });
+          selectSource(target, { play: (isCspMode || autoToExternal) ? false : (started || TrConf.autoplay), resetFail: hasNewVerified });
         } else if (isCspMode && sources.length) {
           renderCspPanel();
-          maybeAutoLaunchIina(sources[idx]);
+          maybeAutoLaunchIina(sources[idx], resolutionComplete && !hasVerifiedAlive);
+        } else if (autoToExternal && sources.length) {
+          maybeAutoLaunchIina(sources[idx], resolutionComplete && !hasVerifiedAlive);
         }
         renderRoutes();
         if (sources.length && !resolutionComplete) {
@@ -33021,7 +33095,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         renderRoutes();
         if (isCspMode) {
           renderCspPanel();
-          hintEl.textContent = sources.length + ' 条线路 · 已就绪（CSP 友好模式：推荐影院小窗或本地播放器）';
+          if (isGlobalDefaultIina() && !autoIinaTriggered) {
+            maybeAutoLaunchIina(sources[idx], true);
+          } else if (!autoIinaTriggered) {
+            hintEl.textContent = sources.length + ' 条线路 · 已就绪（CSP 友好模式：推荐影院小窗或本地播放器）';
+          }
+        } else if (isGlobalDefaultIina()) {
+          if (!autoIinaTriggered) maybeAutoLaunchIina(sources[idx], true);
         } else {
           hintEl.textContent = sources.length + ' 条线路 · 已就绪（默认暂停，点▶播放）';
           if (TrConf.autoplay && !started) playCurrent();
@@ -36403,11 +36483,13 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         };
 
         body.innerHTML =
-          '<div class="jf-set-sec">连接本机 Go 伴侣代理（默认 <code>http://127.0.0.1:18755</code>），提供预告片磁盘分片预读秒拖缓存、一键 IINA/mpv 硬解播放与 115 持久化守护队列（关网页照跑）。<b>默认关闭，伴侣离线或超时时 100% 自动降级回纯油猴逻辑。</b></div>' +
+          '<div class="jf-set-sec">连接本机 Go 伴侣代理（默认 <code>http://127.0.0.1:18755</code>），提供 <b>512KB 4 路并发全片预读 + 边下边吐</b>、<b>IINA 置顶浮窗</b>硬解播放与 115 持久化守护队列（关网页照跑）。<b>默认关闭，伴侣离线或超时时 100% 自动降级回纯油猴逻辑。</b></div>' +
           '<div class="jf-set-grid">' +
             '<label class="jf-set-row" style="grid-column:1/-1;font-weight:650;"><input type="checkbox" id="jfCompEnabled" ' + (c.enabled ? 'checked' : '') + '> 启用本机伴侣服务（总开关）</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfCompVideoProxy" ' + (c.videoProxy ? 'checked' : '') + '> 视频本地分片秒拖缓存</label>' +
             '<label class="jf-set-row"><input type="checkbox" id="jfComp115Queue" ' + (c.queue115 ? 'checked' : '') + '> 115 本机持久化守护队列</label>' +
+            '<label class="jf-set-row" style="grid-column:1/-1;"><input type="checkbox" id="jfCompDefaultIina" ' + (c.defaultIina ? 'checked' : '') + '> 全站预告片默认直调 IINA/mpv（伴侣离线自动降级网页播）</label>' +
+            '<label class="jf-set-row" style="grid-column:1/-1;"><input type="checkbox" id="jfCompPlayerOnTop" ' + (c.playerOnTop ? 'checked' : '') + '> IINA/mpv 窗口置顶浮窗（悬浮在浏览器上方，复用单窗口秒切）</label>' +
           '</div>' +
           '<label class="jf-set-row" style="justify-content:space-between;gap:12px;margin:4px 0 8px;">' +
             '<span>播放器顶栏一键直调</span>' +
@@ -36571,10 +36653,22 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         body.querySelector('#jfComp115Queue').addEventListener('change', function (e) {
           CompanionClient.setConf(CompanionClient.KEYS.queue115, e.target.checked);
         });
+        body.querySelector('#jfCompDefaultIina').addEventListener('change', function (e) {
+          CompanionClient.setConf(CompanionClient.KEYS.defaultIina, e.target.checked);
+          if (!e.target.checked && IS_LTXLIB_SITE) {
+            try { GM_setValue('jf_ltxlib_auto_iina', false); } catch (err) {}
+          }
+        });
+        body.querySelector('#jfCompPlayerOnTop').addEventListener('change', function (e) {
+          CompanionClient.setConf(CompanionClient.KEYS.playerOnTop, e.target.checked);
+        });
         body.querySelector('#jfCompPlayer').addEventListener('change', function (e) {
           CompanionClient.setConf(CompanionClient.KEYS.player, e.target.value);
+          const plLabel = e.target.value === 'mpv' ? 'mpv' : 'IINA';
           const extBtn = document.getElementById('jfTrailerExt');
-          if (extBtn) extBtn.textContent = e.target.value === 'mpv' ? '▶ mpv' : '▶ IINA';
+          if (extBtn) extBtn.textContent = '▶ ' + plLabel;
+          document.querySelectorAll('.jf-pl-default-txt').forEach(function (el) { el.textContent = '默认直调 ' + plLabel; });
+          document.querySelectorAll('.jf-pl-ontop-txt').forEach(function (el) { el.textContent = plLabel + ' 置顶浮窗'; });
         });
         urlEl.addEventListener('change', function () {
           CompanionClient.setConf(CompanionClient.KEYS.url, urlEl.value);
@@ -36747,7 +36841,8 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '.jf-trailer-csp-btn.is-secondary{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.24);color:#fff;}',
         '.jf-trailer-csp-btn.is-ghost{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.16);color:rgba(245,245,247,.9);}',
         '.jf-trailer-csp-btn.is-offline{opacity:.6;}',
-        '.jf-trailer-csp-auto{display:inline-flex;align-items:center;gap:7px;margin-top:2px;font-size:12px;color:rgba(245,245,247,.74);cursor:pointer;user-select:none;}',
+        '.jf-trailer-csp-opts{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;margin-top:2px;}',
+        '.jf-trailer-csp-auto{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:rgba(245,245,247,.86);cursor:pointer;user-select:none;}',
         '.jf-trailer-csp-auto input{accent-color:var(--e-accent,#00a4dc);}',
         /* 多线路条 + 默认暂停的大播放按钮 */
         '.jf-trailer-routes{display:flex;gap:6px;overflow-x:auto;padding:9px 14px;border-bottom:1px solid rgba(255,255,255,.07);scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.15) transparent;}',
@@ -36771,10 +36866,12 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         '.jf-trailer-playbtn[hidden]{display:none!important;}',
         '.jf-trailer-buffering{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:4;padding:5px 12px;border-radius:999px;background:rgba(0,0,0,.62);border:1px solid rgba(255,255,255,.18);color:#fff;font-size:12px;font-weight:600;pointer-events:none;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);}',
         '.jf-trailer-buffering[hidden]{display:none!important;}',
-        '.jf-trailer-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;border-top:1px solid rgba(255,255,255,.07);font-size:12px;color:rgba(255,255,255,.66);}',
-        '.jf-trailer-foot-hint{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-        '.jf-trailer-auto{display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;color:rgba(255,255,255,.8);}',
+        '.jf-trailer-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;border-top:1px solid rgba(255,255,255,.07);font-size:12px;color:rgba(255,255,255,.76);}',
+        '.jf-trailer-foot-hint{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 auto;}',
+        '.jf-trailer-foot-opts{display:flex;align-items:center;gap:12px;flex:0 0 auto;flex-wrap:wrap;justify-content:flex-end;}',
+        '.jf-trailer-auto{display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;color:rgba(255,255,255,.9);font-weight:500;}',
         '.jf-trailer-auto input{accent-color:var(--e-accent,#00a4dc);}',
+        '.jf-trailer-auto[hidden]{display:none!important;}',
         '@media (max-width:640px){.jf-trailer-card{width:100%;}.jf-trailer-foot{flex-wrap:wrap;}}',
         '.jf-spinner{width:34px;height:34px;border-radius:50%;border:3px solid rgba(255,255,255,.15);border-top-color:var(--e-accent,#00a4dc);animation:jfSpin .8s linear infinite;}',
         '@keyframes jfSpin{to{transform:rotate(360deg);}}',

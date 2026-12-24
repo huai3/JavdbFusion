@@ -18,6 +18,7 @@ type OpenReq struct {
 	Referer   string `json:"referer"`
 	UserAgent string `json:"userAgent"`
 	Title     string `json:"title"`
+	OnTop     bool   `json:"onTop,omitempty"`
 }
 
 func defaultResolver(target string) (string, bool) {
@@ -94,10 +95,10 @@ func BuildCommand(req OpenReq, resolver func(string) (string, bool)) (bin string
 	switch name {
 	case "iina":
 		if p, ok := resolver(macOSIINACLI); ok {
-			return p, buildIINAArgs(req.URL, referer, ua, title), "iina-cli", nil
+			return p, buildIINAArgs(req.URL, referer, ua, title, req.OnTop), "iina-cli", nil
 		}
 		if p, ok := resolver("iina-cli"); ok {
-			return p, buildIINAArgs(req.URL, referer, ua, title), "iina-cli", nil
+			return p, buildIINAArgs(req.URL, referer, ua, title, req.OnTop), "iina-cli", nil
 		}
 		if p, ok := resolver("open"); ok {
 			return p, []string{"-a", "IINA", req.URL}, "iina-open", nil
@@ -109,7 +110,7 @@ func BuildCommand(req OpenReq, resolver func(string) (string, bool)) (bin string
 		if !ok {
 			return "", nil, "", errors.New("mpv player not found in PATH")
 		}
-		return p, buildMPVArgs(req.URL, referer, ua, title), "mpv", nil
+		return p, buildMPVArgs(req.URL, referer, ua, title, req.OnTop), "mpv", nil
 
 	default:
 		return "", nil, "", fmt.Errorf("unsupported player %q (supported: iina, mpv)", req.Player)
@@ -125,8 +126,16 @@ func isLoopbackMediaURL(raw string) bool {
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-func buildIINAArgs(mediaURL, referer, ua, title string) []string {
-	args := []string{"--no-stdin"}
+func buildIINAArgs(mediaURL, referer, ua, title string, onTop bool) []string {
+	args := []string{
+		"--no-stdin",
+		"--mpv-cache=yes",
+		"--mpv-demuxer-max-bytes=150MiB",
+		"--mpv-demuxer-readahead-secs=60",
+	}
+	if onTop {
+		args = append(args, "--mpv-ontop=yes")
+	}
 	local := isLoopbackMediaURL(mediaURL)
 	if !local && referer != "" {
 		args = append(args, "--mpv-http-header-fields=Referer: "+referer)
@@ -141,8 +150,15 @@ func buildIINAArgs(mediaURL, referer, ua, title string) []string {
 	return args
 }
 
-func buildMPVArgs(mediaURL, referer, ua, title string) []string {
-	args := make([]string, 0, 4)
+func buildMPVArgs(mediaURL, referer, ua, title string, onTop bool) []string {
+	args := []string{
+		"--cache=yes",
+		"--demuxer-max-bytes=150MiB",
+		"--demuxer-readahead-secs=60",
+	}
+	if onTop {
+		args = append(args, "--ontop")
+	}
 	if referer != "" {
 		args = append(args, "--http-header-fields=Referer: "+referer)
 	}
