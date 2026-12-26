@@ -578,8 +578,10 @@ func (m *Manager) processSubmit(ctx context.Context, job *Job) {
 		_ = m.persistLocked()
 		notifyTitle = "115 离线推送成功"
 		notifyBody = labelForJob(cur)
+		jobCode := cur.Code
 		m.mu.Unlock()
 		m.sendNotification(notifyTitle, notifyBody)
+		m.scheduleIndexRefresh(jobCode, "", 5*time.Second)
 		return
 	}
 
@@ -601,7 +603,9 @@ func (m *Manager) processSubmit(ctx context.Context, job *Job) {
 		cur.Status = StatusDone
 		cur.Message = "115 中已存在该任务"
 		_ = m.persistLocked()
+		jobCode := cur.Code
 		m.mu.Unlock()
+		m.scheduleIndexRefresh(jobCode, "", 0)
 		return
 	}
 
@@ -779,8 +783,11 @@ func (m *Manager) processPollBatch(ctx context.Context, due []pollCandidate) {
 			_ = m.persistLocked()
 			title := "115 自动归档完成"
 			body := labelForJob(cur) + " " + cur.Message
+			jobCode := cur.Code
+			targetCid := firstNonEmpty(res.MovedToCid, item.primaryCid, item.fallbackCid)
 			m.mu.Unlock()
 			m.sendNotification(title, body)
+			m.scheduleIndexRefresh(jobCode, targetCid, 0)
 			continue
 		}
 

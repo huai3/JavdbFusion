@@ -457,3 +457,39 @@ func (m *Manager) runIndexSync(ctx context.Context, rootCid string) error {
 	log.Printf("[pan115-index] 同步完成: scannedDirs=%d videos=%d uniqueCodes=%d", scanned, total, codes)
 	return nil
 }
+
+// scheduleIndexRefresh asynchronously indexes newly completed/archived videos into the local index.
+func (m *Manager) scheduleIndexRefresh(code, targetCid string, delay time.Duration) {
+	if m.index == nil || !m.client.hasCookie() {
+		return
+	}
+	norm := NormalizeCode(code)
+	cid := strings.TrimSpace(targetCid)
+	if norm == "" && cid == "" {
+		return
+	}
+	go func() {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			<-timer.C
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		if cid != "" && cid != "0" {
+			if items, err := m.client.ListDir(ctx, cid); err == nil && len(items) > 0 {
+				m.index.UpsertItems(items, norm)
+				if norm != "" {
+					if hits, _, _ := m.index.LookupBatch([]string{norm}); len(hits[norm]) > 0 {
+						return
+					}
+				} else {
+					return
+				}
+			}
+		}
+		if norm != "" {
+			_, _ = m.FindVideosByCode(ctx, norm, true)
+		}
+	}()
+}
