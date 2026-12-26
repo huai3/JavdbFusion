@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbEmbySkin x Fusion (Emby-Jellyfin Jump + Trailer + Magnet Suite)
 // @namespace    com.local.javdbemby
-// @version      7.500-appletv-pro
+// @version      7.520-appletv-pro
 // @connect      jdforrepam.com
 // @connect      c0.jdbstatic.com
 // @connect      jdbstatic.com
@@ -213,7 +213,7 @@
     ensureImageNoReferrer();
     try { setupImgFallbackDelegation(); } catch (e) {}
   }
-  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.500-appletv-pro';
+  var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '7.520-appletv-pro';
   // 安全 URL 处理：避免对已含 %XX 百分号编码的地址（如 Gfriends 中文路径）二次 encodeURI 触发 404/ERR_BLOCKED_BY_ORB
   function safeImgUrl(u) {
     const s = String(u || '').trim();
@@ -30585,6 +30585,34 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       function enqueue115(payload) {
         return req('POST', '/api/115/enqueue', payload || {}, 2500);
       }
+      function find115ByCode(code, force, opts) {
+        const q = '/api/115/find?code=' + encodeURIComponent(String(code || '').trim()) + (force ? '&force=1' : '');
+        return req('GET', q, null, 8000, Object.assign({ noCooldown: true }, opts || {})).then(function (r) {
+          if (r && r.error === 'no_cookie') lastHasCookie = false;
+          else if (r && r.ok) lastHasCookie = true;
+          return r;
+        });
+      }
+      function resolve115Stream(pickcode, player, opts) {
+        const q = '/api/115/stream?pickcode=' + encodeURIComponent(String(pickcode || '').trim()) +
+          '&player=' + encodeURIComponent(String(player || 'iina').trim());
+        return req('GET', q, null, 10000, Object.assign({ noCooldown: true }, opts || {})).then(function (r) {
+          if (r && r.error === 'no_cookie') lastHasCookie = false;
+          else if (r && r.ok) lastHasCookie = true;
+          return r;
+        });
+      }
+      function check115Cookie(opts) {
+        return req('GET', '/api/115/check', null, 10000, Object.assign({ force: true, bypassCooldown: true }, opts || {}));
+      }
+      function lookup115Index(codes, opts) {
+        const list = Array.isArray(codes) ? codes.filter(Boolean).slice(0, 400) : [];
+        if (!list.length) return Promise.resolve({ ok: true, ready: false, hits: {} });
+        return req('POST', '/api/115/index/lookup', { codes: list }, 2500, Object.assign({ noCooldown: true }, opts || {}));
+      }
+      function sync115Index(rootCid, opts) {
+        return req('POST', '/api/115/index/sync', { rootCid: String(rootCid || '').trim() }, 3000, Object.assign({ force: true, bypassCooldown: true }, opts || {}));
+      }
       function list115Jobs(limit, opts) {
         const n = Math.max(1, Math.min(100, Number(limit || 20)));
         return req('GET', '/api/115/jobs?limit=' + n, null, 2000, Object.assign({ force: true, bypassCooldown: true }, opts || {}));
@@ -30622,6 +30650,11 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         openPlayer: openPlayer,
         sync115Cookie: sync115Cookie,
         enqueue115: enqueue115,
+        find115ByCode: find115ByCode,
+        resolve115Stream: resolve115Stream,
+        check115Cookie: check115Cookie,
+        lookup115Index: lookup115Index,
+        sync115Index: sync115Index,
         list115Jobs: list115Jobs,
         retry115Job: retry115Job,
         clear115Jobs: clear115Jobs,
@@ -34079,7 +34112,34 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return false;
       }
 
-      // 按番号在 115 云盘精准查找视频文件（在途合并去重，根治详情页双发 files/search + 双倍下钻 listDir）
+      // 50ms 微批处理：把同一屏并发查「115 已存」的番号合并成 1 次 POST /api/115/index/lookup（<1ms 内存命中，0 外部请求）
+      let __idxBatchTimer = null;
+      let __idxBatchQueue = [];
+      function queryCompanionIndexBatched(norm) {
+        return new Promise(function (resolve) {
+          __idxBatchQueue.push({ norm: norm, resolve: resolve });
+          if (__idxBatchTimer) return;
+          __idxBatchTimer = setTimeout(async function () {
+            __idxBatchTimer = null;
+            const batch = __idxBatchQueue.splice(0, __idxBatchQueue.length);
+            const uniqCodes = Array.from(new Set(batch.map(function (b) { return b.norm; })));
+            try {
+              const r = await CompanionClient.lookup115Index(uniqCodes);
+              if (r && r.ok && r.ready) {
+                const hits = r.hits || {};
+                batch.forEach(function (b) {
+                  const arr = Array.isArray(hits[b.norm]) ? hits[b.norm] : [];
+                  b.resolve({ ready: true, items: arr });
+                });
+                return;
+              }
+            } catch (e) {}
+            batch.forEach(function (b) { b.resolve({ ready: false, items: [] }); });
+          }, 50);
+        });
+      }
+
+      // 按番号在 115 云盘精准查找视频文件（优先走伴侣本地索引批量 <1ms 秒查 → 伴侣实时 API → 降级浏览器 Cookie）
       async function findVideosByCode(code, force) {
         const norm = normalizeCode(code);
         if (!norm) return [];
@@ -34089,6 +34149,46 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         }
         if (!force && videoHitInFlight.has(norm)) return videoHitInFlight.get(norm);
         const task = (async function () {
+          if (typeof CompanionClient !== 'undefined' && CompanionClient.isActive()) {
+            const mapCompItem = function (it) {
+              return {
+                id: String(it.fid || it.id || ''),
+                fid: String(it.fid || it.id || ''),
+                cid: String(it.cid || ''),
+                parentCid: String(it.parentCid || '0'),
+                name: String(it.name || ''),
+                size: Number(it.size || 0),
+                pickcode: String(it.pickcode || ''),
+                ext: String(it.ext || ''),
+                dir: Boolean(it.dir),
+                isFile: it.isFile !== false,
+                isVideo: it.isVideo !== false,
+                isSub: Boolean(it.isSub)
+              };
+            };
+            if (!force) {
+              try {
+                const idxRes = await queryCompanionIndexBatched(norm);
+                if (idxRes && idxRes.ready) {
+                  const videos = idxRes.items.map(mapCompItem);
+                  memCacheSetCapped(videoHitMem, norm, { ts: Date.now(), items: videos }, 300);
+                  markCodeHit115(norm, videos.length > 0);
+                  return videos;
+                }
+              } catch (e) {}
+            }
+            if (CompanionClient.getLastHasCookie() !== false) {
+              try {
+                const cr = await CompanionClient.find115ByCode(norm, Boolean(force));
+                if (cr && cr.ok && Array.isArray(cr.items)) {
+                  const videos = cr.items.map(mapCompItem);
+                  memCacheSetCapped(videoHitMem, norm, { ts: Date.now(), items: videos }, 300);
+                  markCodeHit115(norm, videos.length > 0);
+                  return videos;
+                }
+              } catch (e) {}
+            }
+          }
           const items = await search(norm);
           const videos = [];
           const seenFid = new Set();
@@ -34132,7 +34232,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         return navigator.userAgent;
       }
 
-      // 解析 115 签名原画 M3U8 直链（携带目标播放器同款 User-Agent 过 cpats01.115.com 的 se=u,ua 校验！）
+      // 解析 115 签名原画 M3U8 直链（优先走伴侣 Cookie，Chrome 无需登录 115；携带目标播放器同款 UA 过 se=u,ua 校验）
       async function resolveStreamUrl(pickcode, player) {
         const pc = String(pickcode || '').trim();
         if (!pc) throw new Error('缺少 pickcode');
@@ -34141,6 +34241,15 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
         if (streamUrlMem.has(cacheKey)) {
           const hit = streamUrlMem.get(cacheKey);
           if (Date.now() - hit.ts < 4 * 60 * 1000) return hit.url;
+        }
+        if (typeof CompanionClient !== 'undefined' && CompanionClient.isActive() && CompanionClient.getLastHasCookie() !== false) {
+          try {
+            const cr = await CompanionClient.resolve115Stream(pc, player || 'iina');
+            if (cr && cr.ok && cr.stream && cr.stream.url) {
+              memCacheSetCapped(streamUrlMem, cacheKey, { ts: Date.now(), url: cr.stream.url }, 200);
+              return cr.stream.url;
+            }
+          } catch (e) {}
         }
         const r = await gmReq({
           url: 'https://115.com/api/video/m3u8/' + encodeURIComponent(pc) + '.m3u8',
@@ -34196,6 +34305,20 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             GM_setClipboard(streamUrl);
             magToast('✅ 已复制绑定 ' + uaForPlayer(targetMode) + ' 的 115 M3U8 直链', true);
             return;
+          }
+          if ((player === 'iina' || player === 'mpv') && typeof CompanionClient !== 'undefined' && CompanionClient.isActive() && CompanionClient.isLocalLoopbackUrl()) {
+            try {
+              const or = await CompanionClient.openPlayer({
+                url: streamUrl,
+                player: player,
+                title: label || pickcode,
+                userAgent: uaForPlayer(targetMode)
+              });
+              if (or && or.ok) {
+                magToast('🎬 已通过本机伴侣唤起 ' + (label || player.toUpperCase()) + ' 原画串流', true);
+                return;
+              }
+            } catch (e) {}
           }
           const href = buildExternalPlayerHref(player, streamUrl);
           const a = document.createElement('a');
@@ -34945,9 +35068,16 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
             });
             if (cqRes && cqRes.ok) {
               const ms = Math.round(pushNowMs() - t0);
-              const msg = cqRes.deduplicated
-                ? ('⚠️ 已在 115 守护队列中（' + ms + 'ms）')
-                : ('🚀 已入本机 115 守护队列（' + ms + 'ms｜关网页照跑）');
+              let msg = '🚀 已入本机 115 守护队列（' + ms + 'ms｜关网页照跑）';
+              if (cqRes.deduplicated) {
+                const jStatus = cqRes.job && cqRes.job.status;
+                const jMsg = cqRes.job && cqRes.job.message ? String(cqRes.job.message) : '';
+                if (jStatus === 'done') {
+                  msg = '✅ ' + (jMsg.indexOf('已存在') >= 0 ? '115 中已存在该任务' : '该任务已在 115 推送完成') + '（' + ms + 'ms）';
+                } else {
+                  msg = '⚠️ 已在 115 守护队列中（' + ms + 'ms）';
+                }
+              }
               // 跳过浏览器侧 scheduleSilentArchiveAfterPush，避免双端重复归档
               return finish(true, msg, { companion: true, deduplicated: Boolean(cqRes.deduplicated), job: cqRes.job || null });
             }
@@ -37014,6 +37144,7 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
           '</details>' +
           '<div class="jf-srv-row" style="margin:12px 0 10px;">' +
             '<button class="jf-btn jf-btn-primary" id="jfCompRefresh" type="button">测试连接 / 刷新状态</button>' +
+            '<a class="jf-btn" id="jfCompOpenUI" href="' + escapeAttr((c.url || 'http://127.0.0.1:18755').replace(/\/+$/, '') + '/ui') + '" target="_blank" rel="noopener" style="text-decoration:none;">🌐 Web 面板</a>' +
             '<span class="jf-comp-badge is-idle" id="jfCompBadge"><span class="jf-comp-dot"></span>未检测</span>' +
             '<span class="jf-srv-msg" id="jfCompMsg"></span>' +
           '</div>' +

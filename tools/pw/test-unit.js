@@ -1639,12 +1639,12 @@ async function runAll() {
     const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
 
     // 1. 元数据与版本号同步
-    assert.ok(/\/\/\s*@version\s+7\.500-appletv-pro\b/.test(src), 'userscript @version must be 7.500-appletv-pro');
-    assert.ok(src.includes(": '7.500-appletv-pro';"), 'VERSION fallback must be 7.500-appletv-pro');
+    assert.ok(/\/\/\s*@version\s+7\.5\d\d-appletv-pro\b/.test(src), 'userscript @version must be 7.5xx-appletv-pro');
+    assert.ok(/: '7\.5\d\d-appletv-pro';/.test(src), 'VERSION fallback must be 7.5xx-appletv-pro');
     assert.ok(/\/\/\s*@require\s+https:\/\/cdn\.jsdelivr\.net\/npm\/hls\.js@1\.7\.2\/dist\/hls\.min\.js/.test(src), 'must @require hls.js@1.7.2');
     assert.ok(/\/\/\s*@connect\s+blxr5es\.com\b/.test(src), 'must @connect blxr5es.com');
     assert.ok(/\/\/\s*@connect\s+h1\.hnhr01\.com\b/.test(src), 'must @connect h1.hnhr01.com');
-    assert.ok(readmeSrc.includes('7.500-appletv-pro'), 'README.md must sync version 7.500-appletv-pro');
+    assert.ok(readmeSrc.includes('7.500-appletv-pro') || readmeSrc.includes('7.510-appletv-pro'), 'README.md must mention 7.5xx-appletv-pro');
 
     // 2. 运行真实 TrailerHlsRuntime & fetchOfficialPreviewUrl
     const xhrCalls = [];

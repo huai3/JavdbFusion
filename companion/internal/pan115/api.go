@@ -102,18 +102,18 @@ type OfflineTask struct {
 
 // FileItem represents a normalized file or folder entry from webapi.115.com/files.
 type FileItem struct {
-	ID        string
-	FID       string
-	CID       string
-	ParentCID string
-	Name      string
-	Size      int64
-	PickCode  string
-	Ext       string
-	IsDir     bool
-	IsFile    bool
-	IsVideo   bool
-	IsSub     bool
+	ID        string `json:"id"`
+	FID       string `json:"fid"`
+	CID       string `json:"cid"`
+	ParentCID string `json:"parentCid"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	PickCode  string `json:"pickcode"`
+	Ext       string `json:"ext"`
+	IsDir     bool   `json:"dir"`
+	IsFile    bool   `json:"isFile"`
+	IsVideo   bool   `json:"isVideo"`
+	IsSub     bool   `json:"isSub"`
 }
 
 // ArchiveResult summarizes the actions taken by AutoArchive.
@@ -256,6 +256,8 @@ type Client struct {
 	dirMu    sync.Mutex
 	dirCache map[string]map[string]string
 
+	searchRT *searchRuntime
+
 	limiter        *priorityLimiter
 	cooldownUntil  atomic.Int64 // UnixMilli
 	listThrottle   time.Duration
@@ -277,6 +279,7 @@ func NewClient(httpClient *http.Client, cookie string) *Client {
 		cookie:         strings.TrimSpace(cookie),
 		signCacheTTL:   defaultSignCacheTTL,
 		dirCache:       make(map[string]map[string]string),
+		searchRT:       newSearchRuntime(),
 		limiter:        newPriorityLimiter(defaultLimiterBurst, defaultLimiterInterval, nowFn),
 		listThrottle:   defaultListThrottle,
 		batchThrottle:  defaultBatchThrottle,
@@ -296,14 +299,27 @@ func (c *Client) setBaseURLs(baseURL, webAPIBaseURL string) {
 	}
 }
 
+func (c *Client) ensureSearchRuntime() *searchRuntime {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.searchRT == nil {
+		c.searchRT = newSearchRuntime()
+	}
+	return c.searchRT
+}
+
 func (c *Client) setCookie(cookie string) bool {
 	trimmed := strings.TrimSpace(cookie)
 	c.mu.Lock()
 	changed := c.cookie != trimmed
 	c.cookie = trimmed
+	sr := c.searchRT
 	c.mu.Unlock()
 	if changed {
 		c.InvalidateSignCache()
+		if sr != nil {
+			sr.clear()
+		}
 	}
 	return changed
 }

@@ -21,14 +21,16 @@ import (
 	"time"
 
 	"javdb-companion/internal/config"
+	"javdb-companion/internal/logbuf"
 	"javdb-companion/internal/media"
 	"javdb-companion/internal/pan115"
 	"javdb-companion/internal/player"
 	"javdb-companion/internal/proxy"
+	"javdb-companion/internal/webui"
 )
 
 const (
-	appVersion     = "1.0.0"
+	appVersion     = "1.2.0"
 	maxAPIJSONSize = 2 << 20 // 2MB
 )
 
@@ -52,6 +54,9 @@ func main() {
 		fmt.Println(cfg.Token)
 		return
 	}
+
+	logRing := logbuf.New(200)
+	log.SetOutput(io.MultiWriter(os.Stderr, logRing))
 
 	var cfgMu sync.Mutex
 	saveCookie := func(cookie string) {
@@ -107,6 +112,12 @@ func main() {
 		}
 	}
 
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ui", http.StatusFound)
+	})
+	mux.HandleFunc("GET /ui", webui.Handler)
+	mux.HandleFunc("GET /ui/", webui.Handler)
+
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                true,
@@ -119,11 +130,12 @@ func main() {
 
 	mux.HandleFunc("GET /api/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"version":    appVersion,
-			"listenAddr": cfg.ListenAddr,
-			"media":      engine.Stats(),
-			"pan115":     mgr.Stats(),
+			"ok":          true,
+			"version":     appVersion,
+			"listenAddr":  cfg.ListenAddr,
+			"media":       engine.Stats(),
+			"pan115":      mgr.Stats(),
+			"pan115Index": mgr.IndexStats(),
 		})
 	}))
 
@@ -162,8 +174,12 @@ func main() {
 			_ = json.Unmarshal(b, &out)
 		}
 		out["ok"] = true
-		out["streamUrl"] = buildStreamURL(cfg.ListenAddr, resp.StreamPath)
-		out["playerUrl"] = buildStreamURL(cfg.ListenAddr, buildPlayerPath(resp.StreamPath, req.Code))
+		cfgMu.Lock()
+		pubBase := cfg.PublicBaseURL
+		listenAddr := cfg.ListenAddr
+		cfgMu.Unlock()
+		out["streamUrl"] = buildStreamURL(r, listenAddr, pubBase, resp.StreamPath)
+		out["playerUrl"] = buildStreamURL(r, listenAddr, pubBase, buildPlayerPath(resp.StreamPath, req.Code))
 		writeJSON(w, http.StatusOK, out)
 	}))
 
@@ -176,6 +192,50 @@ func main() {
 	mux.HandleFunc("GET /player", func(w http.ResponseWriter, r *http.Request) {
 		engine.ServePlayerPage(w, r)
 	})
+
+	mux.HandleFunc("GET /api/media/entries", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		entries := engine.ListEntries()
+		out := make([]map[string]any, 0, len(entries))
+		for _, e := range entries {
+			out = append(out, map[string]any{
+				"id":           e.ID,
+				"code":         e.Code,
+				"host":         e.Host,
+				"totalSize":    e.TotalSize,
+				"cachedBytes":  e.CachedBytes,
+				"cachedChunks": e.CachedChunks,
+				"totalChunks":  e.TotalChunks,
+				"lastAccess":   e.LastAccess,
+				"streamPath":   e.StreamPath,
+				"playerPath":   buildPlayerPath(e.StreamPath, e.Code),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"stats":   engine.Stats(),
+			"entries": out,
+		})
+	}))
+
+	mux.HandleFunc("POST /api/media/delete", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := readLimitedBody(r, maxAPIJSONSize)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var body struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil || strings.TrimSpace(body.ID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing cache entry id"})
+			return
+		}
+		if err := engine.Delete(strings.TrimSpace(body.ID)); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "media": engine.Stats()})
+	}))
 
 	mux.HandleFunc("POST /api/media/purge", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		if err := engine.Purge(); err != nil {
@@ -294,6 +354,209 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
 	}))
 
+	mux.HandleFunc("GET /api/115/check", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		checkCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		res, err := mgr.CheckCookie(checkCtx)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "check": res})
+	}))
+
+	mux.HandleFunc("GET /api/115/find", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if !mgr.Stats().HasCookie {
+			writeJSON(w, http.StatusPreconditionRequired, map[string]any{"ok": false, "error": "no_cookie"})
+			return
+		}
+		code := strings.TrimSpace(r.URL.Query().Get("code"))
+		if code == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing code"})
+			return
+		}
+		force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+		findCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		items, err := mgr.FindVideosByCode(findCtx, code, force)
+		if err != nil {
+			var apiErr *pan115.APIError
+			if errors.As(err, &apiErr) && apiErr.Auth {
+				writeJSON(w, http.StatusPreconditionRequired, map[string]any{"ok": false, "error": "no_cookie"})
+				return
+			}
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"code":  pan115.NormalizeCode(code),
+			"items": items,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/115/stream", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if !mgr.Stats().HasCookie {
+			writeJSON(w, http.StatusPreconditionRequired, map[string]any{"ok": false, "error": "no_cookie"})
+			return
+		}
+		pickcode := strings.TrimSpace(r.URL.Query().Get("pickcode"))
+		if pickcode == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing pickcode"})
+			return
+		}
+		targetPlayer := strings.TrimSpace(r.URL.Query().Get("player"))
+		if targetPlayer == "" {
+			targetPlayer = "iina"
+		}
+		streamCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		res, err := mgr.ResolveStreamURL(streamCtx, pickcode, targetPlayer)
+		if err != nil {
+			var apiErr *pan115.APIError
+			if errors.As(err, &apiErr) && apiErr.Auth {
+				writeJSON(w, http.StatusPreconditionRequired, map[string]any{"ok": false, "error": "no_cookie"})
+				return
+			}
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"stream": res,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/115/index/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"index": mgr.IndexStats(),
+		})
+	}))
+
+	mux.HandleFunc("POST /api/115/index/sync", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := readLimitedBody(r, maxAPIJSONSize)
+		var body struct {
+			RootCID string `json:"rootCid"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+		st, started, err := mgr.StartIndexSync(body.RootCID)
+		if err != nil {
+			var apiErr *pan115.APIError
+			if errors.As(err, &apiErr) && apiErr.Auth {
+				writeJSON(w, http.StatusPreconditionRequired, map[string]any{"ok": false, "error": "no_cookie"})
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"started": started,
+			"index":   st,
+		})
+	}))
+
+	mux.HandleFunc("POST /api/115/index/lookup", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := readLimitedBody(r, maxAPIJSONSize)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var body struct {
+			Codes []string `json:"codes"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json body"})
+			return
+		}
+		hits, ready, total := mgr.LookupIndexBatch(body.Codes)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"ready":       ready,
+			"totalVideos": total,
+			"hits":        hits,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/config", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		cfgMu.Lock()
+		safeCfg := map[string]any{
+			"listenAddr":    cfg.ListenAddr,
+			"publicBaseUrl": cfg.PublicBaseURL,
+			"dataDir":       cfg.DataDir,
+			"cacheDir":      cfg.CacheDir,
+			"maxCacheMB":    cfg.MaxCacheMB,
+			"upstreamProxy": cfg.UpstreamProxy,
+			"player":        cfg.Player,
+			"notifyEnabled": cfg.NotifyEnabled,
+			"hasCookie":     strings.TrimSpace(cfg.Cookie115) != "",
+		}
+		cfgMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": safeCfg})
+	}))
+
+	mux.HandleFunc("POST /api/config", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := readLimitedBody(r, maxAPIJSONSize)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var body struct {
+			UpstreamProxy *string `json:"upstreamProxy"`
+			MaxCacheMB    *int64  `json:"maxCacheMB"`
+			PublicBaseURL *string `json:"publicBaseUrl"`
+			Player        *string `json:"player"`
+			NotifyEnabled *bool   `json:"notifyEnabled"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json body"})
+			return
+		}
+		cfgMu.Lock()
+		if body.UpstreamProxy != nil {
+			cfg.UpstreamProxy = strings.TrimSpace(*body.UpstreamProxy)
+		}
+		if body.MaxCacheMB != nil && *body.MaxCacheMB >= 128 && *body.MaxCacheMB <= 204800 {
+			cfg.MaxCacheMB = *body.MaxCacheMB
+		}
+		if body.PublicBaseURL != nil {
+			cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(*body.PublicBaseURL), "/")
+		}
+		if body.Player != nil {
+			p := strings.ToLower(strings.TrimSpace(*body.Player))
+			if p == "iina" || p == "mpv" {
+				cfg.Player = p
+			}
+		}
+		if body.NotifyEnabled != nil {
+			cfg.NotifyEnabled = *body.NotifyEnabled
+		}
+		snapshot := *cfg
+		cfgMu.Unlock()
+
+		if err := config.Save(resolvedCfgPath, &snapshot); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("GET /api/logs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit := 200
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+				limit = n
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"lines": logRing.Lines(limit),
+		})
+	}))
+
 	mux.HandleFunc("GET /api/player/plugin/poll", requireAuth(pluginBridge.HandlePoll))
 	mux.HandleFunc("POST /api/player/plugin/bye", requireAuth(pluginBridge.HandleBye))
 
@@ -410,16 +673,26 @@ func buildPlayerPath(streamPath, code string) string {
 	return playerPath
 }
 
-func buildStreamURL(listenAddr, streamPath string) string {
+func buildStreamURL(r *http.Request, listenAddr, publicBaseURL, streamPath string) string {
+	if !strings.HasPrefix(streamPath, "/") {
+		streamPath = "/" + streamPath
+	}
+	if base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"); base != "" {
+		return base + streamPath
+	}
+	if r != nil && strings.TrimSpace(r.Host) != "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			scheme = "https"
+		}
+		return scheme + "://" + strings.TrimSpace(r.Host) + streamPath
+	}
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err == nil {
 		if host == "" || host == "0.0.0.0" || host == "::" {
 			host = "127.0.0.1"
 		}
 		listenAddr = net.JoinHostPort(host, port)
-	}
-	if !strings.HasPrefix(streamPath, "/") {
-		streamPath = "/" + streamPath
 	}
 	return "http://" + listenAddr + streamPath
 }

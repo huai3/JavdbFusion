@@ -84,6 +84,19 @@ type Stats struct {
 	PrefetchRunning int   `json:"prefetchRunning"`
 }
 
+// EntryInfo summarizes a single cached video for the Web UI.
+type EntryInfo struct {
+	ID           string `json:"id"`
+	Code         string `json:"code"`
+	Host         string `json:"host"`
+	TotalSize    int64  `json:"totalSize"`
+	CachedBytes  int64  `json:"cachedBytes"`
+	CachedChunks int    `json:"cachedChunks"`
+	TotalChunks  int64  `json:"totalChunks"`
+	LastAccess   int64  `json:"lastAccess"`
+	StreamPath   string `json:"streamPath"`
+}
+
 type entryMeta struct {
 	ID           string   `json:"id"`
 	URL          string   `json:"url"`
@@ -1805,6 +1818,71 @@ func (e *Engine) Stats() Stats {
 		Misses:          e.misses.Load(),
 		PrefetchRunning: int(e.prefetchRunning.Load()),
 	}
+}
+
+// ListEntries returns cached video entries sorted by most recently accessed first.
+func (e *Engine) ListEntries() []EntryInfo {
+	e.mu.Lock()
+	out := make([]EntryInfo, 0, len(e.entries))
+	for _, ent := range e.entries {
+		cs := ent.meta.ChunkSize
+		if cs <= 0 {
+			cs = ChunkSize
+		}
+		var totalChunks int64
+		if ent.meta.TotalSize > 0 {
+			totalChunks = (ent.meta.TotalSize + cs - 1) / cs
+		}
+		out = append(out, EntryInfo{
+			ID:           ent.id,
+			Code:         ent.meta.Code,
+			Host:         safeHost(ent.meta.URL),
+			TotalSize:    ent.meta.TotalSize,
+			CachedBytes:  ent.cachedBytes,
+			CachedChunks: len(ent.chunks),
+			TotalChunks:  totalChunks,
+			LastAccess:   ent.meta.LastAccess,
+			StreamPath:   e.signStreamPath(ent.id),
+		})
+	}
+	e.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastAccess > out[j].LastAccess
+	})
+	return out
+}
+
+// Delete removes a single cached video entry from memory and disk.
+func (e *Engine) Delete(id string) error {
+	if !isValidID(id) {
+		return errors.New("media: invalid cache entry id")
+	}
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return errEngineClosed
+	}
+	ent, ok := e.entries[id]
+	if !ok {
+		e.mu.Unlock()
+		return nil
+	}
+	if ent.active > 0 {
+		e.mu.Unlock()
+		return errors.New("media: entry is currently streaming")
+	}
+	e.diskBytes -= ent.cachedBytes
+	if e.diskBytes < 0 {
+		e.diskBytes = 0
+	}
+	delete(e.entries, id)
+	e.mu.Unlock()
+
+	if err := os.RemoveAll(e.entryDir(id)); err != nil {
+		return fmt.Errorf("media: remove entry dir: %w", err)
+	}
+	return nil
 }
 
 // Purge cancels running prefetches and clears all cached entries from memory and disk.

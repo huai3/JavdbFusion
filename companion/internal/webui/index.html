@@ -1,0 +1,778 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Javdb Companion 控制台</title>
+<style>
+:root {
+  --bg: #f5f5f7; --card: #ffffff; --card-2: #f9f9fb; --text: #1d1d1f; --muted: #6e6e73;
+  --border: rgba(0,0,0,.09); --accent: #0071e3; --accent-hover: #0077ed;
+  --ok: #1f9d55; --warn: #d97706; --err: #dc2626; --shadow: 0 4px 20px rgba(0,0,0,.06);
+  --code-bg: #f1f3f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115; --card: #181b22; --card-2: #1f232c; --text: #f5f5f7; --muted: #9aa0aa;
+    --border: rgba(255,255,255,.10); --accent: #2997ff; --accent-hover: #47a6ff;
+    --ok: #34d399; --warn: #fbbf24; --err: #f87171; --shadow: 0 8px 28px rgba(0,0,0,.45);
+    --code-bg: #11141a;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5;
+}
+.topbar {
+  position: sticky; top: 0; z-index: 20; backdrop-filter: saturate(180%) blur(18px);
+  background: color-mix(in srgb, var(--card) 82%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner {
+  max-width: 1120px; margin: 0 auto; padding: 12px 18px;
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+}
+.brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+.badge {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600;
+  padding: 2px 9px; border-radius: 999px; background: var(--code-bg); color: var(--muted);
+}
+.badge.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.badge.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.badge.err { color: var(--err); background: color-mix(in srgb, var(--err) 14%, transparent); }
+.tabs { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.tab {
+  border: 0; background: transparent; color: var(--muted); padding: 7px 13px; border-radius: 9px;
+  font-size: 13px; font-weight: 600; cursor: pointer; transition: .15s;
+}
+.tab:hover { background: var(--code-bg); color: var(--text); }
+.tab.active { background: var(--accent); color: #fff; }
+.wrap { max-width: 1120px; margin: 20px auto 48px; padding: 0 18px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+  padding: 16px 18px; box-shadow: var(--shadow); margin-bottom: 16px;
+}
+.card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.stat-label { font-size: 12px; color: var(--muted); }
+.stat-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+.stat-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+input[type="text"], input[type="password"], input[type="number"], textarea, select {
+  background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 9px; padding: 8px 11px; font-size: 13px; outline: none; font-family: inherit;
+}
+input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+textarea { width: 100%; min-height: 82px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.btn {
+  border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+  border-radius: 9px; padding: 7px 13px; font-size: 13px; font-weight: 600; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px; transition: .15s;
+}
+.btn:hover { filter: brightness(1.06); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+.btn.primary:hover { background: var(--accent-hover); }
+.btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, transparent); }
+.btn.sm { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+.progress { height: 8px; border-radius: 999px; background: var(--code-bg); overflow: hidden; margin-top: 8px; }
+.progress > i { display: block; height: 100%; background: var(--accent); transition: width .25s; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.truncate { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.logbox {
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55;
+}
+.panel { display: none; }
+.panel.active { display: block; }
+.toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 60; padding: 10px 15px; border-radius: 10px;
+  background: #1d1d1f; color: #fff; font-size: 13px; font-weight: 500; box-shadow: 0 10px 28px rgba(0,0,0,.35);
+  opacity: 0; transform: translateY(10px); transition: .2s; pointer-events: none;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.auth-overlay {
+  position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.48); backdrop-filter: blur(8px);
+  display: none; align-items: center; justify-content: center; padding: 18px;
+}
+.auth-overlay.show { display: flex; }
+.auth-card { width: min(440px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 22px; box-shadow: var(--shadow); }
+.field { margin-bottom: 12px; }
+.field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+.field input[type="text"], .field input[type="number"] { width: 100%; }
+.empty { text-align: center; color: var(--muted); padding: 26px 12px; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">⚡ Javdb Companion <span id="verBadge" class="badge">v1.0</span> <span id="connBadge" class="badge">未连接</span></div>
+    <div class="tabs">
+      <button class="tab active" data-tab="overview">总览</button>
+      <button class="tab" data-tab="jobs">115 任务</button>
+      <button class="tab" data-tab="search">115 搜片</button>
+      <button class="tab" data-tab="cache">视频缓存</button>
+      <button class="tab" data-tab="settings">配置与日志</button>
+      <button class="tab" id="btnAuth" title="切换 Token">🔑</button>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <!-- 总览 -->
+  <section id="tab-overview" class="panel active">
+    <div class="grid">
+      <div class="card">
+        <div class="stat-label">115 Cookie 状态</div>
+        <div class="stat-val" id="ovCookie">--</div>
+        <div class="stat-sub" id="ovCookieSub">点击下方按钮实时体检</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">115 守护队列</div>
+        <div class="stat-val" id="ovJobs">--</div>
+        <div class="stat-sub" id="ovJobsSub">--</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">视频分片缓存</div>
+        <div class="stat-val" id="ovCache">--</div>
+        <div class="progress"><i id="ovCacheBar" style="width:0%"></i></div>
+        <div class="stat-sub" id="ovCacheSub">--</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">115 本地视频索引</div>
+        <div class="stat-val" id="ovIndex">--</div>
+        <div class="stat-sub" id="ovIndexSub">未同步（同步后列表页 &lt;1ms 秒查）</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">服务与 IINA 插件</div>
+        <div class="stat-val" id="ovUptime">--</div>
+        <div class="stat-sub" id="ovPluginSub">--</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>快捷操作 &amp; 本地索引同步</span>
+        <div class="row">
+          <input type="text" id="indexRootCid" placeholder="可选目录 CID（留空扫全盘）" style="width:190px">
+          <button class="btn primary" id="btnSyncIndex">📚 同步 115 本地索引</button>
+          <button class="btn" id="btnCheckCookie">🩺 115 Cookie 实时体检</button>
+          <button class="btn" id="btnRefreshAll">🔄 刷新</button>
+        </div>
+      </h3>
+      <div id="cookieCheckOut" class="stat-sub">尚未执行实时体检。点击「同步 115 本地索引」后，JAVDB / ltxlib 列表页将 0 外部请求、&lt;1ms 批量点亮全页 115 已存徽章。</div>
+    </div>
+
+    <div class="card">
+      <h3><span>最近 115 任务</span><button class="btn sm" onclick="switchTab('jobs')">查看全部</button></h3>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>番号</th><th>状态</th><th>说明</th><th>耗时</th><th>时间</th></tr></thead>
+          <tbody id="ovRecentJobs"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 115 任务 -->
+  <section id="tab-jobs" class="panel">
+    <div class="card">
+      <h3><span>⚡ 快速粘贴离线推送（支持多行 magnet: / ed2k://）</span></h3>
+      <div class="field">
+        <textarea id="quickPushLinks" placeholder="每行粘贴一条 magnet:?xt=urn:btih:... 或 ed2k://|file|..."></textarea>
+      </div>
+      <div class="row">
+        <input type="text" id="quickPushCode" placeholder="可选番号（单条时填，如 WAAA-395）" style="width:220px">
+        <button class="btn primary" id="btnQuickPush">🚀 加入 115 守护队列</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>
+        <span>115 离线与归档队列</span>
+        <div class="row">
+          <input type="text" id="jobFilterText" placeholder="按番号/消息过滤…" style="width:180px">
+          <select id="jobFilterStatus">
+            <option value="">全部状态</option>
+            <option value="active">进行中</option>
+            <option value="done">已完成</option>
+            <option value="failed">失败</option>
+          </select>
+          <button class="btn sm" id="btnReloadJobs">刷新</button>
+          <button class="btn sm danger" id="btnClearJobs">清理已完成</button>
+        </div>
+      </h3>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>番号</th><th>状态</th><th>结果说明</th><th>耗时</th><th>更新时间</th><th>操作</th></tr></thead>
+          <tbody id="jobsTbody"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 115 搜片 -->
+  <section id="tab-search" class="panel">
+    <div class="card">
+      <h3><span>115 云盘番号检索 & 原画直链播放</span></h3>
+      <div class="row" style="margin-bottom:14px">
+        <input type="text" id="searchCodeInput" placeholder="输入番号，如 WAAA-395 / SSIS-123" style="flex:1;min-width:220px">
+        <select id="searchPlayer">
+          <option value="iina">IINA (libmpv)</option>
+          <option value="mpv">mpv (libmpv)</option>
+          <option value="vlc">VLC</option>
+          <option value="potplayer">PotPlayer</option>
+        </select>
+        <button class="btn primary" id="btnSearch115">🔍 检索 115</button>
+        <button class="btn" id="btnSearch115Force" title="跳过 5 分钟缓存">强制刷新</button>
+      </div>
+      <div id="searchHint" class="stat-sub" style="margin-bottom:10px">使用伴侣保存的 115 Cookie 检索网盘正片并解析播放器签名原画直链，Chrome 无需登录 115。</div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>文件名</th><th>大小</th><th>PickCode</th><th>操作</th></tr></thead>
+          <tbody id="searchTbody"><tr><td colspan="4" class="empty">输入番号后点击检索</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 视频缓存 -->
+  <section id="tab-cache" class="panel">
+    <div class="card">
+      <h3>
+        <span>预告片分片缓存 <span id="cacheSummary" class="badge">--</span></span>
+        <div class="row">
+          <button class="btn sm" id="btnReloadCache">刷新</button>
+          <button class="btn sm danger" id="btnPurgeCache">清空全部缓存</button>
+        </div>
+      </h3>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>番号 / ID</th><th>CDN 节点</th><th>已缓存 / 总大小</th><th>分片</th><th>操作</th></tr></thead>
+          <tbody id="cacheTbody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 配置与日志 -->
+  <section id="tab-settings" class="panel">
+    <div class="card">
+      <h3><span>更新 115 Cookie</span><span id="cfgCookieBadge" class="badge">--</span></h3>
+      <div class="field">
+        <label>粘贴浏览器 Cookie 或 Chrome DevTools「Copy as cURL」（仅保存清洗后的关键字段，绝不回显明文）</label>
+        <textarea id="cfgCookieInput" placeholder="curl 'https://115.com/...' -H 'cookie: UID=...; CID=...; SEID=...' 或直接粘贴 UID=...; CID=...; SEID=..."></textarea>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="btnSaveCookie">保存 Cookie</button>
+        <button class="btn danger" id="btnClearCookie">清空 Cookie</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3><span>伴侣服务配置</span></h3>
+      <div class="grid">
+        <div class="field">
+          <label>上游代理（upstreamProxy，留空直连/系统代理）</label>
+          <input type="text" id="cfgUpstreamProxy" placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808">
+        </div>
+        <div class="field">
+          <label>最大缓存容量（MB）</label>
+          <input type="number" id="cfgMaxCacheMB" min="128" max="204800" step="128">
+        </div>
+        <div class="field">
+          <label>外部访问基准地址（publicBaseUrl，可选）</label>
+          <input type="text" id="cfgPublicBaseUrl" placeholder="局域网/反代可选，如 http://10.0.0.1:18755">
+        </div>
+        <div class="field">
+          <label>默认播放器</label>
+          <select id="cfgPlayer" style="width:100%">
+            <option value="iina">iina</option>
+            <option value="mpv">mpv</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="btnSaveCfg">保存配置</button>
+        <span class="stat-sub">注：修改 upstreamProxy / maxCacheMB 保存后，重启伴侣服务生效。</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>最近运行日志（内存中最近 200 行）</span>
+        <button class="btn sm" id="btnReloadLogs">刷新日志</button>
+      </h3>
+      <div id="logBox" class="logbox">加载中…</div>
+    </div>
+  </section>
+</div>
+
+<div id="authOverlay" class="auth-overlay">
+  <div class="auth-card">
+    <h3 style="margin-top:0">🔑 输入伴侣 API Token</h3>
+    <p class="stat-sub" style="margin-bottom:14px">Token 位于 <code class="mono">~/.config/javdb-companion/config.json</code>，或运行 <code class="mono">javdb-companion --print-token</code> 获取。</p>
+    <div class="field">
+      <input type="password" id="tokenInput" placeholder="粘贴 64 位十六进制 Token" style="width:100%">
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" id="btnToggleToken">显示</button>
+      <button class="btn primary" id="btnConfirmToken">验证并进入</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const TOKEN_KEY = 'jf_companion_ui_token';
+let allJobs = [];
+let toastTimer = null;
+
+function getToken() { return (localStorage.getItem(TOKEN_KEY) || '').trim(); }
+function setToken(t) { localStorage.setItem(TOKEN_KEY, (t || '').trim()); }
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n <= 0) return '0 B';
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i >= 2 ? 2 : 0) + ' ' + u[i];
+}
+
+function fmtUptime(sec) {
+  sec = Math.max(0, Number(sec || 0));
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return d + 'd ' + h + 'h';
+  if (h > 0) return h + 'h ' + m + 'm';
+  return m + 'm ' + (sec % 60) + 's';
+}
+
+function fmtTime(ms) {
+  if (!ms) return '--';
+  const d = new Date(Number(ms));
+  const pad = v => String(v).padStart(2, '0');
+  return `${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function statusBadge(st) {
+  if (st === 'done') return '<span class="badge ok">已完成</span>';
+  if (st === 'failed') return '<span class="badge err">失败</span>';
+  return `<span class="badge warn">${esc(st || '队列中')}</span>`;
+}
+
+async function api(method, path, body) {
+  const tok = getToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (tok) headers['X-JF-Token'] = tok;
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = { ok: false, error: 'HTTP ' + res.status }; }
+  if (res.status === 401) {
+    showAuth(true);
+    throw new Error('Token 无效或未配置');
+  }
+  if (!res.ok || (data && data.ok === false)) {
+    throw new Error((data && data.error) || ('HTTP ' + res.status));
+  }
+  return data;
+}
+
+function showAuth(show) {
+  const ov = document.getElementById('authOverlay');
+  ov.classList.toggle('show', !!show);
+  if (show) {
+    const inp = document.getElementById('tokenInput');
+    inp.value = getToken();
+    setTimeout(() => inp.focus(), 50);
+  }
+}
+
+function switchTab(name) {
+  document.querySelectorAll('.tab[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'jobs') loadJobs();
+  else if (name === 'cache') loadCache();
+  else if (name === 'settings') { loadConfig(); loadLogs(); }
+}
+
+document.querySelectorAll('.tab[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+document.getElementById('btnAuth').addEventListener('click', () => showAuth(true));
+document.getElementById('btnToggleToken').addEventListener('click', () => {
+  const inp = document.getElementById('tokenInput');
+  inp.type = inp.type === 'password' ? 'text' : 'password';
+});
+document.getElementById('btnConfirmToken').addEventListener('click', async () => {
+  const val = document.getElementById('tokenInput').value.trim();
+  if (!val) return toast('请输入 Token');
+  setToken(val);
+  try {
+    await refreshOverview();
+    showAuth(false);
+    toast('✅ Token 验证成功');
+  } catch (e) {
+    toast('❌ ' + e.message);
+  }
+});
+
+async function refreshOverview() {
+  const [health, st, jobsResp] = await Promise.all([
+    fetch('/api/health').then(r => r.json()),
+    api('GET', '/api/status'),
+    api('GET', '/api/115/jobs?limit=8')
+  ]);
+  document.getElementById('verBadge').textContent = 'v' + (st.version || health.version || '1.0');
+  const cb = document.getElementById('connBadge');
+  cb.textContent = '在线';
+  cb.className = 'badge ok';
+
+  const p = st.pan115 || {};
+  document.getElementById('ovCookie').textContent = p.hasCookie ? '已配置' : '未配置';
+  document.getElementById('ovCookie').style.color = p.hasCookie ? 'var(--ok)' : 'var(--warn)';
+  document.getElementById('ovCookieSub').textContent = p.cooldownUntil > Date.now()
+    ? ('风控冷却至 ' + fmtTime(p.cooldownUntil))
+    : (p.signCached ? '签名已缓存（秒推就绪）' : '签名按需获取');
+
+  document.getElementById('ovJobs').textContent = `${p.done || 0} / ${p.total || 0}`;
+  document.getElementById('ovJobsSub').textContent = `排队 ${p.queued || 0} · 进行中 ${p.active || 0} · 失败 ${p.failed || 0}`;
+
+  const m = st.media || {};
+  const pct = m.maxBytes > 0 ? Math.min(100, Math.round((m.diskBytes / m.maxBytes) * 100)) : 0;
+  document.getElementById('ovCache').textContent = fmtBytes(m.diskBytes);
+  document.getElementById('ovCacheBar').style.width = pct + '%';
+  document.getElementById('ovCacheSub').textContent = `${m.entries || 0} 部缓存 · 上限 ${fmtBytes(m.maxBytes)} (${pct}%)`;
+
+  document.getElementById('ovUptime').textContent = fmtUptime(health.uptimeSec);
+  document.getElementById('ovPluginSub').textContent = `IINA 插件窗口：${health.iinaPluginWindows || 0} · 监听 ${st.listenAddr || ''}`;
+
+  const idx = st.pan115Index || {};
+  document.getElementById('ovIndex').textContent = idx.syncing
+    ? `扫描中 (${idx.scannedDirs || 0} 目录)`
+    : `${idx.uniqueCodes || 0} 番号`;
+  document.getElementById('ovIndexSub').textContent = idx.syncing
+    ? '正在后台扫描 115 目录…'
+    : (idx.lastSyncAt ? `${idx.totalVideos || 0} 部视频 · 同步于 ${fmtTime(idx.lastSyncAt)}` : (idx.lastError ? '上次失败: ' + idx.lastError : '尚未同步（点下方按钮一键建立）'));
+  if (idx.rootCid && !document.getElementById('indexRootCid').value) {
+    document.getElementById('indexRootCid').value = idx.rootCid === '0' ? '' : idx.rootCid;
+  }
+
+  const recent = (jobsResp.jobs || []).slice(0, 6);
+  const tb = document.getElementById('ovRecentJobs');
+  tb.innerHTML = recent.length ? recent.map(j => `
+    <tr>
+      <td class="mono"><strong>${esc(j.code || '-')}</strong></td>
+      <td>${statusBadge(j.status)}</td>
+      <td class="truncate" title="${esc(j.message)}">${esc(j.message || '-')}</td>
+      <td class="mono">${j.timing && j.timing.totalMs ? j.timing.totalMs + 'ms' : '-'}</td>
+      <td class="mono">${fmtTime(j.updatedAt)}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">暂无任务记录</td></tr>';
+}
+
+document.getElementById('btnRefreshAll').addEventListener('click', () => refreshOverview().then(() => toast('已刷新')).catch(e => toast('❌ ' + e.message)));
+
+let indexPollTimer = null;
+function startIndexPoll() {
+  clearInterval(indexPollTimer);
+  indexPollTimer = setInterval(async () => {
+    try {
+      const r = await api('GET', '/api/115/index/status');
+      const idx = r.index || {};
+      document.getElementById('ovIndex').textContent = idx.syncing ? `扫描中 (${idx.scannedDirs || 0} 目录)` : `${idx.uniqueCodes || 0} 番号`;
+      document.getElementById('ovIndexSub').textContent = idx.syncing
+        ? '正在后台扫描 115 目录…'
+        : `${idx.totalVideos || 0} 部视频 · 同步于 ${fmtTime(idx.lastSyncAt)}`;
+      if (!idx.syncing) {
+        clearInterval(indexPollTimer);
+        toast(idx.lastError ? ('❌ 索引同步失败：' + idx.lastError) : (`✅ 索引同步完成：${idx.uniqueCodes || 0} 个番号 / ${idx.totalVideos || 0} 部视频`));
+      }
+    } catch (e) { clearInterval(indexPollTimer); }
+  }, 2000);
+}
+
+document.getElementById('btnSyncIndex').addEventListener('click', async function() {
+  this.disabled = true;
+  const rootCid = document.getElementById('indexRootCid').value.trim();
+  try {
+    const r = await api('POST', '/api/115/index/sync', { rootCid });
+    toast(r.started ? '📚 已启动后台扫描 115 目录…' : '⏳ 正在同步中，请稍候…');
+    startIndexPoll();
+    refreshOverview();
+  } catch (e) {
+    toast('❌ ' + e.message);
+  } finally {
+    this.disabled = false;
+  }
+});
+
+document.getElementById('btnQuickPush').addEventListener('click', async function() {
+  const raw = document.getElementById('quickPushLinks').value.trim();
+  if (!raw) return toast('请先粘贴 magnet: 或 ed2k:// 链接');
+  const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(s => /^(magnet:|ed2k:\/\/)/i.test(s));
+  if (!lines.length) return toast('未识别到有效的 magnet: 或 ed2k:// 链接');
+  const codeHint = document.getElementById('quickPushCode').value.trim();
+  this.disabled = true;
+  let ok = 0, dup = 0, fail = 0;
+  for (const link of lines) {
+    try {
+      const r = await api('POST', '/api/115/enqueue', { link, code: lines.length === 1 ? codeHint : '' });
+      if (r.deduplicated) dup++; else ok++;
+    } catch (e) { fail++; }
+  }
+  this.disabled = false;
+  document.getElementById('quickPushLinks').value = '';
+  toast(`🚀 提交完成：新入队 ${ok} · 已存在 ${dup} · 失败 ${fail}`);
+  loadJobs();
+  refreshOverview();
+});
+
+document.getElementById('btnCheckCookie').addEventListener('click', async function() {
+  this.disabled = true;
+  const out = document.getElementById('cookieCheckOut');
+  out.textContent = '⏳ 正在向 115 接口实时探测签名与账号状态…';
+  try {
+    const r = await api('GET', '/api/115/check');
+    const c = r.check || {};
+    const cls = c.valid ? 'ok' : 'err';
+    out.innerHTML = `<span class="badge ${cls}">${c.valid ? '✅ 有效' : '❌ 失效'}</span> ${esc(c.message || '')} · 签名=${c.signOk ? 'OK' : 'FAIL'} · 账号=${c.navOk ? 'OK' : '-'} · VIP=${c.vip ? '是' : '否'} (${fmtTime(c.checkedAt)})`;
+    toast(c.valid ? '✅ 115 Cookie 有效' : '❌ 115 Cookie 异常');
+  } catch (e) {
+    out.textContent = '❌ 体检请求失败：' + e.message;
+  } finally {
+    this.disabled = false;
+  }
+});
+
+async function loadJobs() {
+  try {
+    const r = await api('GET', '/api/115/jobs?limit=200');
+    allJobs = r.jobs || [];
+    renderJobs();
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+function renderJobs() {
+  const kw = document.getElementById('jobFilterText').value.trim().toLowerCase();
+  const st = document.getElementById('jobFilterStatus').value;
+  const list = allJobs.filter(j => {
+    if (st === 'done' && j.status !== 'done') return false;
+    if (st === 'failed' && j.status !== 'failed') return false;
+    if (st === 'active' && (j.status === 'done' || j.status === 'failed')) return false;
+    if (kw && !(String(j.code || '') + ' ' + String(j.message || '') + ' ' + String(j.title || '')).toLowerCase().includes(kw)) return false;
+    return true;
+  });
+  const tb = document.getElementById('jobsTbody');
+  tb.innerHTML = list.length ? list.map(j => `
+    <tr>
+      <td class="mono"><strong>${esc(j.code || '-')}</strong></td>
+      <td>${statusBadge(j.status)}</td>
+      <td class="truncate" title="${esc(j.message)}">${esc(j.message || '-')}</td>
+      <td class="mono">${j.timing && j.timing.totalMs ? j.timing.totalMs + 'ms' : '-'}</td>
+      <td class="mono">${fmtTime(j.updatedAt)}</td>
+      <td>${j.status === 'failed' ? `<button class="btn sm" onclick="retryJob('${esc(j.id)}')">重试</button>` : '-'}</td>
+    </tr>`).join('') : '<tr><td colspan="6" class="empty">没有匹配的任务</td></tr>';
+}
+
+window.retryJob = async function(id) {
+  try { await api('POST', '/api/115/retry', { id }); toast('已重新入队'); loadJobs(); }
+  catch (e) { toast('❌ ' + e.message); }
+};
+document.getElementById('jobFilterText').addEventListener('input', renderJobs);
+document.getElementById('jobFilterStatus').addEventListener('change', renderJobs);
+document.getElementById('btnReloadJobs').addEventListener('click', loadJobs);
+document.getElementById('btnClearJobs').addEventListener('click', async () => {
+  if (!confirm('确认清理所有已完成的 115 历史任务记录吗？')) return;
+  try { const r = await api('POST', '/api/115/clear', {}); toast(`已清理 ${r.removed || 0} 条`); loadJobs(); refreshOverview(); }
+  catch (e) { toast('❌ ' + e.message); }
+});
+
+async function runSearch115(force) {
+  const code = document.getElementById('searchCodeInput').value.trim();
+  if (!code) return toast('请输入番号');
+  const tb = document.getElementById('searchTbody');
+  const hint = document.getElementById('searchHint');
+  tb.innerHTML = '<tr><td colspan="4" class="empty">⏳ 正在检索 115 网盘…</td></tr>';
+  try {
+    let items = [];
+    let fromIndex = false;
+    if (!force) {
+      const lr = await api('POST', '/api/115/index/lookup', { codes: [code] });
+      const hits = (lr && lr.hits) || {};
+      const key = Object.keys(hits)[0];
+      if (key && Array.isArray(hits[key]) && hits[key].length) {
+        items = hits[key];
+        fromIndex = true;
+      }
+    }
+    if (!items.length) {
+      const r = await api('GET', '/api/115/find?code=' + encodeURIComponent(code) + (force ? '&force=1' : ''));
+      items = r.items || [];
+    }
+    hint.innerHTML = fromIndex
+      ? '<span class="badge ok">⚡ 命中本地索引 (&lt;1ms)</span> 如需核对最新云盘文件可点「强制刷新」。'
+      : '使用伴侣保存的 115 Cookie 检索网盘正片并解析播放器签名原画直链，Chrome 无需登录 115。';
+    tb.innerHTML = items.length ? items.map(it => `
+      <tr>
+        <td class="truncate" title="${esc(it.name)}">${esc(it.name)}</td>
+        <td class="mono">${fmtBytes(it.size)}</td>
+        <td class="mono">${esc(it.pickcode)}</td>
+        <td class="row">
+          <button class="btn sm primary" onclick="play115('${esc(it.pickcode)}', '${esc(it.name)}', false)">▶ 播放</button>
+          <button class="btn sm" onclick="play115('${esc(it.pickcode)}', '${esc(it.name)}', true)">复制直链</button>
+        </td>
+      </tr>`).join('') : '<tr><td colspan="4" class="empty">115 网盘未找到匹配视频</td></tr>';
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="4" class="empty">❌ ${esc(e.message)}</td></tr>`;
+  }
+}
+
+window.play115 = async function(pickcode, title, copyOnly) {
+  const player = document.getElementById('searchPlayer').value || 'iina';
+  try {
+    const r = await api('GET', `/api/115/stream?pickcode=${encodeURIComponent(pickcode)}&player=${encodeURIComponent(player)}`);
+    const url = r.stream && r.stream.url;
+    if (!url) throw new Error('未获取到有效串流地址');
+    if (copyOnly) {
+      await navigator.clipboard.writeText(url);
+      return toast('✅ 已复制原画 M3U8 直链（UA: ' + (r.stream.userAgent || '') + '）');
+    }
+    const isLocal = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+    if (isLocal && (player === 'iina' || player === 'mpv')) {
+      try {
+        await api('POST', '/api/player/open', { url, player, title: title || pickcode, userAgent: r.stream.userAgent || '' });
+        return toast('🎬 已通过本机伴侣唤起 ' + player.toUpperCase());
+      } catch (e) {}
+    }
+    const scheme = player === 'iina' ? ('iina://weblink?url=' + encodeURIComponent(url))
+      : player === 'vlc' ? ('vlc://' + url)
+      : player === 'potplayer' ? ('potplayer://' + url)
+      : ('mpv://' + url);
+    location.href = scheme;
+    toast('🎬 已通过客户端协议唤起 ' + player.toUpperCase());
+  } catch (e) {
+    toast('❌ ' + e.message);
+  }
+};
+document.getElementById('btnSearch115').addEventListener('click', () => runSearch115(false));
+document.getElementById('btnSearch115Force').addEventListener('click', () => runSearch115(true));
+document.getElementById('searchCodeInput').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch115(false); });
+
+async function loadCache() {
+  try {
+    const r = await api('GET', '/api/media/entries');
+    const st = r.stats || {};
+    document.getElementById('cacheSummary').textContent = `${st.entries || 0} 项 · ${fmtBytes(st.diskBytes)} / ${fmtBytes(st.maxBytes)}`;
+    const list = r.entries || [];
+    const tb = document.getElementById('cacheTbody');
+    tb.innerHTML = list.length ? list.map(e => {
+      const pct = e.totalSize > 0 ? Math.min(100, Math.round(e.cachedBytes / e.totalSize * 100)) : 0;
+      return `<tr>
+        <td class="mono"><strong>${esc(e.code || e.id.slice(0,10))}</strong><div class="stat-sub">${esc(e.id.slice(0,12))}</div></td>
+        <td class="mono">${esc(e.host || '-')}</td>
+        <td class="mono">${fmtBytes(e.cachedBytes)} / ${fmtBytes(e.totalSize)} (${pct}%)</td>
+        <td class="mono">${e.cachedChunks} / ${e.totalChunks || '?'}</td>
+        <td class="row">
+          <a class="btn sm" href="${esc(e.playerPath || '#')}" target="_blank">播放</a>
+          <button class="btn sm danger" onclick="delCache('${esc(e.id)}')">删除</button>
+        </td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="5" class="empty">暂无视频缓存</td></tr>';
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+window.delCache = async function(id) {
+  try { await api('POST', '/api/media/delete', { id }); toast('已删除缓存项'); loadCache(); refreshOverview(); }
+  catch (e) { toast('❌ ' + e.message); }
+};
+document.getElementById('btnReloadCache').addEventListener('click', loadCache);
+document.getElementById('btnPurgeCache').addEventListener('click', async () => {
+  if (!confirm('确认清空全部视频分片缓存吗？')) return;
+  try { await api('POST', '/api/media/purge', {}); toast('已清空全部缓存'); loadCache(); refreshOverview(); }
+  catch (e) { toast('❌ ' + e.message); }
+});
+
+async function loadConfig() {
+  try {
+    const r = await api('GET', '/api/config');
+    const c = r.config || {};
+    const cb = document.getElementById('cfgCookieBadge');
+    cb.textContent = c.hasCookie ? '已配置' : '未配置';
+    cb.className = 'badge ' + (c.hasCookie ? 'ok' : 'warn');
+    document.getElementById('cfgUpstreamProxy').value = c.upstreamProxy || '';
+    document.getElementById('cfgMaxCacheMB').value = c.maxCacheMB || 2048;
+    document.getElementById('cfgPublicBaseUrl').value = c.publicBaseUrl || '';
+    document.getElementById('cfgPlayer').value = c.player || 'iina';
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+document.getElementById('btnSaveCookie').addEventListener('click', async () => {
+  const raw = document.getElementById('cfgCookieInput').value.trim();
+  if (!raw) return toast('请先粘贴 Cookie 或 cURL');
+  try {
+    const r = await api('POST', '/api/115/cookie', { cookie: raw });
+    document.getElementById('cfgCookieInput').value = '';
+    toast(r.configured ? '✅ 115 Cookie 已清洗并保存' : '⚠️ 未提取到有效 Cookie 字段');
+    loadConfig(); refreshOverview();
+  } catch (e) { toast('❌ ' + e.message); }
+});
+
+document.getElementById('btnClearCookie').addEventListener('click', async () => {
+  if (!confirm('确认清空伴侣中的 115 Cookie 吗？')) return;
+  try { await api('POST', '/api/115/cookie', { cookie: '' }); toast('已清空 Cookie'); loadConfig(); refreshOverview(); }
+  catch (e) { toast('❌ ' + e.message); }
+});
+
+document.getElementById('btnSaveCfg').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/config', {
+      upstreamProxy: document.getElementById('cfgUpstreamProxy').value.trim(),
+      maxCacheMB: Number(document.getElementById('cfgMaxCacheMB').value || 2048),
+      publicBaseUrl: document.getElementById('cfgPublicBaseUrl').value.trim(),
+      player: document.getElementById('cfgPlayer').value || 'iina'
+    });
+    toast('✅ 配置已保存');
+    loadConfig();
+  } catch (e) { toast('❌ ' + e.message); }
+});
+
+async function loadLogs() {
+  try {
+    const r = await api('GET', '/api/logs?limit=200');
+    const box = document.getElementById('logBox');
+    box.textContent = (r.lines && r.lines.length) ? r.lines.join('\n') : '暂无内存日志';
+    box.scrollTop = box.scrollHeight;
+  } catch (e) { toast('❌ ' + e.message); }
+}
+document.getElementById('btnReloadLogs').addEventListener('click', loadLogs);
+
+(async function init() {
+  if (!getToken()) {
+    showAuth(true);
+    return;
+  }
+  try { await refreshOverview(); }
+  catch (e) { /* 401 handled by showAuth */ }
+})();
+</script>
+</body>
+</html>

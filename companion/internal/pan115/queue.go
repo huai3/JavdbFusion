@@ -111,6 +111,7 @@ type Manager struct {
 	dataDir        string
 	jobsPath       string
 	client         *Client
+	index          *localIndex
 	notify         bool
 	disableNotify  bool
 	onCookieUpdate func(string)
@@ -159,6 +160,11 @@ func NewManager(dataDir string, client *http.Client, cookie string, notify bool,
 	if err := m.loadLocked(); err != nil {
 		return nil, err
 	}
+	idx, err := newLocalIndex(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	m.index = idx
 	return m, nil
 }
 

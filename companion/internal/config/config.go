@@ -40,6 +40,7 @@ var disallowedPrefixes = []netip.Prefix{
 // Cookie115 is sensitive and must never be logged to stdout or stderr.
 type Config struct {
 	ListenAddr    string `json:"listenAddr"`
+	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
 	Token         string `json:"token"`
 	DataDir       string `json:"dataDir"`
 	CacheDir      string `json:"cacheDir"`
@@ -282,7 +283,15 @@ func IsAllowedOrigin(origin string) bool {
 		return false
 	}
 
-	if host == "localhost" || host == "127.0.0.1" {
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || strings.HasSuffix(host, ".local") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.IsLoopback() || addr.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(addr) {
+			return true
+		}
+	}
+	if host == "ltxlib.dpdns.org" || strings.HasSuffix(host, ".ltxlib.dpdns.org") {
 		return true
 	}
 	if host == "115.com" || strings.HasSuffix(host, ".115.com") {
