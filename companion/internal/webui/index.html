@@ -2,7 +2,9 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="115影音伴侣">
 <title>Javdb Companion 控制台</title>
 <style>
 :root {
@@ -106,6 +108,19 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
 .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
 .field input[type="text"], .field input[type="number"] { width: 100%; }
 .empty { text-align: center; color: var(--muted); padding: 26px 12px; }
+.lib-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.lib-item {
+  background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 13px 14px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.lib-code { font-weight: 700; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.lib-name { font-size: 12px; color: var(--muted); word-break: break-all; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.play-sheet { width: min(560px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; box-shadow: var(--shadow); max-height: 90vh; overflow-y: auto; }
+.player-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-top: 10px; }
+.player-grid .btn { justify-content: center; padding: 9px 10px; }
+.video-box { width: 100%; background: #000; border-radius: 12px; overflow: hidden; margin-top: 10px; display: none; }
+.video-box.show { display: block; }
+.video-box video { width: 100%; max-height: 52vh; display: block; }
 </style>
 </head>
 <body>
@@ -114,8 +129,9 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
     <div class="brand">⚡ Javdb Companion <span id="verBadge" class="badge">v1.0</span> <span id="connBadge" class="badge">未连接</span></div>
     <div class="tabs">
       <button class="tab active" data-tab="overview">总览</button>
-      <button class="tab" data-tab="jobs">115 任务</button>
+      <button class="tab" data-tab="library">🎬 影音库</button>
       <button class="tab" data-tab="search">115 搜片</button>
+      <button class="tab" data-tab="jobs">115 任务</button>
       <button class="tab" data-tab="cache">视频缓存</button>
       <button class="tab" data-tab="settings">配置与日志</button>
       <button class="tab" id="btnAuth" title="切换 Token">🔑</button>
@@ -175,6 +191,30 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
           <thead><tr><th>番号</th><th>状态</th><th>说明</th><th>耗时</th><th>时间</th></tr></thead>
           <tbody id="ovRecentJobs"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
         </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 115 影音库（手机/桌面通用浏览） -->
+  <section id="tab-library" class="panel">
+    <div class="card">
+      <h3>
+        <span>🎬 115 本地影音库 <span id="libTotalBadge" class="badge">0 部</span></span>
+        <div class="row">
+          <input type="text" id="libSearchInput" placeholder="搜索番号或文件名…" style="width:180px">
+          <select id="libSort">
+            <option value="size">按体积倒序</option>
+            <option value="code">按番号排序</option>
+          </select>
+          <button class="btn sm primary" id="btnLibSync">🔄 同步索引</button>
+        </div>
+      </h3>
+      <div class="stat-sub" style="margin-bottom:12px">通过伴侣同域 HLS 代理自动处理 115 UA 校验：iOS Safari 可直接播，也支持一键唤起 Infuse / SenPlayer / VidHub / Fileball / nPlayer / VLC / MX Player / mpv / IINA。</div>
+      <div id="libGrid" class="lib-grid"><div class="empty">加载中…</div></div>
+      <div class="row" style="justify-content:center;margin-top:14px">
+        <button class="btn sm" id="btnLibPrev">上一页</button>
+        <span id="libPageInfo" class="stat-sub">1 / 1</span>
+        <button class="btn sm" id="btnLibNext">下一页</button>
       </div>
     </div>
   </section>
@@ -326,6 +366,48 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
   </div>
 </div>
 
+<div id="playOverlay" class="auth-overlay">
+  <div class="play-sheet">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <strong id="playTitle" style="font-size:15px">选择播放器</strong>
+      <button class="btn sm" id="btnClosePlay">✕ 关闭</button>
+    </div>
+    <div id="playSub" class="stat-sub" style="word-break:break-all"></div>
+    <div id="playVideoWrap" class="video-box">
+      <video id="playVideoEl" controls playsinline webkit-playsinline></video>
+    </div>
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <span class="stat-label" style="font-weight:600">播放源模式</span>
+      <select id="playModeSel">
+        <option value="proxy">伴侣局域网代理流（推荐：全平台零 403 / 解决 UA 校验）</option>
+        <option value="direct">115 原画直链（直连 115 CDN，仅部分播放器支持）</option>
+      </select>
+    </div>
+    <div class="stat-label" style="margin-top:12px;font-weight:600">网页内播放（iOS Safari 原生支持 HLS）</div>
+    <div class="row" style="margin-top:6px">
+      <button class="btn primary" id="btnPlayWeb" style="flex:1;justify-content:center">▶ 网页内直接播放</button>
+      <button class="btn" id="btnCopyPlayUrl">📋 复制流地址</button>
+    </div>
+    <div class="stat-label" style="margin-top:14px;font-weight:600">iOS 常用播放器</div>
+    <div class="player-grid">
+      <button class="btn" onclick="launchMobilePlayer('infuse')">Infuse</button>
+      <button class="btn" onclick="launchMobilePlayer('senplayer')">SenPlayer</button>
+      <button class="btn" onclick="launchMobilePlayer('vidhub')">VidHub</button>
+      <button class="btn" onclick="launchMobilePlayer('fileball')">Fileball</button>
+      <button class="btn" onclick="launchMobilePlayer('nplayer')">nPlayer</button>
+      <button class="btn" onclick="launchMobilePlayer('vlc-ios')">VLC (iOS)</button>
+    </div>
+    <div class="stat-label" style="margin-top:14px;font-weight:600">Android &amp; 桌面端播放器</div>
+    <div class="player-grid">
+      <button class="btn" onclick="launchMobilePlayer('mx')">MX Player</button>
+      <button class="btn" onclick="launchMobilePlayer('mpv-android')">mpv (安卓)</button>
+      <button class="btn" onclick="launchMobilePlayer('vlc')">VLC (安卓/桌面)</button>
+      <button class="btn" onclick="launchMobilePlayer('iina')">IINA (Mac)</button>
+      <button class="btn" onclick="launchMobilePlayer('potplayer')">PotPlayer</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -412,7 +494,8 @@ function showAuth(show) {
 function switchTab(name) {
   document.querySelectorAll('.tab[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'jobs') loadJobs();
+  if (name === 'library') loadLibrary(0);
+  else if (name === 'jobs') loadJobs();
   else if (name === 'cache') loadCache();
   else if (name === 'settings') { loadConfig(); loadLogs(); }
 }
@@ -637,7 +720,7 @@ async function runSearch115(force) {
         <td class="mono">${fmtBytes(it.size)}</td>
         <td class="mono">${esc(it.pickcode)}</td>
         <td class="row">
-          <button class="btn sm primary" onclick="play115('${esc(it.pickcode)}', '${esc(it.name)}', false)">▶ 播放</button>
+          <button class="btn sm primary" onclick="openPlaySheet('${esc(it.pickcode)}', '${esc(it.name)}')">▶ 播放 / 选播放器</button>
           <button class="btn sm" onclick="play115('${esc(it.pickcode)}', '${esc(it.name)}', true)">复制直链</button>
         </td>
       </tr>`).join('') : '<tr><td colspan="4" class="empty">115 网盘未找到匹配视频</td></tr>';
@@ -764,6 +847,133 @@ async function loadLogs() {
   } catch (e) { toast('❌ ' + e.message); }
 }
 document.getElementById('btnReloadLogs').addEventListener('click', loadLogs);
+
+let libOffset = 0, libTotal = 0;
+const LIB_LIMIT = 40;
+let activePlayCtx = null;
+
+async function loadLibrary(offset) {
+  libOffset = Math.max(0, offset || 0);
+  const q = document.getElementById('libSearchInput').value.trim();
+  const sort = document.getElementById('libSort').value || 'size';
+  const grid = document.getElementById('libGrid');
+  grid.innerHTML = '<div class="empty">⏳ 加载中…</div>';
+  try {
+    const r = await api('GET', `/api/115/index/list?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&offset=${libOffset}&limit=${LIB_LIMIT}`);
+    libTotal = r.total || 0;
+    document.getElementById('libTotalBadge').textContent = libTotal + ' 部';
+    const curPage = Math.floor(libOffset / LIB_LIMIT) + 1;
+    const totalPages = Math.max(1, Math.ceil(libTotal / LIB_LIMIT));
+    document.getElementById('libPageInfo').textContent = `${curPage} / ${totalPages}`;
+    document.getElementById('btnLibPrev').disabled = libOffset <= 0;
+    document.getElementById('btnLibNext').disabled = libOffset + LIB_LIMIT >= libTotal;
+    const items = r.items || [];
+    if (!items.length) {
+      grid.innerHTML = '<div class="empty">暂无已索引影片，请先点右上角「同步索引」。</div>';
+      return;
+    }
+    grid.innerHTML = items.map(it => `
+      <div class="lib-item">
+        <div class="lib-code">
+          <span class="mono">${esc(it.code)}</span>
+          <span class="badge">${fmtBytes(it.size)}</span>
+        </div>
+        <div class="lib-name" title="${esc(it.name)}">${esc(it.name)}</div>
+        <div class="row" style="margin-top:auto">
+          <button class="btn sm primary" style="flex:1;justify-content:center" onclick="openPlaySheet('${esc(it.pickcode)}', '${esc(it.code + ' · ' + it.name)}')">▶ 播放</button>
+        </div>
+      </div>`).join('');
+  } catch (e) {
+    grid.innerHTML = `<div class="empty">❌ ${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById('libSearchInput').addEventListener('input', () => { clearTimeout(window._libT); window._libT = setTimeout(() => loadLibrary(0), 220); });
+document.getElementById('libSort').addEventListener('change', () => loadLibrary(0));
+document.getElementById('btnLibPrev').addEventListener('click', () => loadLibrary(libOffset - LIB_LIMIT));
+document.getElementById('btnLibNext').addEventListener('click', () => loadLibrary(libOffset + LIB_LIMIT));
+document.getElementById('btnLibSync').addEventListener('click', () => { switchTab('overview'); document.getElementById('btnSyncIndex').click(); });
+
+window.openPlaySheet = async function(pickcode, title) {
+  const ov = document.getElementById('playOverlay');
+  const vWrap = document.getElementById('playVideoWrap');
+  const vEl = document.getElementById('playVideoEl');
+  vEl.pause(); vEl.removeAttribute('src'); vWrap.classList.remove('show');
+  document.getElementById('playTitle').textContent = '🎬 ' + (title || pickcode);
+  document.getElementById('playSub').textContent = '⏳ 正在向 115 获取原画串流与代理地址…';
+  activePlayCtx = { pickcode, title, proxyUrl: '', directUrl: '', ua: '' };
+  ov.classList.add('show');
+  try {
+    const r = await api('GET', `/api/115/stream?pickcode=${encodeURIComponent(pickcode)}&player=iina`);
+    activePlayCtx.proxyUrl = r.proxyUrl || '';
+    activePlayCtx.directUrl = (r.stream && r.stream.url) || '';
+    activePlayCtx.ua = (r.stream && r.stream.userAgent) || 'libmpv';
+    document.getElementById('playSub').textContent = '✅ 已就绪（6 小时有效签名，推荐代理流模式兼容全平台播放器）';
+  } catch (e) {
+    document.getElementById('playSub').textContent = '❌ 解析失败：' + e.message;
+  }
+};
+
+function currentPlayUrl() {
+  if (!activePlayCtx) return '';
+  const mode = document.getElementById('playModeSel').value;
+  return mode === 'direct' ? (activePlayCtx.directUrl || activePlayCtx.proxyUrl) : (activePlayCtx.proxyUrl || activePlayCtx.directUrl);
+}
+
+document.getElementById('btnClosePlay').addEventListener('click', () => {
+  const vEl = document.getElementById('playVideoEl');
+  vEl.pause(); vEl.removeAttribute('src');
+  document.getElementById('playVideoWrap').classList.remove('show');
+  document.getElementById('playOverlay').classList.remove('show');
+});
+
+document.getElementById('btnPlayWeb').addEventListener('click', () => {
+  const url = currentPlayUrl();
+  if (!url) return toast('流地址尚未就绪');
+  const vWrap = document.getElementById('playVideoWrap');
+  const vEl = document.getElementById('playVideoEl');
+  vWrap.classList.add('show');
+  vEl.src = url;
+  vEl.play().catch(() => toast('如浏览器不支持原生 HLS，请点下方按钮唤起 Infuse / SenPlayer / VLC'));
+});
+
+document.getElementById('btnCopyPlayUrl').addEventListener('click', async () => {
+  const url = currentPlayUrl();
+  if (!url) return toast('流地址尚未就绪');
+  try { await navigator.clipboard.writeText(url); toast('✅ 已复制串流地址'); }
+  catch (e) { prompt('请手动复制流地址：', url); }
+});
+
+window.launchMobilePlayer = async function(target) {
+  const url = currentPlayUrl();
+  if (!url) return toast('流地址尚未就绪');
+  const title = (activePlayCtx && activePlayCtx.title) || '115 Video';
+  const isLocal = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+  if (target === 'iina' && isLocal) {
+    try {
+      await api('POST', '/api/player/open', { url: activePlayCtx.directUrl || url, player: 'iina', title, userAgent: activePlayCtx.ua || 'libmpv' });
+      return toast('🎬 已通过本机伴侣唤起 IINA');
+    } catch (e) {}
+  }
+  const enc = encodeURIComponent(url);
+  const encTitle = encodeURIComponent(title);
+  let href = url;
+  switch (target) {
+    case 'infuse': href = 'infuse://x-callback-url/play?url=' + enc; break;
+    case 'senplayer': href = 'senplayer://x-callback-url/play?url=' + enc; break;
+    case 'vidhub': href = 'open-vidhub://x-callback-url/open?url=' + enc; break;
+    case 'fileball': href = 'filebox://play?url=' + enc; break;
+    case 'nplayer': href = 'nplayer-' + url; break;
+    case 'vlc-ios': href = 'vlc-x-callback://x-callback-url/stream?url=' + enc; break;
+    case 'vlc': href = 'vlc://' + url; break;
+    case 'mx': href = 'intent:' + url + '#Intent;package=com.mxtech.videoplayer.ad;S.title=' + encTitle + ';end'; break;
+    case 'mpv-android': href = 'intent:' + url + '#Intent;package=is.xyz.mpv;end'; break;
+    case 'iina': href = 'iina://weblink?url=' + enc; break;
+    case 'potplayer': href = 'potplayer://' + url; break;
+  }
+  location.href = href;
+  toast('🎬 正在唤起 ' + target);
+};
 
 (async function init() {
   if (!getToken()) {

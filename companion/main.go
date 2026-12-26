@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	appVersion     = "1.2.0"
+	appVersion     = "1.3.0"
 	maxAPIJSONSize = 2 << 20 // 2MB
 )
 
@@ -191,6 +191,14 @@ func main() {
 	// Signed URL auth is enforced inside engine.ServePlayerPage (does not require X-JF-Token).
 	mux.HandleFunc("GET /player", func(w http.ResponseWriter, r *http.Request) {
 		engine.ServePlayerPage(w, r)
+	})
+
+	// Signed HLS proxy for 115 cloud videos (works across iOS Safari, Infuse, SenPlayer, VidHub, nPlayer, VLC, MX Player, mpv).
+	mux.HandleFunc("GET /media/115/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		mgr.ServeHLSMaster(w, r, cfg.Token)
+	})
+	mux.HandleFunc("GET /media/115/seg", func(w http.ResponseWriter, r *http.Request) {
+		mgr.ServeHLSSegment(w, r, cfg.Token, mediaClient)
 	})
 
 	mux.HandleFunc("GET /api/media/entries", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -421,9 +429,34 @@ func main() {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		cfgMu.Lock()
+		pubBase := cfg.PublicBaseURL
+		listenAddr := cfg.ListenAddr
+		cfgMu.Unlock()
+		proxyPath := pan115.SignHLSPath(cfg.Token, pickcode)
+		proxyURL := buildStreamURL(r, listenAddr, pubBase, proxyPath)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"stream":   res,
+			"proxyUrl": proxyURL,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/115/index/list", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		sortBy := r.URL.Query().Get("sort")
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = 50
+		}
+		items, total := mgr.ListIndex(q, sortBy, offset, limit)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
-			"stream": res,
+			"total":  total,
+			"offset": offset,
+			"limit":  limit,
+			"items":  items,
 		})
 	}))
 
