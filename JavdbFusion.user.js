@@ -30563,9 +30563,48 @@ html.emby-skin.emby-style-liquid .cover-modal-base {
       function purgeMediaCache(opts) {
         return req('POST', '/api/media/purge', {}, 3000, Object.assign({ force: true, bypassCooldown: true }, opts || {}));
       }
+      function launchClientPlayerScheme(p, c) {
+        const rawUrl = String(p.url || '').trim();
+        if (!rawUrl) return { ok: false, error: 'missing_url' };
+        const pl = String(p.player || c.player || 'iina').toLowerCase();
+        let href = '';
+        if (pl === 'mpv') {
+          href = 'mpv://' + rawUrl;
+        } else {
+          const qs = [
+            'url=' + encodeURIComponent(rawUrl),
+            'mpv_cache=yes',
+            'mpv_demuxer-max-bytes=150MiB'
+          ];
+          const onTop = p.onTop !== undefined ? Boolean(p.onTop) : Boolean(c.playerOnTop);
+          if (onTop) qs.push('mpv_ontop=yes');
+          const ref = p.referer !== undefined ? String(p.referer || '').trim() : guessReferer(rawUrl);
+          if (ref) qs.push('mpv_referrer=' + encodeURIComponent(ref));
+          const ua = String(p.userAgent || '').trim();
+          if (ua) qs.push('mpv_user-agent=' + encodeURIComponent(ua));
+          const title = String(p.title || '').trim();
+          if (title) qs.push('mpv_force-media-title=' + encodeURIComponent(title));
+          href = 'iina://open?' + qs.join('&');
+        }
+        try {
+          const a = document.createElement('a');
+          a.href = href;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(function () { try { a.remove(); } catch (e) {} }, 600);
+          return { ok: true, player: pl + '-scheme', remote: true };
+        } catch (e) {
+          return { ok: false, error: (e && e.message) || 'scheme_launch_failed' };
+        }
+      }
       function openPlayer(payload) {
         const c = conf();
         const p = payload || {};
+        // 伴侣部署在路由器/远程主机（如 http://10.0.0.1:18755）时，无法由远端拉起本机 IINA/mpv，改走客户端 URL Scheme 直接唤起本机播放器
+        if (!isLocalLoopbackUrl(c.url)) {
+          return Promise.resolve(launchClientPlayerScheme(p, c));
+        }
         return req('POST', '/api/player/open', {
           url: String(p.url || ''),
           player: p.player || c.player || 'iina',
