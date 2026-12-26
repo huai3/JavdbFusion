@@ -1745,6 +1745,131 @@ async function runAll() {
     assert.ok(src.includes('id="jfTrPrefer720"'), 'renderTrailerTab must include #jfTrPrefer720');
   });
 
+  await test('[JavdbFusion/v7.530] Pan115 列表直播按钮 + 伴侣代理流 resolveStreamInfo + 页内影院播放器 + reduced-motion', async () => {
+    const src = javdbSrc;
+
+    // 1. TrailerHlsRuntime header isolation for 115 proxy vs direct 115
+    const apiCalls = [];
+    const env = createMockEnv({
+      pathname: '/rankings/movies',
+      gmStore: {
+        jf_115_list_play_btn: true,
+        jf_115_card_play_mode: 'inline'
+      },
+      xhrHandler(opt) {
+        apiCalls.push({ method: opt.method || 'GET', url: opt.url, data: opt.data || '', headers: opt.headers || {} });
+        setTimeout(() => {
+          if (String(opt.url).includes('/api/115/index/lookup')) {
+            if (opt.onload) opt.onload({
+              status: 200,
+              responseText: JSON.stringify({
+                ok: true,
+                ready: true,
+                hits: {
+                  'SSIS-888': [
+                    { fid: 'f1', cid: 'c1', parentCid: 'p1', name: 'SSIS-888.mp4', size: 5368709120, pickcode: 'pc888a', ext: 'mp4', isFile: true, isVideo: true },
+                    { fid: 'f2', cid: 'c1', parentCid: 'p1', name: 'SSIS-888-B.mp4', size: 2147483648, pickcode: 'pc888b', ext: 'mp4', isFile: true, isVideo: true }
+                  ]
+                }
+              })
+            });
+            return;
+          }
+          if (String(opt.url).includes('/api/115/stream')) {
+            if (opt.onload) opt.onload({
+              status: 200,
+              responseText: JSON.stringify({
+                ok: true,
+                stream: { url: 'https://cpats01.115.com/live/pc888a/master.m3u8', userAgent: 'libmpv' },
+                proxyUrl: 'http://10.0.0.1:18755/media/115/master.m3u8?pc=pc888a&exp=9999999999&sig=abcd'
+              })
+            });
+            return;
+          }
+          if (String(opt.url).includes('https://115.com/api/video/m3u8/')) {
+            if (opt.onload) opt.onload({
+              status: 200,
+              responseText: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\nhttps://115cdn.net/fallback/4m.m3u8\n'
+            });
+            return;
+          }
+          if (opt.onload) opt.onload({ status: 404, responseText: '{}' });
+        }, 1);
+        return { abort() {} };
+      }
+    });
+    vm.runInNewContext(instrumentJavdb('window.__F = FUSION;'), env.sandbox);
+    const F = env.sandbox.__F;
+    F.companion.setConf(F.companion.KEYS.enabled, true);
+    F.companion.setConf(F.companion.KEYS.url, 'http://10.0.0.1:18755');
+    F.companion.setConf(F.companion.KEYS.token, 'tok-v7530-test');
+
+    assert.strictEqual(
+      Object.keys(F.trailerHls.inferHlsHeaders('http://10.0.0.1:18755/media/115/master.m3u8?pc=x')).length,
+      0,
+      'companion 115 HLS proxy must not leak JAVDB Referer'
+    );
+    assert.strictEqual(
+      F.trailerHls.inferHlsHeaders('https://cpats01.115.com/foo/bar.m3u8').Referer,
+      'https://115vod.com/',
+      'direct 115 HLS must send 115vod Referer'
+    );
+
+    // 2. lookupIndexCodes batching & caching
+    const res1 = await F.pan115.lookupIndexCodes(['ssis-888', 'SSIS-888', 'MIDV-999']);
+    assert.strictEqual(res1.ready, true, 'lookupIndexCodes must return ready=true');
+    assert.strictEqual(res1.hits['SSIS-888'].length, 2, 'must preserve multi-file hits sorted by size');
+    assert.strictEqual(res1.hits['SSIS-888'][0].pickcode, 'pc888a', 'largest file must come first');
+    assert.strictEqual(F.pan115.hasCachedHit('SSIS-888'), true, 'hasCachedHit must reflect index hit');
+    assert.strictEqual(F.pan115.getCachedVideos('SSIS-888').length, 2, 'getCachedVideos must return cached items');
+    const lookupCallsAfter1 = apiCalls.filter((c) => c.url.includes('/api/115/index/lookup')).length;
+    assert.strictEqual(lookupCallsAfter1, 1, 'duplicate codes must coalesce into 1 batch call');
+
+    const res2 = await F.pan115.lookupIndexCodes(['SSIS-888', 'MIDV-999']);
+    assert.strictEqual(res2.hits['SSIS-888'].length, 2, 'second lookup must hit memory cache');
+    const lookupCallsAfter2 = apiCalls.filter((c) => c.url.includes('/api/115/index/lookup')).length;
+    assert.strictEqual(lookupCallsAfter2, 1, 'cached lookup must make 0 additional HTTP calls');
+
+    // 3. resolveStreamInfo returns proxyUrl + directUrl via companion, and directUrl fallback when offline
+    const sComp = await F.pan115.resolveStreamInfo('pc888a', 'iina');
+    assert.strictEqual(sComp.via, 'companion');
+    assert.ok(sComp.proxyUrl.includes('/media/115/master.m3u8'), 'resolveStreamInfo must expose proxyUrl');
+    assert.ok(sComp.directUrl.includes('cpats01.115.com'), 'resolveStreamInfo must expose directUrl');
+    assert.strictEqual(await F.pan115.resolveStreamUrl('pc888a', 'iina'), sComp.directUrl, 'resolveStreamUrl stays string compatible');
+
+    F.companion.setConf(F.companion.KEYS.enabled, false);
+    const sDirect = await F.pan115.resolveStreamInfo('pc888offline', 'web');
+    assert.strictEqual(sDirect.via, 'direct');
+    assert.strictEqual(sDirect.proxyUrl, '');
+    assert.strictEqual(sDirect.directUrl, 'https://115cdn.net/fallback/4m.m3u8');
+
+    // 4. Static UI, wiring, security & reduced-motion guardrails
+    assert.ok(src.includes('function applyCard115Button('), 'must define applyCard115Button helper');
+    assert.ok(src.includes("b115Btn.className = 'jf-rank-action jf-rank-pan115'"), 'list button must use .jf-rank-pan115');
+    assert.ok(src.includes('actions.insertBefore(b115Btn, libBtn.nextSibling)'), '115 button must sit immediately next to .jf-rank-play');
+    assert.ok(src.includes('function openWebPlayer(code, prefetchedVideos, opts)'), 'must define Pan115.openWebPlayer');
+    assert.ok(src.includes('function playFromCard(code, prefetchedVideos)'), 'must define Pan115.playFromCard');
+    assert.ok(src.includes("id=\"jf115ListPlayBtn\""), 'renderMagnetTab must include #jf115ListPlayBtn');
+    assert.ok(src.includes("id=\"jf115CardPlayMode\""), 'renderMagnetTab must include #jf115CardPlayMode');
+    assert.ok(src.includes('prefers-reduced-motion: reduce'), 'ensureFusionStyle must include prefers-reduced-motion: reduce');
+    assert.ok(src.includes('.jf-rank-action.jf-rank-play.jf-lib-search'), 'must style unowned search pill neutrally');
+    assert.ok(src.includes("ownUiSelector = '.jf-trailer-overlay, .jf-p115-overlay"), 'ownUiSelector must exclude .jf-p115-overlay');
+    const owIdx = src.indexOf('async function openWebPlayer(code, prefetchedVideos, opts)');
+    const owEnd = src.indexOf('async function playFromCard(code, prefetchedVideos)', owIdx);
+    const owSrc = src.slice(owIdx, owEnd);
+    assert.ok(!/\bonclick\s*=/i.test(owSrc), 'openWebPlayer must not contain inline onclick handlers');
+    assert.ok(owSrc.includes('headers: playHeaders'), 'openWebPlayer must pass explicit playHeaders to TrailerHlsRuntime.attach');
+    assert.ok(owSrc.includes('isCspMode'), 'openWebPlayer must handle ltxlib CSP mode safely');
+
+    // 5. ltxlib v7.530 sync & style guardrails
+    assert.ok(F.icons && F.icons.play && F.icons.search && F.icons.lib && F.icons.cloudPlay, 'FUSION.icons must expose all 4 inline SVGs');
+    const ltxBlock = src.slice(src.indexOf('function initLtxLibAdapter()'));
+    assert.ok(ltxBlock.includes('.jf-ltxlib-pill.is-115:hover'), 'ensureLtxLibStyle must style .jf-ltxlib-pill.is-115:hover');
+    assert.ok(ltxBlock.includes('prefers-reduced-motion: reduce'), 'ensureLtxLibStyle must include prefers-reduced-motion: reduce');
+    assert.ok(ltxBlock.includes("container.querySelector('.jf-ltxlib-pill.is-hit, .jf-ltxlib-pill.is-search')"), 'attachLtx115Button must insert right after media library pill');
+    assert.ok(ltxBlock.includes('p115Conf.listPlayBtn !== false'), 'ltxlib refreshLtx115Batch/decorateCard must respect listPlayBtn');
+  });
+
   console.log(`\nALL ${passed} UNIT TESTS PASSED!`);
   process.exit(0);
 }
