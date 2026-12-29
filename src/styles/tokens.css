@@ -1,0 +1,185 @@
+/* Cinema × Linear Hybrid Design Tokens — zero backdrop-filter, zero 3D tilt */
+:root,
+html.jf-dark {
+  --jf-bg: #0b0c0f;
+  --jf-surface: #13151b;
+  --jf-surface-2: #191c24;
+  --jf-surface-hover: #212530;
+  --jf-border: rgba(255, 255, 255, 0.085);
+  --jf-border-strong: rgba(255, 255, 255, 0.17);
+  --jf-fg: #f3f2ee;
+  --jf-fg-2: #9ba1ae;
+  --jf-fg-3: #6c7280;
+  --jf-accent: #f3f2ee;
+  --jf-accent-fg: #0b0c0f;
+  --jf-emby: #34d399;
+  --jf-emby-bg: rgba(52, 211, 153, 0.11);
+  --jf-emby-bd: rgba(52, 211, 153, 0.28);
+  --jf-jf: #a78bfa;
+  --jf-jf-bg: rgba(167, 139, 250, 0.13);
+  --jf-jf-bd: rgba(167, 139, 250, 0.30);
+  --jf-115: #38bdf8;
+  --jf-115-bg: rgba(56, 189, 248, 0.12);
+  --jf-115-bd: rgba(56, 189, 248, 0.30);
+  --jf-ltx: #fb7185;
+  --jf-ltx-bg: rgba(244, 63, 94, 0.13);
+  --jf-ltx-bd: rgba(244, 63, 94, 0.34);
+  --jf-gold: #e8be6a;
+  --jf-gold-bg: rgba(217, 164, 65, 0.12);
+  --jf-gold-bd: rgba(217, 164, 65, 0.34);
+  --jf-warn: #fbbf24;
+  --jf-err: #f87171;
+  --jf-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --jf-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
+  --jf-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+html.jf-light {
+  --jf-bg: #f7f6f2;
+  --jf-surface: #ffffff;
+  --jf-surface-2: #efede7;
+  --jf-surface-hover: #e6e3da;
+  --jf-border: rgba(24, 24, 22, 0.09);
+  --jf-border-strong: rgba(24, 24, 22, 0.18);
+  --jf-fg: #181816;
+  --jf-fg-2: #575650;
+  --jf-fg-3: #838179;
+  --jf-accent: #181816;
+  --jf-accent-fg: #f7f6f2;
+  --jf-emby: #15803d;
+  --jf-emby-bg: rgba(21, 128, 61, 0.08);
+  --jf-emby-bd: rgba(21, 128, 61, 0.25);
+  --jf-jf: #6d28d9;
+  --jf-jf-bg: rgba(109, 40, 217, 0.08);
+  --jf-jf-bd: rgba(109, 40, 217, 0.24);
+  --jf-115: #0369a1;
+  --jf-115-bg: rgba(2, 132, 199, 0.09);
+  --jf-115-bd: rgba(2, 132, 199, 0.26);
+  --jf-ltx: #be123c;
+  --jf-ltx-bg: rgba(225, 29, 72, 0.08);
+  --jf-ltx-bd: rgba(225, 29, 72, 0.25);
+  --jf-gold: #9a6708;
+  --jf-gold-bg: rgba(180, 125, 22, 0.09);
+  --jf-gold-bd: rgba(180, 125, 22, 0.28);
+  --jf-warn: #b45309;
+  --jf-err: #b91c1c;
+  --jf-shadow: 0 12px 28px rgba(24, 24, 22, 0.14);
+}
+
+.jf-ico {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.jf-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
+.jf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1;
+  font-family: var(--jf-font);
+  border: 1px solid var(--jf-border);
+  background: var(--jf-surface-2);
+  color: var(--jf-fg);
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.jf-pill:hover {
+  background: var(--jf-surface-hover);
+  border-color: var(--jf-border-strong);
+  color: var(--jf-fg);
+}
+
+.jf-pill:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.jf-pill.is-primary {
+  background: var(--jf-accent);
+  color: var(--jf-accent-fg);
+  border-color: transparent;
+}
+
+.jf-pill.is-primary:hover {
+  opacity: 0.9;
+  color: var(--jf-accent-fg);
+}
+
+.jf-pill.is-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--jf-fg-2);
+}
+
+.jf-pill.is-ghost:hover {
+  background: var(--jf-surface-2);
+  border-color: var(--jf-border);
+  color: var(--jf-fg);
+}
+
+.jf-pill.is-outline {
+  background: transparent;
+  border-color: var(--jf-border);
+  color: var(--jf-fg-2);
+}
+
+.jf-pill.is-emby {
+  background: var(--jf-emby-bg);
+  border-color: var(--jf-emby-bd);
+  color: var(--jf-emby);
+}
+
+.jf-pill.is-jellyfin {
+  background: var(--jf-jf-bg);
+  border-color: var(--jf-jf-bd);
+  color: var(--jf-jf);
+}
+
+.jf-pill.is-115 {
+  background: var(--jf-115-bg);
+  border-color: var(--jf-115-bd);
+  color: var(--jf-115);
+}
+
+.jf-pill.is-115:hover {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #fff;
+}
+
+.jf-pill.is-ltx {
+  background: var(--jf-ltx-bg);
+  border-color: var(--jf-ltx-bd);
+  color: var(--jf-ltx);
+}
+
+.jf-pill.is-gold {
+  background: var(--jf-gold-bg);
+  border-color: var(--jf-gold-bd);
+  color: var(--jf-gold);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jf-pill,
+  .jf-toast,
+  .movie-list .item .box {
+    transition: none;
+  }
+}

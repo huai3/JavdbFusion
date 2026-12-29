@@ -176,7 +176,8 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
         <span>快捷操作 &amp; 本地索引同步</span>
         <div class="row">
           <input type="text" id="indexRootCid" placeholder="可选目录 CID（留空扫全盘）" style="width:190px">
-          <button class="btn primary" id="btnSyncIndex">📚 同步 115 本地索引</button>
+          <button class="btn" id="btnSyncIndexInc">⚡ 增量快扫</button>
+          <button class="btn primary" id="btnSyncIndex">📚 全量对账</button>
           <button class="btn" id="btnCheckCookie">🩺 115 Cookie 实时体检</button>
           <button class="btn" id="btnRefreshAll">🔄 刷新</button>
         </div>
@@ -334,6 +335,10 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; }
             <option value="iina">iina</option>
             <option value="mpv">mpv</option>
           </select>
+        </div>
+        <div class="field">
+          <label>自动增量同步间隔（分钟，0 关闭）</label>
+          <input type="number" id="cfgIndexSyncMin" min="0" max="1440" step="1" placeholder="10">
         </div>
       </div>
       <div class="row">
@@ -551,11 +556,15 @@ async function refreshOverview() {
 
   const idx = st.pan115Index || {};
   document.getElementById('ovIndex').textContent = idx.syncing
-    ? `扫描中 (${idx.scannedDirs || 0} 目录)`
+    ? `扫描中 (${idx.scannedDirs || 0})`
     : `${idx.uniqueCodes || 0} 番号`;
+  const modeTag = idx.syncMode ? ` · ${idx.syncMode}` : '';
+  const skipWarn = idx.skippedDirs > 0 ? ` · ⚠️ 跳过 ${idx.skippedDirs} 目录` : '';
+  const autoTag = idx.autoSyncIntervalMin > 0 ? ` · 每 ${idx.autoSyncIntervalMin}m 自动增量` : ' · 自动同步已关';
+  const lastInc = idx.lastIncrementalAt ? ` · 增量 ${fmtTime(idx.lastIncrementalAt)}` : '';
   document.getElementById('ovIndexSub').textContent = idx.syncing
-    ? '正在后台扫描 115 目录…'
-    : (idx.lastSyncAt ? `${idx.totalVideos || 0} 部视频 · 同步于 ${fmtTime(idx.lastSyncAt)}` : (idx.lastError ? '上次失败: ' + idx.lastError : '尚未同步（点下方按钮一键建立）'));
+    ? '正在后台同步 115 索引…'
+    : (idx.lastSyncAt ? `${idx.totalVideos || 0} 部视频${modeTag}${lastInc}${autoTag}${skipWarn}` : (idx.lastError ? '上次失败: ' + idx.lastError : '尚未同步（点下方按钮一键建立）'));
   if (idx.rootCid && !document.getElementById('indexRootCid').value) {
     document.getElementById('indexRootCid').value = idx.rootCid === '0' ? '' : idx.rootCid;
   }
@@ -593,20 +602,22 @@ function startIndexPoll() {
   }, 2000);
 }
 
-document.getElementById('btnSyncIndex').addEventListener('click', async function() {
-  this.disabled = true;
+async function triggerIndexSync(btn, mode) {
+  btn.disabled = true;
   const rootCid = document.getElementById('indexRootCid').value.trim();
   try {
-    const r = await api('POST', '/api/115/index/sync', { rootCid });
-    toast(r.started ? '📚 已启动后台扫描 115 目录…' : '⏳ 正在同步中，请稍候…');
+    const r = await api('POST', '/api/115/index/sync', { rootCid, mode });
+    toast(r.started ? (mode === 'incremental' ? '⚡ 已启动增量快扫…' : '📚 已启动全量对账…') : '⏳ 正在同步中，请稍候…');
     startIndexPoll();
     refreshOverview();
   } catch (e) {
     toast('❌ ' + e.message);
   } finally {
-    this.disabled = false;
+    btn.disabled = false;
   }
-});
+}
+document.getElementById('btnSyncIndex').addEventListener('click', function() { triggerIndexSync(this, 'full'); });
+document.getElementById('btnSyncIndexInc').addEventListener('click', function() { triggerIndexSync(this, 'incremental'); });
 
 document.getElementById('btnQuickPush').addEventListener('click', async function() {
   const raw = document.getElementById('quickPushLinks').value.trim();
@@ -805,6 +816,7 @@ async function loadConfig() {
     document.getElementById('cfgMaxCacheMB').value = c.maxCacheMB || 2048;
     document.getElementById('cfgPublicBaseUrl').value = c.publicBaseUrl || '';
     document.getElementById('cfgPlayer').value = c.player || 'iina';
+    document.getElementById('cfgIndexSyncMin').value = c.indexSyncIntervalMin !== undefined ? c.indexSyncIntervalMin : 10;
   } catch (e) { toast('❌ ' + e.message); }
 }
 
@@ -831,9 +843,10 @@ document.getElementById('btnSaveCfg').addEventListener('click', async () => {
       upstreamProxy: document.getElementById('cfgUpstreamProxy').value.trim(),
       maxCacheMB: Number(document.getElementById('cfgMaxCacheMB').value || 2048),
       publicBaseUrl: document.getElementById('cfgPublicBaseUrl').value.trim(),
-      player: document.getElementById('cfgPlayer').value || 'iina'
+      player: document.getElementById('cfgPlayer').value || 'iina',
+      indexSyncIntervalMin: Math.max(0, Math.min(1440, Number(document.getElementById('cfgIndexSyncMin').value || 0)))
     });
-    toast('✅ 配置已保存');
+    toast('✅ 配置已保存（同步间隔已热生效）');
     loadConfig();
   } catch (e) { toast('❌ ' + e.message); }
 });

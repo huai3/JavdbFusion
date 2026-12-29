@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  buildTryCodes,
+  extractCodeFromLink,
+  extractCodeFromText,
+  matchesMovieCode,
+  normalizeCode,
+} from '../src/shared/code.ts';
+import { coreMd5 } from '../src/core/vip-bypass.ts';
+import { escapeHtml, formatBytes, safeCssUrl, safeHref } from '../src/shared/dom.ts';
+import { isExcludedFromMemo, isPoisonedResponse } from '../src/shared/net.ts';
+import { extractLinksFromText, isLtxText, sortReviews } from '../src/services/reviews.ts';
+import { extract115CookieFromInput } from '../src/services/companion.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+test('code parsing & normalization aligns with Go companion', () => {
+  assert.equal(normalizeCode('waaa00395'), 'WAAA-395');
+  assert.equal(normalizeCode('fc2-ppv-1234567'), 'FC2-1234567');
+  assert.equal(extractCodeFromText('www.98T.la@WAAA-395.mp4'), 'WAAA-395');
+  assert.equal(extractCodeFromText('hhd800.com@300MIUM-1024.mp4'), '300MIUM-1024');
+  assert.equal(extractCodeFromText('FHD-1080P.mp4'), '');
+  assert.equal(extractCodeFromText('1.mp4'), '');
+  assert.equal(
+    extractCodeFromLink('ed2k://|file|YUJ-011.mp4|7381222682|0123456789ABCDEF0123456789ABCDEF|/'),
+    'YUJ-011',
+  );
+  assert.equal(
+    extractCodeFromLink('ed2k://|file|hhd800.com%40SNOS-112-LTX.mp4|1000|0123456789ABCDEF0123456789ABCDEF|/'),
+    'SNOS-112',
+  );
+  assert.equal(
+    extractCodeFromLink('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=SAME-710+1080p'),
+    'SAME-710',
+  );
+  assert.equal(matchesMovieCode('SSIS-011.mp4', 'SSIS-01'), false);
+  assert.equal(matchesMovieCode('FC2-PPV-1234567.mp4', 'FC2-1234567'), true);
+  assert.ok(buildTryCodes('WAAA-395').includes('WAAA00395'));
+});
+
+test('dom safety helpers prevent XSS & double URL encoding', () => {
+  assert.equal(escapeHtml('<img src=x onerror="1">'), '&lt;img src=x onerror=&quot;1&quot;&gt;');
+  assert.equal(safeHref('javascript:alert(1)'), '#');
+  assert.equal(safeHref('https://www.dmm.co.jp/'), 'https://www.dmm.co.jp/');
+  assert.equal(safeCssUrl('https://cdn.example.com/%E5%A5%B3.jpg'), 'https://cdn.example.com/%E5%A5%B3.jpg');
+  assert.equal(formatBytes(7381222682), '6.87 GB');
+});
+
+test('network memo excludes dynamic 115/companion APIs and poisoned CF pages', () => {
+  assert.equal(isExcludedFromMemo('https://webapi.115.com/files/search?search_value=YUJ-011'), true);
+  assert.equal(isExcludedFromMemo('http://10.0.0.1:18755/api/115/index/lookup'), true);
+  assert.equal(isExcludedFromMemo('https://www.dmm.co.jp/service/digitalapi/-/html5_player/'), false);
+  assert.equal(
+    isPoisonedResponse('https://javdb.com/v/abc', { status: 200, responseText: '<title>Just a moment...</title>' }),
+    true,
+  );
+  assert.equal(
+    isPoisonedResponse('https://www.dmm.co.jp/test', { status: 200, responseText: 'このサービスはお住まいの地域からは' }),
+    true,
+  );
+});
+
+test('companion cURL cookie extractor cleans headers and quotes', () => {
+  const curl = "curl 'https://115.com/' \\\n  -H 'cookie: UID=abc; CID=def; SEID=xyz' \\\n  -H 'accept: */*'";
+  assert.equal(extract115CookieFromInput(curl), 'UID=abc; CID=def; SEID=xyz');
+  assert.equal(extract115CookieFromInput('Cookie: UID=1; CID=2; UID=3'), 'UID=3; CID=2');
+});
+
+test('reviews parser detects LTX variants, bare 40-hex hashes, and sorts chronologically', () => {
+  assert.equal(isLtxText('FHDLTX 4K 资源'), true);
+  assert.equal(isLtxText('LXT4K 破解'), true);
+  const links = extractLinksFromText(
+    'hash: 0123456789abcdef0123456789abcdef01234567 ed2k://|file|YUJ-011.mp4|100|0123456789abcdef0123456789abcdef|/',
+  );
+  assert.equal(links.magnets.length, 1);
+  assert.equal(links.ed2ks.length, 1);
+
+  const sorted = sortReviews(
+    [
+      { id: '1', author: 'a', date: '2026-12-01', likes: 99, score: '', content: '', magnets: [], ed2ks: [], isLtx: false },
+      { id: '2', author: 'b', date: '2026-12-29', likes: 0, score: '', content: '', magnets: [], ed2ks: [], isLtx: false },
+      { id: '5', author: 'c', date: '2026-12-29', likes: 1, score: '', content: '', magnets: [], ed2ks: [], isLtx: false },
+    ],
+    'newest',
+  );
+  assert.deepEqual(
+    sorted.map((r) => r.id),
+    ['5', '2', '1'],
+  );
+});
+
+test('F8 MD5 implementation matches standard test vector', () => {
+  assert.equal(coreMd5('abc'), '900150983cd24fb0d6963f7d28e17f72');
+});
+
+test('built JavdbFusion.user.js meets v8.0 architectural guarantees', () => {
+  const bundle = fs.readFileSync(path.join(repoRoot, 'JavdbFusion.user.js'), 'utf8');
+  assert.ok(bundle.includes('@version      8.0.0'));
+  assert.ok(bundle.includes('https://www.dmm.co.jp/search/=/searchstr='));
+  assert.ok(bundle.includes('indexVersion'));
+  assert.ok(bundle.includes('detailFallback'));
+  assert.ok(bundle.includes('extractCodeFromLink'));
+  assert.equal(/backdrop-filter\s*:/i.test(bundle), false);
+  assert.ok(bundle.length < 350 * 1024, `expected slim bundle <350KB, got ${bundle.length}`);
+});

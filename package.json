@@ -1,0 +1,18 @@
+{
+  "name": "javdb-fusion",
+  "private": true,
+  "version": "8.0.0",
+  "type": "module",
+  "description": "Modular Cinema × Linear Hybrid userscript for JAVDB and ltxlib.dpdns.org with Go Companion v2.0 integration",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/test.mjs",
+    "lint:userscript": "node tools/pw/lint-userscript.js JavdbFusion.user.js",
+    "ci": "npm run typecheck && npm run build && npm test && npm run lint:userscript"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

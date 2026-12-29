@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	appVersion     = "1.3.0"
+	appVersion     = "2.0.0"
 	maxAPIJSONSize = 2 << 20 // 2MB
 )
 
@@ -91,6 +91,7 @@ func main() {
 		engine.Close()
 		log.Fatalf("init pan115 manager failed: %v", err)
 	}
+	mgr.SetIndexSyncInterval(time.Duration(cfg.IndexSyncIntervalMin) * time.Minute)
 	mgr.Start()
 	pluginBridge := player.NewBridge()
 	defer pluginBridge.Close()
@@ -471,11 +472,12 @@ func main() {
 		raw, _ := readLimitedBody(r, maxAPIJSONSize)
 		var body struct {
 			RootCID string `json:"rootCid"`
+			Mode    string `json:"mode"`
 		}
 		if len(raw) > 0 {
 			_ = json.Unmarshal(raw, &body)
 		}
-		st, started, err := mgr.StartIndexSync(body.RootCID)
+		st, started, err := mgr.StartIndexSyncMode(body.RootCID, body.Mode)
 		if err != nil {
 			var apiErr *pan115.APIError
 			if errors.As(err, &apiErr) && apiErr.Auth {
@@ -505,27 +507,30 @@ func main() {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json body"})
 			return
 		}
-		hits, ready, total := mgr.LookupIndexBatch(body.Codes)
+		hits, ready, total, indexVersion, lastSyncAt := mgr.LookupIndexBatchV2(body.Codes)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          true,
-			"ready":       ready,
-			"totalVideos": total,
-			"hits":        hits,
+			"ok":           true,
+			"ready":        ready,
+			"totalVideos":  total,
+			"indexVersion": indexVersion,
+			"lastSyncAt":   lastSyncAt,
+			"hits":         hits,
 		})
 	}))
 
 	mux.HandleFunc("GET /api/config", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		cfgMu.Lock()
 		safeCfg := map[string]any{
-			"listenAddr":    cfg.ListenAddr,
-			"publicBaseUrl": cfg.PublicBaseURL,
-			"dataDir":       cfg.DataDir,
-			"cacheDir":      cfg.CacheDir,
-			"maxCacheMB":    cfg.MaxCacheMB,
-			"upstreamProxy": cfg.UpstreamProxy,
-			"player":        cfg.Player,
-			"notifyEnabled": cfg.NotifyEnabled,
-			"hasCookie":     strings.TrimSpace(cfg.Cookie115) != "",
+			"listenAddr":           cfg.ListenAddr,
+			"publicBaseUrl":        cfg.PublicBaseURL,
+			"dataDir":              cfg.DataDir,
+			"cacheDir":             cfg.CacheDir,
+			"maxCacheMB":           cfg.MaxCacheMB,
+			"upstreamProxy":        cfg.UpstreamProxy,
+			"player":               cfg.Player,
+			"notifyEnabled":        cfg.NotifyEnabled,
+			"indexSyncIntervalMin": cfg.IndexSyncIntervalMin,
+			"hasCookie":            strings.TrimSpace(cfg.Cookie115) != "",
 		}
 		cfgMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": safeCfg})
@@ -538,16 +543,18 @@ func main() {
 			return
 		}
 		var body struct {
-			UpstreamProxy *string `json:"upstreamProxy"`
-			MaxCacheMB    *int64  `json:"maxCacheMB"`
-			PublicBaseURL *string `json:"publicBaseUrl"`
-			Player        *string `json:"player"`
-			NotifyEnabled *bool   `json:"notifyEnabled"`
+			UpstreamProxy        *string `json:"upstreamProxy"`
+			MaxCacheMB           *int64  `json:"maxCacheMB"`
+			PublicBaseURL        *string `json:"publicBaseUrl"`
+			Player               *string `json:"player"`
+			NotifyEnabled        *bool   `json:"notifyEnabled"`
+			IndexSyncIntervalMin *int    `json:"indexSyncIntervalMin"`
 		}
 		if err := json.Unmarshal(raw, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json body"})
 			return
 		}
+		var newSyncInterval *time.Duration
 		cfgMu.Lock()
 		if body.UpstreamProxy != nil {
 			cfg.UpstreamProxy = strings.TrimSpace(*body.UpstreamProxy)
@@ -567,12 +574,20 @@ func main() {
 		if body.NotifyEnabled != nil {
 			cfg.NotifyEnabled = *body.NotifyEnabled
 		}
+		if body.IndexSyncIntervalMin != nil && *body.IndexSyncIntervalMin >= 0 && *body.IndexSyncIntervalMin <= 1440 {
+			cfg.IndexSyncIntervalMin = *body.IndexSyncIntervalMin
+			d := time.Duration(cfg.IndexSyncIntervalMin) * time.Minute
+			newSyncInterval = &d
+		}
 		snapshot := *cfg
 		cfgMu.Unlock()
 
 		if err := config.Save(resolvedCfgPath, &snapshot); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
+		}
+		if newSyncInterval != nil {
+			mgr.SetIndexSyncInterval(*newSyncInterval)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))

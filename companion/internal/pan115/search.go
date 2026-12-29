@@ -119,32 +119,56 @@ func NormalizeCode(code string) string {
 	return upper
 }
 
-// MatchesMovieCode checks whether a filename/folder name matches the normalized movie code.
+// MatchesMovieCode checks whether a filename/folder name matches the normalized movie code
+// with alphanumeric boundaries (so e.g. SSIS-01 will not falsely match SSIS-011).
 func MatchesMovieCode(name, normCode string) bool {
 	if name == "" || normCode == "" {
 		return false
 	}
 	uName := strings.ToUpper(name)
-	uCode := strings.ToUpper(normCode)
-	if strings.Contains(uName, uCode) {
-		return true
-	}
-	cleanName := reNonAlphaNum.ReplaceAllString(uName, "")
+	uCode := strings.ToUpper(strings.TrimSpace(normCode))
+	compactName := reNonAlphaNum.ReplaceAllString(uName, "")
 	cleanCode := reNonAlphaNum.ReplaceAllString(uCode, "")
 	if cleanCode == "" {
 		return false
 	}
-	if strings.Contains(cleanName, cleanCode) {
+	if matchCompactBoundary(compactName, cleanCode) {
 		return true
 	}
 	// Match FC2-PPV-123456 vs FC2-123456
 	if strings.HasPrefix(uCode, "FC2-") {
-		digits := strings.TrimPrefix(uCode, "FC2-")
-		if digits != "" && strings.Contains(cleanName, "FC2PPV"+digits) {
+		digits := reNonAlphaNum.ReplaceAllString(strings.TrimPrefix(uCode, "FC2-"), "")
+		if digits != "" && matchCompactBoundary(compactName, "FC2PPV"+digits) {
 			return true
 		}
 	}
 	return false
+}
+
+func matchCompactBoundary(haystack, needle string) bool {
+	if haystack == "" || needle == "" {
+		return false
+	}
+	idx := 0
+	for {
+		pos := strings.Index(haystack[idx:], needle)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(needle)
+		leftDigit := start > 0 && isASCIIDigit(haystack[start-1])
+		rightDigit := end < len(haystack) && isASCIIDigit(haystack[end])
+		// Reject partial numeric match (e.g. SSIS01 inside SSIS011 or 123 inside 1234).
+		if !rightDigit && !(leftDigit && isASCIIDigit(needle[0])) {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
 }
 
 // PlayerUserAgent returns the User-Agent string expected by 115's se=u,ua validation.

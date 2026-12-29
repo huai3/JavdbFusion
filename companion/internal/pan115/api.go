@@ -23,6 +23,7 @@ import (
 const (
 	DefaultBaseURL       = "https://115.com"
 	DefaultWebAPIBaseURL = "https://webapi.115.com"
+	DefaultAPSBaseURL    = "https://aps.115.com"
 
 	defaultSignCacheTTL    = 120 * time.Second
 	defaultLimiterInterval = 650 * time.Millisecond
@@ -32,8 +33,10 @@ const (
 	defaultRenameThrottle  = 240 * time.Millisecond
 	defaultBatchChunkSize  = 50
 	defaultListPageLimit   = 200
-	defaultMaxListItems    = 5000
+	defaultVideoPageLimit  = 1150
+	defaultMaxListItems    = 50000
 	defaultHTTPTimeout     = 15 * time.Second
+	defaultPageRetries     = 3
 
 	junkSizeThreshold = 50 * 1024 * 1024 // 50MB
 )
@@ -114,6 +117,7 @@ type FileItem struct {
 	IsFile    bool   `json:"isFile"`
 	IsVideo   bool   `json:"isVideo"`
 	IsSub     bool   `json:"isSub"`
+	ModTime   int64  `json:"modTime,omitempty"`
 }
 
 // ArchiveResult summarizes the actions taken by AutoArchive.
@@ -245,6 +249,7 @@ type Client struct {
 	mu            sync.RWMutex
 	baseURL       string
 	webAPIBaseURL string
+	apsBaseURL    string
 	cookie        string
 
 	signMu       sync.Mutex
@@ -253,8 +258,10 @@ type Client struct {
 	signGen      uint64
 	signCacheTTL time.Duration
 
-	dirMu    sync.Mutex
-	dirCache map[string]map[string]string
+	dirMu        sync.Mutex
+	dirCache     map[string]map[string]string
+	dirNameMu    sync.Mutex
+	dirNameCache map[string]string
 
 	searchRT *searchRuntime
 
@@ -263,6 +270,7 @@ type Client struct {
 	listThrottle   time.Duration
 	batchThrottle  time.Duration
 	renameThrottle time.Duration
+	retryBaseDelay time.Duration
 	now            func() time.Time
 }
 
@@ -276,14 +284,17 @@ func NewClient(httpClient *http.Client, cookie string) *Client {
 		httpClient:     httpClient,
 		baseURL:        DefaultBaseURL,
 		webAPIBaseURL:  DefaultWebAPIBaseURL,
+		apsBaseURL:     DefaultAPSBaseURL,
 		cookie:         strings.TrimSpace(cookie),
 		signCacheTTL:   defaultSignCacheTTL,
 		dirCache:       make(map[string]map[string]string),
+		dirNameCache:   make(map[string]string),
 		searchRT:       newSearchRuntime(),
 		limiter:        newPriorityLimiter(defaultLimiterBurst, defaultLimiterInterval, nowFn),
 		listThrottle:   defaultListThrottle,
 		batchThrottle:  defaultBatchThrottle,
 		renameThrottle: defaultRenameThrottle,
+		retryBaseDelay: 350 * time.Millisecond,
 		now:            nowFn,
 	}
 }
@@ -297,6 +308,23 @@ func (c *Client) setBaseURLs(baseURL, webAPIBaseURL string) {
 	if webAPIBaseURL != "" {
 		c.webAPIBaseURL = strings.TrimRight(webAPIBaseURL, "/")
 	}
+}
+
+func (c *Client) setAPSBaseURL(apsBaseURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if apsBaseURL != "" {
+		c.apsBaseURL = strings.TrimRight(apsBaseURL, "/")
+	}
+}
+
+func (c *Client) getAPSBaseURL() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.apsBaseURL == "" {
+		return DefaultAPSBaseURL
+	}
+	return c.apsBaseURL
 }
 
 func (c *Client) ensureSearchRuntime() *searchRuntime {
@@ -747,39 +775,115 @@ func (c *Client) TaskLists(ctx context.Context) ([]OfflineTask, error) {
 	return out, nil
 }
 
-// ListDir returns all files and folders inside cid, handling pagination and 160ms throttling.
+func (c *Client) fetchDirPageWithRetry(ctx context.Context, endpoint string) (*dirPageResp, error) {
+	var lastErr error
+	for attempt := 0; attempt < defaultPageRetries; attempt++ {
+		if err := c.waitCooldown(ctx); err != nil {
+			return nil, err
+		}
+		page, err := c.fetchDirPage(ctx, endpoint)
+		if err == nil {
+			return page, nil
+		}
+		lastErr = err
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || !apiErr.Retryable {
+			return nil, err
+		}
+		if attempt+1 < defaultPageRetries {
+			delay := c.retryBaseDelay << attempt
+			if apiErr.Cooldown > delay && apiErr.Cooldown <= 5*time.Second {
+				delay = apiErr.Cooldown
+			}
+			if err := sleepCtx(ctx, delay); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return nil, lastErr
+}
+
+func pageErrCode(p *dirPageResp) string {
+	if p == nil {
+		return ""
+	}
+	return firstNonEmpty(rawToString(p.ErrNo), rawToString(p.Errno))
+}
+
+func pageIsSortLimitErr(p *dirPageResp) bool {
+	if p == nil || p.State == nil || *p.State {
+		return false
+	}
+	code := pageErrCode(p)
+	return code == "20130827"
+}
+
+// ListDir returns all files and folders inside cid, handling full pagination,
+// aps.115.com natsort fallback (errNo=20130827), cooldowns, and retry backoff.
 func (c *Client) ListDir(ctx context.Context, cid string) ([]FileItem, error) {
 	targetCid := strings.TrimSpace(cid)
 	if targetCid == "" {
 		targetCid = "0"
 	}
 	_, webAPIURL, _ := c.getEndpointsAndCookie()
+	apsURL := c.getAPSBaseURL()
 
 	var all []FileItem
 	offset := 0
+	useAPS := false
 	for offset < defaultMaxListItems {
-		endpoint := fmt.Sprintf(
-			"%s/files?aid=1&cid=%s&offset=%d&limit=%d&show_dir=1&o=user_ptime&asc=0&natsort=1&format=json",
-			webAPIURL, url.QueryEscape(targetCid), offset, defaultListPageLimit,
-		)
-		page, err := c.fetchDirPage(ctx, endpoint)
+		var endpoint string
+		if useAPS {
+			endpoint = fmt.Sprintf(
+				"%s/natsort/files.php?aid=1&cid=%s&offset=%d&limit=%d&show_dir=1&o=file_name&asc=1&natsort=1&fc_mix=0&format=json",
+				apsURL, url.QueryEscape(targetCid), offset, defaultListPageLimit,
+			)
+		} else {
+			endpoint = fmt.Sprintf(
+				"%s/files?aid=1&cid=%s&offset=%d&limit=%d&show_dir=1&o=user_ptime&asc=0&natsort=1&format=json",
+				webAPIURL, url.QueryEscape(targetCid), offset, defaultListPageLimit,
+			)
+		}
+		page, err := c.fetchDirPageWithRetry(ctx, endpoint)
 		if err != nil {
 			return nil, err
 		}
-		if page.State != nil && !*page.State && offset == 0 {
+		if !useAPS && pageIsSortLimitErr(page) {
+			useAPS = true
+			endpoint = fmt.Sprintf(
+				"%s/natsort/files.php?aid=1&cid=%s&offset=%d&limit=%d&show_dir=1&o=file_name&asc=1&natsort=1&fc_mix=0&format=json",
+				apsURL, url.QueryEscape(targetCid), offset, defaultListPageLimit,
+			)
+			page, err = c.fetchDirPageWithRetry(ctx, endpoint)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if page.State != nil && !*page.State && offset == 0 && !useAPS {
 			fallback := fmt.Sprintf(
 				"%s/files?aid=1&cid=%s&offset=0&limit=%d&show_dir=1&o=file_name&asc=1&format=json",
 				webAPIURL, url.QueryEscape(targetCid), defaultListPageLimit,
 			)
-			page, err = c.fetchDirPage(ctx, fallback)
+			page, err = c.fetchDirPageWithRetry(ctx, fallback)
 			if err != nil {
 				return nil, err
+			}
+			if pageIsSortLimitErr(page) {
+				useAPS = true
+				apsEP := fmt.Sprintf(
+					"%s/natsort/files.php?aid=1&cid=%s&offset=0&limit=%d&show_dir=1&o=file_name&asc=1&natsort=1&fc_mix=0&format=json",
+					apsURL, url.QueryEscape(targetCid), defaultListPageLimit,
+				)
+				page, err = c.fetchDirPageWithRetry(ctx, apsEP)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		if page.State != nil && !*page.State {
 			return nil, &APIError{
 				Message: firstNonEmpty(page.Error, page.ErrorMsg, "读取 115 目录失败"),
-				ErrCode: firstNonEmpty(rawToString(page.ErrNo), rawToString(page.Errno)),
+				ErrCode: pageErrCode(page),
 			}
 		}
 
@@ -789,7 +893,7 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]FileItem, error) {
 		}
 		all = append(all, items...)
 		total := int(rawToInt64(page.Count))
-		if len(items) == 0 || (total > 0 && len(all) >= total) || len(items) < defaultListPageLimit {
+		if len(items) == 0 || (total > 0 && len(all) >= total) {
 			break
 		}
 		offset += len(items)
@@ -800,6 +904,149 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]FileItem, error) {
 	return all, nil
 }
 
+// ListDirPage fetches a single page of a directory ordered by most recently modified first.
+func (c *Client) ListDirPage(ctx context.Context, cid string, offset, limit int) ([]FileItem, int, error) {
+	targetCid := strings.TrimSpace(cid)
+	if targetCid == "" {
+		targetCid = "0"
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > defaultVideoPageLimit {
+		limit = defaultVideoPageLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	_, webAPIURL, _ := c.getEndpointsAndCookie()
+	endpoint := fmt.Sprintf(
+		"%s/files?aid=1&cid=%s&offset=%d&limit=%d&show_dir=1&o=user_ptime&asc=0&format=json",
+		webAPIURL, url.QueryEscape(targetCid), offset, limit,
+	)
+	page, err := c.fetchDirPageWithRetry(ctx, endpoint)
+	if err != nil {
+		return nil, 0, err
+	}
+	if pageIsSortLimitErr(page) {
+		apsEP := fmt.Sprintf(
+			"%s/natsort/files.php?aid=1&cid=%s&offset=%d&limit=%d&show_dir=1&o=user_ptime&asc=0&fc_mix=0&format=json",
+			c.getAPSBaseURL(), url.QueryEscape(targetCid), offset, limit,
+		)
+		page, err = c.fetchDirPageWithRetry(ctx, apsEP)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	if page.State != nil && !*page.State {
+		return nil, 0, &APIError{
+			Message: firstNonEmpty(page.Error, page.ErrorMsg, "读取 115 目录分页失败"),
+			ErrCode: pageErrCode(page),
+		}
+	}
+	items := make([]FileItem, 0, len(page.Data))
+	for _, raw := range page.Data {
+		items = append(items, mapFileItem(raw))
+	}
+	return items, int(rawToInt64(page.Count)), nil
+}
+
+// ListAllVideos fetches a flat page of video files across cid (type=4, show_dir=0),
+// ordered by newest modification time first.
+func (c *Client) ListAllVideos(ctx context.Context, cid string, offset, limit int) ([]FileItem, int, error) {
+	targetCid := strings.TrimSpace(cid)
+	if targetCid == "" {
+		targetCid = "0"
+	}
+	if limit <= 0 {
+		limit = defaultVideoPageLimit
+	}
+	if limit > defaultVideoPageLimit {
+		limit = defaultVideoPageLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	_, webAPIURL, _ := c.getEndpointsAndCookie()
+	endpoint := fmt.Sprintf(
+		"%s/files?aid=1&cid=%s&type=4&show_dir=0&o=user_ptime&asc=0&offset=%d&limit=%d&format=json",
+		webAPIURL, url.QueryEscape(targetCid), offset, limit,
+	)
+	page, err := c.fetchDirPageWithRetry(ctx, endpoint)
+	if err != nil {
+		return nil, 0, err
+	}
+	if page.State != nil && !*page.State {
+		return nil, 0, &APIError{
+			Message: firstNonEmpty(page.Error, page.ErrorMsg, "读取 115 视频流失败"),
+			ErrCode: pageErrCode(page),
+		}
+	}
+	items := make([]FileItem, 0, len(page.Data))
+	for _, raw := range page.Data {
+		it := mapFileItem(raw)
+		if it.IsFile {
+			it.IsVideo = true
+		}
+		items = append(items, it)
+	}
+	return items, int(rawToInt64(page.Count)), nil
+}
+
+// GetDirName resolves and caches the folder name for cid via the path breadcrumb returned by /files.
+func (c *Client) GetDirName(ctx context.Context, cid string) (string, error) {
+	targetCid := strings.TrimSpace(cid)
+	if targetCid == "" || targetCid == "0" {
+		return "", nil
+	}
+	c.dirNameMu.Lock()
+	if name, ok := c.dirNameCache[targetCid]; ok {
+		c.dirNameMu.Unlock()
+		return name, nil
+	}
+	c.dirNameMu.Unlock()
+
+	_, webAPIURL, _ := c.getEndpointsAndCookie()
+	endpoint := fmt.Sprintf(
+		"%s/files?aid=1&cid=%s&offset=0&limit=1&show_dir=1&format=json",
+		webAPIURL, url.QueryEscape(targetCid),
+	)
+	page, err := c.fetchDirPageWithRetry(ctx, endpoint)
+	if err != nil {
+		return "", err
+	}
+	if page.State != nil && !*page.State {
+		return "", &APIError{
+			Message: firstNonEmpty(page.Error, page.ErrorMsg, "查询目录名称失败"),
+			ErrCode: pageErrCode(page),
+		}
+	}
+	name := ""
+	for i := len(page.Path) - 1; i >= 0; i-- {
+		if rawToString(page.Path[i].CID) == targetCid || i == len(page.Path)-1 {
+			name = strings.TrimSpace(page.Path[i].Name)
+			if name != "" {
+				break
+			}
+		}
+	}
+	c.dirNameMu.Lock()
+	if len(c.dirNameCache) >= 2000 {
+		for k := range c.dirNameCache {
+			delete(c.dirNameCache, k)
+			break
+		}
+	}
+	c.dirNameCache[targetCid] = name
+	c.dirNameMu.Unlock()
+	return name, nil
+}
+
+type dirPathItem struct {
+	CID  json.RawMessage `json:"cid"`
+	Name string          `json:"name"`
+}
+
 type dirPageResp struct {
 	State    *bool             `json:"state"`
 	ErrNo    json.RawMessage   `json:"errNo"`
@@ -807,6 +1054,7 @@ type dirPageResp struct {
 	Error    string            `json:"error"`
 	ErrorMsg string            `json:"error_msg"`
 	Count    json.RawMessage   `json:"count"`
+	Path     []dirPathItem     `json:"path"`
 	Data     []rawFileListItem `json:"data"`
 }
 
@@ -822,6 +1070,9 @@ type rawFileListItem struct {
 	PickCode string          `json:"pick_code"`
 	Ico      string          `json:"ico"`
 	IV       json.RawMessage `json:"iv"`
+	TP       json.RawMessage `json:"tp"`
+	TE       json.RawMessage `json:"te"`
+	T        json.RawMessage `json:"t"`
 }
 
 func (c *Client) fetchDirPage(ctx context.Context, endpoint string) (*dirPageResp, error) {
@@ -867,6 +1118,13 @@ func mapFileItem(it rawFileListItem) FileItem {
 	if !isFile {
 		id = cid
 	}
+	modTime := rawToInt64(it.TP)
+	if modTime == 0 {
+		modTime = rawToInt64(it.TE)
+	}
+	if modTime == 0 {
+		modTime = rawToInt64(it.T)
+	}
 	return FileItem{
 		ID:        id,
 		FID:       fid,
@@ -880,6 +1138,7 @@ func mapFileItem(it rawFileListItem) FileItem {
 		IsFile:    isFile,
 		IsVideo:   isVideo,
 		IsSub:     isSub,
+		ModTime:   modTime,
 	}
 }
 
@@ -1196,7 +1455,7 @@ func (c *Client) AutoArchive(ctx context.Context, primaryCid, fallbackCid string
 	if sharedScope && job.Code != "" {
 		var matched []FileItem
 		for _, it := range items {
-			if it.IsFile && matchesMovieCode(it.Name, job.Code) {
+			if it.IsFile && MatchesMovieCode(it.Name, job.Code) {
 				matched = append(matched, it)
 			}
 		}
@@ -1345,38 +1604,6 @@ func ExtractHashKey(link string) (hashKey string, btih string) {
 		return "ed2k:" + strings.ToLower(m[1]), ""
 	}
 	return "", ""
-}
-
-func matchesMovieCode(name, code string) bool {
-	normName := strings.ToUpper(name)
-	normCode := strings.ToUpper(strings.TrimSpace(code))
-	if normName == "" || normCode == "" {
-		return false
-	}
-	compactName := strings.NewReplacer("-", "", "_", "", " ", "").Replace(normName)
-	compactCode := strings.NewReplacer("-", "", "_", "", " ", "").Replace(normCode)
-	if compactCode == "" {
-		return false
-	}
-	idx := 0
-	for {
-		pos := strings.Index(compactName[idx:], compactCode)
-		if pos < 0 {
-			return false
-		}
-		start := idx + pos
-		end := start + len(compactCode)
-		leftOK := start == 0 || !isASCIILetterOrDigit(compactName[start-1])
-		rightOK := end == len(compactName) || !isASCIILetterOrDigit(compactName[end])
-		if leftOK && rightOK {
-			return true
-		}
-		idx = start + 1
-	}
-}
-
-func isASCIILetterOrDigit(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func renderTemplate(tpl string, vars map[string]string) string {

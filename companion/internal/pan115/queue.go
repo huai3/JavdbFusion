@@ -120,13 +120,16 @@ type Manager struct {
 	jobs    map[string]*Job
 	runtime map[string]jobRuntime
 
-	submitRetryBase time.Duration
-	pollDelays      []time.Duration
-	maxPollAttempts int
-	now             func() time.Time
+	submitRetryBase   time.Duration
+	pollDelays        []time.Duration
+	refreshDelays     []time.Duration
+	indexSyncInterval time.Duration
+	maxPollAttempts   int
+	now               func() time.Time
 
 	submitWake chan struct{}
 	pollWake   chan struct{}
+	indexWake  chan struct{}
 
 	lifecycleMu sync.Mutex
 	running     bool
@@ -150,12 +153,15 @@ func NewManager(dataDir string, client *http.Client, cookie string, notify bool,
 		onCookieUpdate:  onCookieUpdate,
 		jobs:            make(map[string]*Job),
 		runtime:         make(map[string]jobRuntime),
-		submitRetryBase: 2 * time.Second,
-		pollDelays:      []time.Duration{4 * time.Second, 8 * time.Second, 15 * time.Second},
-		maxPollAttempts: maxPollAttempts,
-		now:             time.Now,
-		submitWake:      make(chan struct{}, 1),
-		pollWake:        make(chan struct{}, 1),
+		submitRetryBase:   2 * time.Second,
+		pollDelays:        []time.Duration{4 * time.Second, 8 * time.Second, 15 * time.Second},
+		refreshDelays:     []time.Duration{4 * time.Second, 15 * time.Second, 45 * time.Second, 120 * time.Second},
+		indexSyncInterval: defaultIndexSyncInterval,
+		maxPollAttempts:   maxPollAttempts,
+		now:               time.Now,
+		submitWake:        make(chan struct{}, 1),
+		pollWake:          make(chan struct{}, 1),
+		indexWake:         make(chan struct{}, 1),
 	}
 	if err := m.loadLocked(); err != nil {
 		return nil, err
@@ -297,11 +303,15 @@ func (m *Manager) Enqueue(req EnqueueReq) (*Job, bool, error) {
 	if fileTpl == "" && req.AutoArchive {
 		fileTpl = defaultFileTpl
 	}
+	code := strings.TrimSpace(req.Code)
+	if code == "" {
+		code = ExtractCodeFromLink(link)
+	}
 	job := &Job{
 		ID:          newJobID(nowMs),
 		Link:        link,
 		HashKey:     hashKey,
-		Code:        strings.TrimSpace(req.Code),
+		Code:        code,
 		Title:       strings.TrimSpace(req.Title),
 		Actor:       strings.TrimSpace(req.Actor),
 		Maker:       strings.TrimSpace(req.Maker),
@@ -436,7 +446,7 @@ func (m *Manager) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.running = true
-	m.wg.Add(2)
+	m.wg.Add(3)
 	go func() {
 		defer m.wg.Done()
 		m.submitLoop(ctx)
@@ -445,8 +455,13 @@ func (m *Manager) Start() {
 		defer m.wg.Done()
 		m.pollLoop(ctx)
 	}()
+	go func() {
+		defer m.wg.Done()
+		m.indexSyncLoop(ctx)
+	}()
 	wakeChan(m.submitWake)
 	wakeChan(m.pollWake)
+	wakeChan(m.indexWake)
 }
 
 // Stop gracefully stops both background workers and waits for exit.
@@ -579,9 +594,10 @@ func (m *Manager) processSubmit(ctx context.Context, job *Job) {
 		notifyTitle = "115 离线推送成功"
 		notifyBody = labelForJob(cur)
 		jobCode := cur.Code
+		targetCid := cur.Cid
 		m.mu.Unlock()
 		m.sendNotification(notifyTitle, notifyBody)
-		m.scheduleIndexRefresh(jobCode, "", 5*time.Second)
+		m.scheduleIndexRefresh(jobCode, targetCid)
 		return
 	}
 
@@ -604,8 +620,9 @@ func (m *Manager) processSubmit(ctx context.Context, job *Job) {
 		cur.Message = "115 中已存在该任务"
 		_ = m.persistLocked()
 		jobCode := cur.Code
+		targetCid := cur.Cid
 		m.mu.Unlock()
-		m.scheduleIndexRefresh(jobCode, "", 0)
+		m.scheduleIndexRefresh(jobCode, targetCid)
 		return
 	}
 
@@ -784,10 +801,10 @@ func (m *Manager) processPollBatch(ctx context.Context, due []pollCandidate) {
 			title := "115 自动归档完成"
 			body := labelForJob(cur) + " " + cur.Message
 			jobCode := cur.Code
-			targetCid := firstNonEmpty(res.MovedToCid, item.primaryCid, item.fallbackCid)
+			targetCid := firstNonEmpty(res.MovedToCid, item.primaryCid, item.fallbackCid, cur.Cid)
 			m.mu.Unlock()
 			m.sendNotification(title, body)
-			m.scheduleIndexRefresh(jobCode, targetCid, 0)
+			m.scheduleIndexRefresh(jobCode, targetCid)
 			continue
 		}
 
@@ -868,7 +885,7 @@ func findMatchingTask(tasks []OfflineTask, btih, code string) *OfflineTask {
 		if btih != "" && t.InfoHash != "" && strings.ToLower(t.InfoHash) == btih {
 			return t
 		}
-		if code != "" && matchesMovieCode(t.Name, code) {
+		if code != "" && MatchesMovieCode(t.Name, code) {
 			return t
 		}
 	}

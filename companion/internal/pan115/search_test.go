@@ -23,6 +23,9 @@ func TestNormalizeAndMatchCode(t *testing.T) {
 	if !MatchesMovieCode("FC2-PPV-1234567.mp4", "FC2-1234567") {
 		t.Fatalf("expected FC2-PPV-1234567 match")
 	}
+	if MatchesMovieCode("SSIS-011.mp4", "SSIS-01") {
+		t.Fatalf("SSIS-01 must not falsely match SSIS-011.mp4")
+	}
 }
 
 func TestFindVideosAndResolveStream(t *testing.T) {

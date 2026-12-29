@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	DefaultListenAddr = "127.0.0.1:18755"
-	DefaultMaxCacheMB = int64(2048)
-	DefaultPlayer     = "iina"
-	DefaultUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	DefaultListenAddr           = "127.0.0.1:18755"
+	DefaultMaxCacheMB           = int64(2048)
+	DefaultPlayer               = "iina"
+	DefaultIndexSyncIntervalMin = 10
+	DefaultUserAgent            = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 var disallowedPrefixes = []netip.Prefix{
@@ -47,9 +48,10 @@ type Config struct {
 	MaxCacheMB    int64  `json:"maxCacheMB"`
 	UpstreamProxy string `json:"upstreamProxy"`
 	Player        string `json:"player"`
-	Cookie115     string `json:"cookie115"`
-	Default115Cid string `json:"default115Cid"`
-	NotifyEnabled bool   `json:"notifyEnabled"`
+	Cookie115            string `json:"cookie115"`
+	Default115Cid        string `json:"default115Cid"`
+	NotifyEnabled        bool   `json:"notifyEnabled"`
+	IndexSyncIntervalMin int    `json:"indexSyncIntervalMin"`
 }
 
 func defaultPaths() (dataDir, cacheDir, configPath string, err error) {
@@ -71,9 +73,10 @@ func defaultConfig(dataDir, cacheDir string) *Config {
 		MaxCacheMB:    DefaultMaxCacheMB,
 		UpstreamProxy: "",
 		Player:        DefaultPlayer,
-		Cookie115:     "",
-		Default115Cid: "",
-		NotifyEnabled: true,
+		Cookie115:            "",
+		Default115Cid:        "",
+		NotifyEnabled:        true,
+		IndexSyncIntervalMin: DefaultIndexSyncIntervalMin,
 	}
 }
 
@@ -168,6 +171,10 @@ func LoadOrCreate(customConfigPath string) (*Config, string, error) {
 	}
 	if strings.TrimSpace(cfg.Player) == "" {
 		cfg.Player = DefaultPlayer
+		needSave = true
+	}
+	if cfg.IndexSyncIntervalMin < 0 || cfg.IndexSyncIntervalMin > 1440 {
+		cfg.IndexSyncIntervalMin = DefaultIndexSyncIntervalMin
 		needSave = true
 	}
 	if strings.TrimSpace(cfg.Token) == "" {

@@ -1,0 +1,226 @@
+/* Shared Overlays: Trailer Player, 115 Cinema Player, Unified Settings Modal, Toast */
+.jf-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translate(-50%, 10px);
+  z-index: 2147483500;
+  padding: 9px 15px;
+  border-radius: 8px;
+  background: var(--jf-surface);
+  color: var(--jf-fg);
+  border: 1px solid var(--jf-border-strong);
+  box-shadow: var(--jf-shadow);
+  font-size: 12.5px;
+  font-weight: 560;
+  font-family: var(--jf-font);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+  max-width: min(92vw, 520px);
+  text-align: center;
+}
+
+.jf-toast.is-show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.jf-toast.is-err {
+  border-color: var(--jf-err);
+  color: var(--jf-err);
+}
+
+.jf-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483100;
+  background: rgba(6, 7, 10, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.jf-dialog {
+  width: min(760px, 100%);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--jf-surface);
+  color: var(--jf-fg);
+  border: 1px solid var(--jf-border-strong);
+  border-radius: 12px;
+  box-shadow: var(--jf-shadow);
+  overflow: hidden;
+  font-family: var(--jf-font);
+}
+
+.jf-dialog.is-wide {
+  width: min(960px, 100%);
+}
+
+.jf-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--jf-border);
+}
+
+.jf-dialog-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--jf-fg);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.jf-dialog-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 16px 0;
+  border-bottom: 1px solid var(--jf-border);
+  overflow-x: auto;
+}
+
+.jf-dialog-body {
+  padding: 16px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.jf-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 11px 16px;
+  border-top: 1px solid var(--jf-border);
+  flex-wrap: wrap;
+}
+
+.jf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.jf-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--jf-fg-2);
+}
+
+.jf-inp,
+.jf-sel,
+.jf-ta {
+  background: var(--jf-bg);
+  color: var(--jf-fg);
+  border: 1px solid var(--jf-border-strong);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-family: var(--jf-font);
+  outline: none;
+}
+
+.jf-inp:focus,
+.jf-sel:focus,
+.jf-ta:focus {
+  border-color: var(--jf-115);
+}
+
+.jf-ta {
+  min-height: 70px;
+  resize: vertical;
+  font-family: var(--jf-mono);
+  font-size: 12px;
+}
+
+.jf-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.jf-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.jf-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .jf-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.jf-video-stage {
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--jf-border);
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.jf-video-stage video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: #000;
+}
+
+.jf-video-msg {
+  color: #d4d4d8;
+  font-size: 13px;
+  padding: 20px;
+  text-align: center;
+  line-height: 1.6;
+}
+
+.jf-src-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.jf-kv {
+  font-size: 12px;
+  color: var(--jf-fg-2);
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--jf-surface-2);
+  border: 1px solid var(--jf-border);
+}
+
+.jf-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--jf-fg);
+  cursor: pointer;
+}
+
+.jf-switch input {
+  accent-color: #0284c7;
+}

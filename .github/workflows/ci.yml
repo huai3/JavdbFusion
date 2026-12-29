@@ -1,4 +1,4 @@
-name: Userscript CI
+name: JavdbFusion v8 & Companion v2 CI
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  verify:
+  userscript:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -18,18 +18,30 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Syntax check both userscripts
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck, build, test & lint userscript
+        run: npm run ci
+
+      - name: Verify bundle syntax
+        run: node --check JavdbFusion.user.js
+
+  companion:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+
+      - name: Vet and race-test companion
         run: |
-          node --check JavdbFusion.user.js
-          node --check 115Fusion.user.js
-
-      - name: Static lint, CSS template & security guardrails
-        run: node tools/pw/lint-userscript.js
-
-      - name: Unit & sandbox regression tests
-        run: node tools/pw/test-unit.js
-
-      - name: ESLint check (no-undef / syntax defects)
-        run: |
-          npm install --no-save --prefix tools/pw eslint@9 globals@15
-          npm --prefix tools/pw run lint
+          go vet ./...
+          go test -race ./...

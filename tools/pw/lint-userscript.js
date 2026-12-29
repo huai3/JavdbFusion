@@ -1,28 +1,18 @@
 /*
- * 双脚本静态体检与安全门禁（零外部依赖，支持本地与 CI 直接运行）：
- *   node tools/pw/lint-userscript.js                 # 默认检查仓库根目录两份 .user.js
- *   node tools/pw/lint-userscript.js JavdbFusion.user.js
- *
- * 检查项：
- *   1. JS 语法合法性（vm.Script 编译检查）
- *   2. ==UserScript== 元数据完整性（@name/@version/@downloadURL/@updateURL/@match）
- *   3. 反引号平衡 + buildEmbyCSS 模板字符串真实求值（防止模板内未转义反引号导致整段皮肤静默失效）
- *   4. @version 与代码内 VERSION 兜底常量一致
- *   5. 顶层作用域重复 function 声明检测（防止函数提升静默覆盖，如重复 escapeHtml）
- *   6. 高危安全红线守卫（敏感凭据不落宿主 localStorage、不暴露 unsafeWindow.FAV、URL 不拼 access_token、无不安全内联事件、window.open 带 noopener）
+ * JavdbFusion v8.0 静态体检与安全门禁（零外部依赖）：
+ *   node tools/pw/lint-userscript.js [JavdbFusion.user.js]
  */
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 const cliFiles = process.argv.slice(2);
 const targets = cliFiles.length
-  ? cliFiles.map(f => path.resolve(process.cwd(), f))
-  : [
-      path.join(repoRoot, 'JavdbFusion.user.js'),
-      path.join(repoRoot, '115Fusion.user.js')
-    ];
+  ? cliFiles.map((f) => path.resolve(process.cwd(), f))
+  : [path.join(repoRoot, 'JavdbFusion.user.js')];
 
 let failures = 0;
 function fail(fileLabel, msg) {
@@ -38,9 +28,9 @@ function checkFile(filePath) {
     return;
   }
   const src = fs.readFileSync(filePath, 'utf8');
-  const lines = src.split(/\n/);
+  const lines = src.split('\n');
 
-  // 1. JS syntax check via vm.Script
+  // 1. Syntax check
   try {
     new vm.Script(src, { filename: label });
     console.log('  [OK] syntax compile');
@@ -53,111 +43,44 @@ function checkFile(filePath) {
   const headerMatch = src.match(/\/\/ ==UserScript==([\s\S]*?)\/\/ ==\/UserScript==/);
   if (!headerMatch) {
     fail(label, 'missing ==UserScript== metadata block');
+    return;
+  }
+  const header = headerMatch[1];
+  const reqTags = ['@name', '@namespace', '@version', '@downloadURL', '@updateURL', '@match', '@require'];
+  const missing = reqTags.filter((t) => !new RegExp(`^//\\s*${t}\\s+\\S+`, 'm').test(header));
+  if (missing.length) fail(label, `missing metadata tag(s): ${missing.join(', ')}`);
+  else console.log('  [OK] metadata header complete');
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const verMatch = header.match(/^\/\/\s*@version\s+(\S+)/m);
+  if (verMatch && verMatch[1] !== pkg.version) {
+    fail(label, `@version (${verMatch[1]}) !== package.json version (${pkg.version})`);
   } else {
-    const header = headerMatch[1];
-    const reqTags = ['@name', '@version', '@downloadURL', '@updateURL', '@match'];
-    const missing = reqTags.filter(t => !new RegExp(`^//\\s*${t}\\s+\\S+`, 'm').test(header));
-    if (missing.length) fail(label, `missing metadata tag(s): ${missing.join(', ')}`);
-    else console.log('  [OK] metadata header complete');
-
-    // @version vs fallback VERSION constant check
-    const vmMatch = header.match(/^\/\/\s*@version\s+(\S+)/m);
-    const verConst = src.match(/var\s+VERSION\s*=.*:\s*'([^']+)'/);
-    if (vmMatch && verConst && vmMatch[1] !== verConst[1]) {
-      fail(label, `@version (${vmMatch[1]}) !== fallback VERSION (${verConst[1]})`);
-    } else if (vmMatch && verConst) {
-      console.log(`  [OK] version synced (${vmMatch[1]})`);
-    }
+    console.log(`  [OK] version synced (${verMatch?.[1]})`);
   }
 
-  // 3. Backtick parity & buildEmbyCSS template evaluation
-  let tick = 0;
-  const badTicks = [];
-  lines.forEach((ln, i) => {
-    const n = (ln.match(/(?<!\\)`/g) || []).length;
-    const before = tick;
-    const after = tick + n;
-    if (before % 2 === 1 && n % 2 === 1) {
-      badTicks.push({ line: i + 1, text: ln.trim().slice(0, 100) });
-    }
-    tick = after;
-  });
-  if (tick % 2 !== 0) {
-    fail(label, 'backtick parity UNBALANCED');
+  // 3. Minimal @connect sanity (should stay compact vs legacy 84 entries)
+  const connectCount = (header.match(/^\/\/\s*@connect\s+/gm) || []).length;
+  if (connectCount > 35) {
+    fail(label, `excessive @connect count (${connectCount} > 35)`);
   } else {
-    console.log('  [OK] backtick parity balanced');
+    console.log(`  [OK] @connect count minimized (${connectCount})`);
   }
 
-  const cssFnIdx = src.indexOf('function buildEmbyCSS(accent)');
-  if (cssFnIdx >= 0) {
-    const start = src.indexOf('return `', cssFnIdx) + 'return `'.length;
-    let i = start;
-    let out = '';
-    while (i < src.length) {
-      const ch = src[i];
-      if (ch === '\\') { out += src.slice(i, i + 2); i += 2; continue; }
-      if (ch === '$' && src[i + 1] === '{') {
-        let depth = 1; let j = i + 2;
-        while (j < src.length && depth > 0) {
-          if (src[j] === '{') depth++;
-          else if (src[j] === '}') depth--;
-          if (depth === 0) break;
-          j++;
-        }
-        out += src.slice(i, j + 1); i = j + 1; continue;
-      }
-      if (ch === '`') break;
-      out += ch; i++;
-    }
-    try {
-      const css = (new Function('accent', 'return `' + out + '`'))('#00a4dc');
-      const rules = (css.match(/\{/g) || []).length;
-      console.log(`  [OK] buildEmbyCSS eval (length=${css.length}, rules=${rules})`);
-      if (css.length < 100000) {
-        const stopLine = src.slice(0, start + out.length).split('\n').length;
-        fail(label, `buildEmbyCSS template ended early at ~L${stopLine} (length=${css.length})`);
-      }
-    } catch (e) {
-      fail(label, `buildEmbyCSS eval FAILED: ${e.message}`);
-    }
-  }
-
-  // 4. Top-level (2-space indented IIFE scope) duplicate function declaration check
-  const topFns = new Map();
-  lines.forEach((ln, idx) => {
-    const m = ln.match(/^  (?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/);
-    if (m) {
-      if (!topFns.has(m[1])) topFns.set(m[1], []);
-      topFns.get(m[1]).push(idx + 1);
-    }
-  });
-  const dupFns = [...topFns.entries()].filter(([, locs]) => locs.length > 1);
-  if (dupFns.length) {
-    dupFns.forEach(([name, locs]) => fail(label, `duplicate top-level function "${name}" at lines ${locs.join(', ')}`));
-  } else {
-    console.log('  [OK] no duplicate top-level functions');
-  }
-
-  // 5. Security & hygiene guardrails
+  // 4. Security & hygiene guardrails
   const badSecretLs = [];
   lines.forEach((ln, idx) => {
-    if (/localStorage\.(?:get|set)Item\s*\([^)]*(?:javdb_git_token|javdb_webdav_pass|jhs_appAuthorization|APP_AUTH_KEY)/.test(ln)) {
+    if (/localStorage\.setItem\s*\([^)]*(?:jf_companion_token|javdb_git_token|javdb_webdav_pass|jhs_appAuthorization|cookie115)/.test(ln)) {
       badSecretLs.push(`L${idx + 1}`);
     }
   });
-  if (badSecretLs.length) fail(label, `direct localStorage secret access at ${badSecretLs.join(', ')}`);
+  if (badSecretLs.length) fail(label, `secret written to localStorage at ${badSecretLs.join(', ')}`);
 
-  if (/unsafeWindow\.FAV(?:UI)?\s*=/.test(src)) {
-    fail(label, 'exposing FAV/FAVUI onto unsafeWindow is forbidden');
+  if (/unsafeWindow\.(?:FAV|CompanionClient|Pan115)\s*=/.test(src)) {
+    fail(label, 'exposing internal modules onto unsafeWindow is forbidden');
   }
-  if (src.includes("'access_token=' + encodeURIComponent")) {
-    fail(label, 'appending access_token= into URL query string is forbidden');
-  }
-  if (/efav-actor-(?:stack|collapse)-badge[^>]*onclick=/.test(src)) {
-    fail(label, 'inline onclick on FAVUI actor badges breaks Tampermonkey sandbox scope');
-  }
-  if (label === '115Fusion.user.js' && /\bonerror=/.test(src)) {
-    fail(label, 'inline onerror= handler found in 115Fusion.user.js');
+  if (/backdrop-filter\s*:/i.test(src)) {
+    fail(label, 'legacy backdrop-filter found; v8.0 Cinema × Linear Hybrid forbids backdrop-filter');
   }
   const unsafeOpen = [];
   lines.forEach((ln, idx) => {
@@ -167,7 +90,11 @@ function checkFile(filePath) {
   });
   if (unsafeOpen.length) fail(label, `window.open(..., '_blank') without 'noopener' at ${unsafeOpen.join(', ')}`);
 
-  if (failures === 0) console.log('  [OK] security & hygiene guardrails');
+  // 5. Ensure deleted bloat modules did not sneak back in
+  const forbidden = ['whatslink.info', 'sukebei.nyaa.si', 'bt4gprx.com', 'qBittorrent', 'GfriendsAvatarService', 'PurityFilter'];
+  const leaked = forbidden.filter((tok) => src.includes(tok));
+  if (leaked.length) fail(label, `removed module residue detected: ${leaked.join(', ')}`);
+  else console.log('  [OK] zero removed-module residue & security guardrails');
 }
 
 targets.forEach(checkFile);
