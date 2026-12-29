@@ -16,6 +16,12 @@ import { escapeHtml, formatBytes, safeCssUrl, safeHref } from '../src/shared/dom
 import { isExcludedFromMemo, isPoisonedResponse } from '../src/shared/net.ts';
 import { extractLinksFromText, isLtxText, sortReviews } from '../src/services/reviews.ts';
 import { extract115CookieFromInput } from '../src/services/companion.ts';
+import {
+  parseDmmBitrateEntry,
+  pickPreferredSource,
+  sortTrailerSources,
+} from '../src/services/trailer.ts';
+import { upgradeCoverUrl } from '../src/javdb/list-view.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -99,13 +105,80 @@ test('F8 MD5 implementation matches standard test vector', () => {
   assert.equal(coreMd5('abc'), '900150983cd24fb0d6963f7d28e17f72');
 });
 
-test('built JavdbFusion.user.js meets v8.0 architectural guarantees', () => {
+test('DMM trailer quality parsing handles suffix, string bitrates, sorting, and smooth preference', () => {
+  const hhb = parseDmmBitrateEntry({ bitrate: '3000kbps', src: '//cc3001.dmm.co.jp/pv/tok/1start695_hhb.mp4' });
+  assert.equal(hhb?.label, 'DMM 1080p');
+  assert.equal(hhb?.quality, 1080);
+  assert.equal(hhb?.url, 'https://cc3001.dmm.co.jp/pv/tok/1start695_hhb.mp4');
+
+  const dmbW = parseDmmBitrateEntry({ bitrate: '1500kbps', src: '//tencc3001.dmm.co.jp/pv/tok/ssis00001dmb_w.mp4' });
+  assert.equal(dmbW?.label, 'DMM 480p 宽');
+  assert.equal(dmbW?.quality, 480);
+
+  const mhbW = parseDmmBitrateEntry({ bitrate: '2000kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/abc_mhb_w.mp4' });
+  assert.equal(mhbW?.label, 'DMM 720p 宽');
+  assert.equal(mhbW?.quality, 720);
+
+  const hmb = parseDmmBitrateEntry({ bitrate: '2000kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/abc_hmb.mp4' });
+  assert.equal(hmb?.label, 'DMM 720p');
+  assert.equal(hmb?.rank, 80);
+
+  const mhb = parseDmmBitrateEntry({ bitrate: '1800kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/abc_mhb.mp4' });
+  assert.equal(mhb?.label, 'DMM 576p');
+
+  const mmb = parseDmmBitrateEntry({ bitrate: '1000kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/abc_mmb.mp4' });
+  assert.equal(mmb?.label, 'DMM 432p');
+
+  const dmS = parseDmmBitrateEntry({ bitrate: '500kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/abc_dm_s.mp4' });
+  assert.equal(dmS?.label, 'DMM 360p');
+
+  const smS = parseDmmBitrateEntry({ bitrate: '300kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/abc_sm_s.mp4' });
+  assert.equal(smS?.label, 'DMM 240p');
+
+  const fallbackBr = parseDmmBitrateEntry({ bitrate: '2800kbps', src: 'https://cc3001.dmm.co.jp/pv/tok/custom_stream.mp4' });
+  assert.equal(fallbackBr?.label, 'DMM 1080p');
+  assert.equal(fallbackBr?.quality, 1080);
+
+  const dupHhb = parseDmmBitrateEntry({ bitrate: '3000kbps', src: 'https://tencc3001.dmm.co.jp/pv/tok/1start695_hhb.mp4' });
+  const sorted = sortTrailerSources([smS, dmS, mmb, dmbW, mhb, mhbW, hmb, hhb, dupHhb].filter(Boolean));
+  assert.deepEqual(
+    sorted.map((s) => s.label),
+    ['DMM 1080p', 'DMM 720p', 'DMM 720p 宽', 'DMM 576p', 'DMM 480p 宽', 'DMM 432p', 'DMM 360p', 'DMM 240p'],
+  );
+
+  assert.equal(pickPreferredSource(sorted, false).label, 'DMM 1080p');
+  assert.equal(pickPreferredSource(sorted, true).label, 'DMM 720p');
+});
+
+test('upgradeCoverUrl upgrades thumbs and small_covers to covers with safe fallback', () => {
+  assert.deepEqual(upgradeCoverUrl('https://c0.jdbstatic.com/thumbs/ab/abc123.jpg'), {
+    hd: 'https://c0.jdbstatic.com/covers/ab/abc123.jpg',
+    fallback: 'https://c0.jdbstatic.com/thumbs/ab/abc123.jpg',
+  });
+  assert.deepEqual(upgradeCoverUrl('https://c0.jdbstatic.com/small_covers/ab/abc123.jpg'), {
+    hd: 'https://c0.jdbstatic.com/covers/ab/abc123.jpg',
+    fallback: 'https://c0.jdbstatic.com/thumbs/ab/abc123.jpg',
+  });
+  assert.equal(upgradeCoverUrl('https://c0.jdbstatic.com/covers/ab/abc123.jpg'), null);
+  assert.equal(upgradeCoverUrl('data:image/png;base64,aaaa'), null);
+  assert.equal(upgradeCoverUrl(''), null);
+});
+
+test('built JavdbFusion.user.js meets v8.0.1 architectural guarantees', () => {
   const bundle = fs.readFileSync(path.join(repoRoot, 'JavdbFusion.user.js'), 'utf8');
-  assert.ok(bundle.includes('@version      8.0.0'));
+  assert.ok(bundle.includes('@version      8.0.1'));
   assert.ok(bundle.includes('https://www.dmm.co.jp/search/=/searchstr='));
   assert.ok(bundle.includes('indexVersion'));
   assert.ok(bundle.includes('detailFallback'));
   assert.ok(bundle.includes('extractCodeFromLink'));
+  assert.ok(bundle.includes('jf-hide-native'));
+  assert.ok(bundle.includes('jf-hide-soft'));
+  assert.ok(bundle.includes('jf-pane-preview'));
+  assert.ok(bundle.includes('parseDmmBitrateEntry'));
+  assert.ok(bundle.includes('.movie-list.h'));
+  assert.ok(bundle.includes('.movie-list.v'));
+  assert.ok(bundle.includes('upgradeCoverUrl'));
+  assert.ok(bundle.includes('object-position: right center'));
   assert.equal(/backdrop-filter\s*:/i.test(bundle), false);
   assert.ok(bundle.length < 350 * 1024, `expected slim bundle <350KB, got ${bundle.length}`);
 });

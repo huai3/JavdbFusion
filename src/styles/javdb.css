@@ -184,16 +184,28 @@ body.jf-active .section {
 
 /* ==================== Movie Grid Cards ==================== */
 body.jf-active .movie-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 14px;
-  margin: 12px 0 24px;
+  display: grid !important;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)) !important;
+  gap: 14px !important;
+  margin: 12px 0 24px !important;
+}
+
+/* 大封面 (.movie-list.h): 完整横向大卡（1440px 下约 4 列） */
+body.jf-active .movie-list.h {
+  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)) !important;
+  gap: 16px !important;
+}
+
+/* 小封面 (.movie-list.v): 紧凑竖版海报墙（1440px 下约 7 列） */
+body.jf-active .movie-list.v {
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)) !important;
+  gap: 10px !important;
 }
 
 body.jf-active .movie-list .item {
-  width: auto;
-  padding: 0;
-  margin: 0;
+  width: auto !important;
+  padding: 0 !important;
+  margin: 0 !important;
 }
 
 body.jf-active .movie-list .item a.box,
@@ -224,17 +236,35 @@ body.jf-active .movie-list.jf-ltx-only .item:not(.jf-ltx-hit) {
 }
 
 body.jf-active .movie-list .item .cover {
-  position: relative;
-  aspect-ratio: 16 / 10;
-  overflow: hidden;
-  background: var(--jf-surface-2);
+  position: relative !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  height: auto !important;
+  aspect-ratio: 3 / 2 !important;
+  overflow: hidden !important;
+  background: var(--jf-surface-2) !important;
+}
+
+body.jf-active .movie-list.h .item .cover {
+  aspect-ratio: 3 / 2 !important;
+}
+
+body.jf-active .movie-list.v .item .cover {
+  aspect-ratio: 5 / 7 !important;
 }
 
 body.jf-active .movie-list .item .cover img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
+  position: static !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  object-fit: cover !important;
+  object-position: center !important;
+  display: block !important;
+}
+
+body.jf-active .movie-list.v .item .cover img {
+  object-position: right center !important;
 }
 
 body.jf-active .movie-list .item .video-title {
@@ -246,6 +276,11 @@ body.jf-active .movie-list .item .video-title {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+body.jf-active .movie-list.v .item .video-title {
+  padding: 8px 9px 3px;
+  font-size: 12px;
 }
 
 body.jf-active .movie-list .item .video-title strong {
@@ -263,6 +298,12 @@ body.jf-active .movie-list .item .meta {
   font-size: 11.5px;
 }
 
+body.jf-active .movie-list.v .item .score,
+body.jf-active .movie-list.v .item .meta {
+  padding: 0 9px 3px;
+  font-size: 11px;
+}
+
 body.jf-active .movie-list .item .tags {
   padding: 4px 11px 10px;
   margin-top: auto;
@@ -270,6 +311,16 @@ body.jf-active .movie-list .item .tags {
   flex-wrap: wrap;
   gap: 5px;
   align-items: center;
+}
+
+body.jf-active .movie-list.v .item .tags {
+  padding: 3px 9px 8px;
+}
+
+body.jf-active .movie-list.v .jf-card-actions .jf-pill {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
 }
 
 .jf-ltx-badge {
@@ -396,7 +447,7 @@ body.jf-active .movie-list .item .tags {
   overflow: hidden;
   border: 1px solid var(--jf-border);
   background: var(--jf-surface-2);
-  aspect-ratio: 16 / 10;
+  aspect-ratio: 3 / 2;
 }
 
 .jf-hero-cover img {
@@ -439,16 +490,64 @@ body.jf-active .movie-list .item .tags {
 .jf-hero-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 14px;
+  gap: 7px 14px;
   font-size: 12.5px;
   color: var(--jf-fg-2);
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+}
+
+.jf-hero-meta-full {
+  grid-column: 1 / -1;
 }
 
 .jf-hero-meta strong {
   color: var(--jf-fg-3);
   font-weight: 500;
   margin-right: 4px;
+}
+
+.jf-meta-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  vertical-align: middle;
+}
+
+.jf-meta-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--jf-surface-2);
+  border: 1px solid var(--jf-border);
+  color: var(--jf-fg);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-decoration: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.jf-meta-link:hover {
+  background: var(--jf-surface-hover);
+  border-color: var(--jf-border-strong);
+  color: var(--jf-fg);
+}
+
+.jf-meta-link.is-male {
+  color: var(--jf-fg-3);
+}
+
+.jf-meta-link.is-tag {
+  background: transparent;
+  color: var(--jf-fg-2);
+  font-size: 11px;
+}
+
+.jf-hero-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 12px;
 }
 
 .jf-hero-acts {
@@ -458,6 +557,10 @@ body.jf-active .movie-list .item .tags {
   gap: 8px;
   padding-top: 12px;
   border-top: 1px solid var(--jf-border);
+}
+
+.jf-acts-spacer {
+  flex: 1 1 auto;
 }
 
 .jf-detail-tabs {
@@ -470,6 +573,9 @@ body.jf-active .movie-list .item .tags {
 }
 
 .jf-dtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
@@ -488,6 +594,23 @@ body.jf-active .movie-list .item .tags {
 .jf-dtab.is-active {
   color: var(--jf-fg);
   border-bottom-color: var(--jf-accent);
+}
+
+.jf-dtab-cnt {
+  font-family: var(--jf-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--jf-fg-3);
+  background: var(--jf-surface-2);
+  border: 1px solid var(--jf-border);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 17px;
+}
+
+.jf-dtab.is-active .jf-dtab-cnt {
+  color: var(--jf-fg);
+  border-color: var(--jf-border-strong);
 }
 
 .jf-section-card {
@@ -554,7 +677,117 @@ body.jf-active .movie-list .item .tags {
   display: none;
 }
 
-/* ==================== Native Magnet & Reviews Contrast ==================== */
+/* ==================== Native Detail Hiding & Managed Panes ==================== */
+body.jf-active .jf-hide-native {
+  display: none !important;
+}
+
+body.jf-active .jf-hide-soft {
+  position: absolute !important;
+  left: 0 !important;
+  top: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  overflow: visible !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: 2147483000 !important;
+}
+
+body.jf-active .jf-hide-soft .dropdown-menu,
+body.jf-active .jf-hide-soft .modal,
+body.jf-active .jf-hide-soft .modal-background,
+body.jf-active .jf-hide-soft .modal-card {
+  pointer-events: auto !important;
+}
+
+body.jf-active .jf-hide-soft:has(.is-active) {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+body.jf-active #jf-detail-shell .columns[data-controller="movie-tab"] {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body.jf-active #jf-detail-shell .columns[data-controller="movie-tab"] > .column {
+  padding: 0 !important;
+}
+
+body.jf-active #jf-detail-shell .columns[data-controller="movie-tab"] .tabs {
+  display: none !important;
+}
+
+/* ==================== Preview Tab Grid (removes native white border) ==================== */
+.jf-preview-card .tile-images.preview-images {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.jf-preview-card .tile-images.preview-images .tile-item,
+.jf-preview-card .tile-images.preview-images .preview-video-container {
+  display: block !important;
+  position: relative !important;
+  aspect-ratio: 16 / 10;
+  width: 100% !important;
+  height: auto !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: var(--jf-surface-2) !important;
+  border: 1px solid var(--jf-border) !important;
+  border-radius: 8px !important;
+  overflow: hidden !important;
+  box-shadow: none !important;
+  cursor: zoom-in;
+}
+
+.jf-preview-card .tile-images.preview-images .preview-video-container {
+  cursor: pointer;
+}
+
+.jf-preview-card .tile-images.preview-images .tile-item img,
+.jf-preview-card .tile-images.preview-images .preview-video-container img,
+.jf-preview-card .tile-images.preview-images .preview-video-container .video-cover {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  object-fit: cover !important;
+  display: block !important;
+  transition: transform 0.18s ease;
+}
+
+.jf-preview-card .tile-images.preview-images .tile-item:hover img,
+.jf-preview-card .tile-images.preview-images .preview-video-container:hover img {
+  transform: scale(1.03);
+}
+
+.jf-preview-card .tile-images.preview-images .preview-video-container > span:not(.jf-pv-badge),
+.jf-preview-card .tile-images.preview-images .preview-video-container .play-button {
+  display: none !important;
+}
+
+.jf-pv-badge {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(11, 12, 15, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #f3f2ee;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* ==================== Native Magnet, Lists & Recommendations Contrast ==================== */
 body.jf-active #magnets-content .item {
   background: var(--jf-surface);
   border: 1px solid var(--jf-border);
@@ -574,6 +807,48 @@ body.jf-active .review-item,
 body.jf-active .review-item p,
 body.jf-active .review-title {
   color: var(--jf-fg);
+}
+
+body.jf-active #jf-pane-list [data-movie-tab-target="lists"],
+body.jf-active #jf-pane-list .list-item,
+body.jf-active #jf-pane-list .movie-list-item,
+body.jf-active #jf-pane-list .box {
+  background: var(--jf-surface);
+  border-color: var(--jf-border);
+  color: var(--jf-fg);
+}
+
+body.jf-active #jf-pane-list .list-item,
+body.jf-active #jf-pane-list .movie-list-item,
+body.jf-active #jf-pane-list .box {
+  border: 1px solid var(--jf-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+
+body.jf-active #jf-pane-list .media,
+body.jf-active #jf-pane-list .title,
+body.jf-active #jf-pane-list a {
+  color: var(--jf-fg);
+}
+
+body.jf-active #jf-pane-list a:hover {
+  color: var(--jf-115);
+}
+
+body.jf-active .section h3.title,
+body.jf-active .section h4.title {
+  color: var(--jf-fg);
+}
+
+body.jf-active .app-desktop-banner,
+body.jf-active .app-mobile-banner,
+body.jf-active .moj-content,
+body.jf-active .sda-content,
+body.jf-active [class*="moj-"],
+body.jf-active [class*="sda-"] {
+  display: none !important;
 }
 
 body.jf-active .movie-meta-info,

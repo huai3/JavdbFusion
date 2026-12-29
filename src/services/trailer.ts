@@ -29,9 +29,115 @@ export interface TrailerSource {
   url: string;
   label: string;
   quality: number;
+  rank?: number;
   source: 'official' | 'dmm' | 'studio' | 'javspyl';
   hls?: boolean;
   referer?: string;
+}
+
+export interface DmmQualitySpec {
+  suffix: string;
+  text: string;
+  quality: number;
+  rank: number;
+}
+
+export const DMM_QUALITY_OPTIONS: DmmQualitySpec[] = [
+  { suffix: '4ks', text: '4K60', quality: 2160, rank: 120 },
+  { suffix: '4k', text: '4K', quality: 2160, rank: 110 },
+  { suffix: 'hhbs', text: '1080p60', quality: 1080, rank: 100 },
+  { suffix: 'hhb', text: '1080p', quality: 1080, rank: 90 },
+  { suffix: 'hmb', text: '720p', quality: 720, rank: 80 },
+  { suffix: 'mhb_w', text: '720p 宽', quality: 720, rank: 70 },
+  { suffix: 'mhb', text: '576p', quality: 576, rank: 55 },
+  { suffix: 'dmb_w', text: '480p 宽', quality: 480, rank: 45 },
+  { suffix: 'dm_w', text: '480p 宽', quality: 480, rank: 42 },
+  { suffix: 'dmb_s', text: '480p', quality: 480, rank: 40 },
+  { suffix: 'mmb', text: '432p', quality: 432, rank: 30 },
+  { suffix: 'sm_w', text: '360p 宽', quality: 360, rank: 25 },
+  { suffix: 'dm_s', text: '360p', quality: 360, rank: 20 },
+  { suffix: 'sm_s', text: '240p', quality: 240, rank: 10 },
+];
+
+const DMM_SUFFIX_RE = /(4ks|4k|hhbs|hhb|hmb|mhb_w|mhb|dmb_w|dmb_s|dm_w|dm_s|mmb|sm_w|sm_s)\.(?:mp4|m3u8)(?:[?#].*)?$/i;
+const DMM_SUFFIX_MAP = new Map<string, DmmQualitySpec>(DMM_QUALITY_OPTIONS.map((o) => [o.suffix, o]));
+
+export function parseDmmBitrateEntry(item: { bitrate?: number | string; src?: string }): TrailerSource | null {
+  const raw = String(item?.src || '').trim();
+  if (!raw) return null;
+  let url = raw.startsWith('//') ? `https:${raw}` : raw.replace(/^http:/i, 'https:');
+  if (!/^https:\/\//i.test(url)) return null;
+
+  let text = '';
+  let quality = 0;
+  let rank = 0;
+
+  const sm = url.match(DMM_SUFFIX_RE);
+  if (sm) {
+    const spec = DMM_SUFFIX_MAP.get(sm[1].toLowerCase());
+    if (spec) {
+      text = spec.text;
+      quality = spec.quality;
+      rank = spec.rank;
+    }
+  }
+
+  if (!text) {
+    const br = parseInt(String(item.bitrate ?? '').replace(/[^\d]/g, ''), 10) || 0;
+    if (br >= 6000) {
+      text = '4K';
+      quality = 2160;
+      rank = 110;
+    } else if (br >= 2500) {
+      text = '1080p';
+      quality = 1080;
+      rank = 90;
+    } else if (br >= 1400) {
+      text = '720p';
+      quality = 720;
+      rank = 80;
+    } else if (br >= 800) {
+      text = '480p';
+      quality = 480;
+      rank = 40;
+    } else if (br >= 400) {
+      text = '360p';
+      quality = 360;
+      rank = 20;
+    } else if (br > 0) {
+      text = '240p';
+      quality = 240;
+      rank = 10;
+    } else {
+      text = 'HD';
+      quality = 720;
+      rank = 60;
+    }
+  }
+
+  return {
+    url,
+    label: `DMM ${text}`,
+    quality,
+    rank,
+    source: 'dmm',
+    hls: isHlsUrl(url),
+    referer: 'https://www.dmm.co.jp/',
+  };
+}
+
+export function sortTrailerSources(list: TrailerSource[]): TrailerSource[] {
+  const sorted = [...list].sort((a, b) => (b.rank ?? b.quality) - (a.rank ?? a.quality));
+  const seenUrl = new Set<string>();
+  const seenLabel = new Set<string>();
+  return sorted.filter((s) => {
+    if (!s.url || seenUrl.has(s.url)) return false;
+    const labelKey = `${s.source}|${s.label}`;
+    if (seenLabel.has(labelKey)) return false;
+    seenUrl.add(s.url);
+    seenLabel.add(labelKey);
+    return true;
+  });
 }
 
 const sourceCache = new Map<string, { ts: number; sources: TrailerSource[] }>();
@@ -101,7 +207,7 @@ function buildDmmCandidates(code: string): string[] {
   const num = m[2];
   const pad5 = num.padStart(5, '0');
   const map: Record<string, string> = {
-    STARS: '1stars', SDDE: '1sdde', SDJS: '1sdjs', SDAB: '1sdab', SDNM: '1sdnm',
+    START: '1start', STARS: '1stars', SDDE: '1sdde', SDJS: '1sdjs', SDAB: '1sdab', SDNM: '1sdnm',
     SDAM: '1sdam', SDMM: '1sdmm', SDMU: '1sdmu', SDTH: '1sdth', FSDSS: '1fsdss',
     NHDTB: '1nhdtb', RCTD: '1rctd', SVDVD: '1svdvd', SW: '1sw', DANDY: '1dandy',
   };
@@ -113,83 +219,92 @@ function buildDmmCandidates(code: string): string[] {
   out.add(maker + pad5);
   out.add(`1${maker}${num.padStart(3, '0')}`);
   out.add(`1${maker}${pad5}`);
-  return Array.from(out).slice(0, 4);
+  out.add(maker + num);
+  out.add(maker + num.padStart(6, '0'));
+  return Array.from(out).slice(0, 6);
+}
+
+async function fetchDmmPlayerSources(cid: string): Promise<TrailerSource[]> {
+  try {
+    const htmlUrl = `https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=${encodeURIComponent(cid)}/mtype=AhRVShI_/service=digital/floor=videoa/mode=/`;
+    const resp = await gmReq({
+      url: htmlUrl,
+      timeout: 8000,
+      bucket: 'dmm',
+      priority: NET_PRIORITY.HIGH,
+      headers: {
+        Referer: 'https://www.dmm.co.jp/',
+        'accept-language': 'ja-JP,ja;q=0.9',
+        Cookie: 'age_check_done=1',
+      },
+    });
+    if (resp.status === 403 || resp.status === 429) {
+      dmmTrippedUntil = Date.now() + DMM_TRIP_MS;
+      return [];
+    }
+    const txt = resp.responseText || '';
+    if (txt.includes('このサービスはお住まいの地域からは')) {
+      dmmTrippedUntil = Date.now() + DMM_TRIP_MS;
+      return [];
+    }
+    const match = txt.match(/const\s+args\s*=\s*(\{[\s\S]*?\});/);
+    if (!match) return [];
+    const args = JSON.parse(match[1]) as {
+      bitrates?: Array<{ bitrate?: number | string; src?: string }>;
+      src?: string;
+    };
+    const out: TrailerSource[] = [];
+    if (Array.isArray(args.bitrates) && args.bitrates.length) {
+      for (const b of args.bitrates) {
+        const parsed = parseDmmBitrateEntry(b);
+        if (parsed) out.push(parsed);
+      }
+    } else if (args.src) {
+      const parsed = parseDmmBitrateEntry({ src: args.src });
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 async function resolveDmmSources(code: string): Promise<TrailerSource[]> {
   if (Date.now() < dmmTrippedUntil) return [];
   const cids = buildDmmCandidates(code);
   const found: TrailerSource[] = [];
-  const suffixes: Array<[string, string, number]> = [
-    ['_mhb_w', '1080p', 1080],
-    ['_dmb_w', '720p', 720],
-    ['_dm_w', '480p', 480],
-    ['_sm_w', '360p', 360],
-  ];
 
-  await Promise.all(
-    cids.map(async (cid) => {
-      try {
-        const htmlUrl = `https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=${encodeURIComponent(cid)}/mtype=AhRVShI_/service=digital/floor=videoa/mode=/`;
-        const resp = await gmReq({
-          url: htmlUrl,
-          timeout: 8000,
-          bucket: 'dmm',
-          priority: NET_PRIORITY.HIGH,
-          headers: { Referer: 'https://www.dmm.co.jp/' },
-        });
-        if (resp.status === 403 || resp.status === 429) {
-          dmmTrippedUntil = Date.now() + DMM_TRIP_MS;
-          return;
-        }
-        const txt = resp.responseText || '';
-        const match = txt.match(/const\s+args\s*=\s*(\{[\s\S]*?\});/);
-        if (!match) return;
-        const args = JSON.parse(match[1]) as {
-          bitrates?: Array<{ bitrate?: number; src?: string }>;
-          src?: string;
-        };
-        if (Array.isArray(args.bitrates) && args.bitrates.length) {
-          for (const b of args.bitrates) {
-            if (!b.src) continue;
-            const url = b.src.startsWith('//') ? `https:${b.src}` : b.src;
-            const br = Number(b.bitrate || 0);
-            const q = br >= 2500 ? 1080 : br >= 1200 ? 720 : br >= 600 ? 480 : 360;
-            found.push({ url, label: `DMM ${q}p`, quality: q, source: 'dmm', hls: isHlsUrl(url), referer: 'https://www.dmm.co.jp/' });
-          }
-        } else if (args.src) {
-          const url = args.src.startsWith('//') ? `https:${args.src}` : args.src;
-          const suf = suffixes.find(([k]) => url.includes(k));
-          found.push({
-            url,
-            label: `DMM ${suf ? suf[1] : 'HD'}`,
-            quality: suf ? suf[2] : 720,
-            source: 'dmm',
-            hls: isHlsUrl(url),
-            referer: 'https://www.dmm.co.jp/',
-          });
-        }
-      } catch {
-        // ignore single cid error
-      }
-    }),
-  );
+  for (let i = 0; i < cids.length; i += 3) {
+    if (Date.now() < dmmTrippedUntil) break;
+    const batch = cids.slice(i, i + 3);
+    const batchRes = await Promise.all(batch.map((cid) => fetchDmmPlayerSources(cid)));
+    for (const arr of batchRes) found.push(...arr);
+    if (found.length) break;
+  }
 
-  // Deduplicate by URL and sort descending by quality.
-  const seen = new Set<string>();
-  return found
-    .filter((s) => {
-      if (seen.has(s.url)) return false;
-      seen.add(s.url);
-      return true;
-    })
-    .sort((a, b) => b.quality - a.quality);
+  return sortTrailerSources(found);
 }
 
-async function resolveJavdbOfficialPreview(): Promise<TrailerSource[]> {
+function currentDetailPageCode(): string {
+  const blocks = document.querySelectorAll('.movie-panel-info .panel-block, .video-meta-panel .panel-block');
+  for (const b of Array.from(blocks)) {
+    const lbl = b.querySelector('strong')?.textContent?.trim() || '';
+    if (/番號|番号|ID/i.test(lbl)) {
+      const val = b.querySelector('.value')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      if (val) return normalizeCode(val);
+    }
+  }
+  const h2 = document.querySelector('.video-detail h2.title')?.textContent || '';
+  const m = h2.match(/\b([A-Z0-9]{2,10}-\d{2,6})\b/i);
+  return m ? normalizeCode(m[1]) : '';
+}
+
+async function resolveJavdbOfficialPreview(code: string): Promise<TrailerSource[]> {
   if (isLtxLibHost()) return [];
   const slugMatch = location.pathname.match(/^\/v\/([^/?#]+)/);
   if (!slugMatch) return [];
+  const pageCode = currentDetailPageCode();
+  if (pageCode && normalizeCode(code) && pageCode !== normalizeCode(code)) return [];
   const slug = slugMatch[1];
   const out: TrailerSource[] = [];
   // DOM <video> source if already present.
@@ -197,7 +312,7 @@ async function resolveJavdbOfficialPreview(): Promise<TrailerSource[]> {
     const src = el.getAttribute('src') || '';
     if (src) {
       const abs = src.startsWith('//') ? `https:${src}` : src;
-      out.push({ url: abs, label: '官方预览', quality: 720, source: 'official', hls: isHlsUrl(abs) });
+      out.push({ url: abs, label: '官方预览', quality: 720, rank: 75, source: 'official', hls: isHlsUrl(abs) });
     }
   });
   try {
@@ -212,7 +327,7 @@ async function resolveJavdbOfficialPreview(): Promise<TrailerSource[]> {
       const j = JSON.parse(resp.responseText || '{}') as { url?: string; preview_url?: string };
       const u = j.url || j.preview_url || '';
       if (/^https?:\/\//i.test(u)) {
-        out.push({ url: u, label: '官方动态 HLS', quality: 720, source: 'official', hls: isHlsUrl(u), referer: `${location.origin}/` });
+        out.push({ url: u, label: '官方动态 HLS', quality: 720, rank: 76, source: 'official', hls: isHlsUrl(u), referer: `${location.origin}/` });
       }
     }
   } catch {
@@ -256,7 +371,7 @@ export async function resolveTrailerSources(code: string): Promise<TrailerSource
   const p = (async () => {
     const results: TrailerSource[] = [];
     const [official, dmm] = await Promise.all([
-      resolveJavdbOfficialPreview(),
+      resolveJavdbOfficialPreview(norm),
       useDmm ? resolveDmmSources(norm) : Promise.resolve([]),
     ]);
     results.push(...dmm, ...official);
@@ -264,12 +379,7 @@ export async function resolveTrailerSources(code: string): Promise<TrailerSource
     if (!results.length && useJavspyl) {
       results.push(...(await resolveJavspyl(norm)));
     }
-    const seen = new Set<string>();
-    const dedup = results.filter((s) => {
-      if (!s.url || seen.has(s.url)) return false;
-      seen.add(s.url);
-      return true;
-    });
+    const dedup = sortTrailerSources(results);
     memCacheSetCapped(sourceCache, norm, { ts: Date.now(), sources: dedup }, 200);
     return dedup;
   })().finally(() => resolveInFlight.delete(norm));
@@ -334,14 +444,17 @@ function createGmHlsLoader() {
   };
 }
 
-function pickPreferredSource(sources: TrailerSource[]): TrailerSource {
-  const smooth = gmGet<boolean>(TRAILER_KEYS.preferSmooth, false) === true;
+export function pickPreferredSource(sources: TrailerSource[], preferSmooth?: boolean): TrailerSource {
+  const smooth = typeof preferSmooth === 'boolean' ? preferSmooth : gmGet<boolean>(TRAILER_KEYS.preferSmooth, false) === true;
+  const sorted = [...sources].sort((a, b) => (b.rank ?? b.quality) - (a.rank ?? a.quality));
   if (smooth) {
-    const le720 = sources.filter((s) => s.quality <= 720 && !s.hls);
+    const le720 = sorted.filter((s) => s.quality <= 720 && !s.hls);
     if (le720.length) return le720[0];
+    const anyLe720 = sorted.filter((s) => s.quality <= 720);
+    if (anyLe720.length) return anyLe720[0];
   }
-  const mp4 = sources.find((s) => !s.hls);
-  return mp4 || sources[0];
+  const mp4 = sorted.find((s) => !s.hls);
+  return mp4 || sorted[0];
 }
 
 export async function openTrailerPlayer(code: string): Promise<void> {
@@ -415,8 +528,11 @@ export async function openTrailerPlayer(code: string): Promise<void> {
   mask.querySelector<HTMLInputElement>('#jfTrOnTop')?.addEventListener('change', (e) => {
     CompanionClient.setConf(CompanionClient.KEYS.playerOnTop, (e.target as HTMLInputElement).checked);
   });
+  let switchSourceBySmooth: ((checked: boolean) => void) | null = null;
   mask.querySelector<HTMLInputElement>('#jfTrSmooth')?.addEventListener('change', (e) => {
-    gmSet(TRAILER_KEYS.preferSmooth, (e.target as HTMLInputElement).checked);
+    const checked = (e.target as HTMLInputElement).checked;
+    gmSet(TRAILER_KEYS.preferSmooth, checked);
+    switchSourceBySmooth?.(checked);
   });
 
   const statEl = mask.querySelector<HTMLElement>('#jfTrStat')!;
@@ -549,23 +665,35 @@ export async function openTrailerPlayer(code: string): Promise<void> {
     });
   };
 
+  const syncSourceButtons = (activeUrl: string) => {
+    srcListEl.querySelectorAll<HTMLButtonElement>('.jf-pill').forEach((p) => {
+      const isAct = p.dataset.srcUrl === activeUrl;
+      p.classList.toggle('is-primary', isAct);
+      p.classList.toggle('is-outline', !isAct);
+    });
+  };
+
   srcListEl.innerHTML = '';
   for (const s of sources) {
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.dataset.srcUrl = s.url;
     btn.className = `jf-pill ${s.url === current.url ? 'is-primary' : 'is-outline'}`;
     btn.textContent = s.label;
     btn.onclick = () => {
-      srcListEl.querySelectorAll('.jf-pill').forEach((p) => {
-        p.classList.remove('is-primary');
-        p.classList.add('is-outline');
-      });
-      btn.classList.remove('is-outline');
-      btn.classList.add('is-primary');
+      syncSourceButtons(s.url);
       playSource(s);
     };
     srcListEl.appendChild(btn);
   }
+
+  switchSourceBySmooth = (checked: boolean) => {
+    const next = pickPreferredSource(sources, checked);
+    if (next && next.url !== current.url) {
+      syncSourceButtons(next.url);
+      playSource(next);
+    }
+  };
 
   await playSource(current);
 }

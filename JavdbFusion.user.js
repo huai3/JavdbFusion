@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbFusion (Cinema × Linear Hybrid · 115 · Emby/Jellyfin · Trailer · LTX)
 // @namespace    com.local.javdbemby
-// @version      8.0.0
+// @version      8.0.1
 // @description  重构版 JavdbFusion v8.0：极简 Cinema × Linear Hybrid 深浅双模界面、115 + Go 伴侣 v2.0 极速索引与多端播放、Emby/Jellyfin 媒体库联动、多源预告片 (hls.js + 秒拖缓存 + IINA 置顶)、LTX 双源雷达、短评真时间排序与 ltxlib.dpdns.org 零污染独立适配。
 // @author       huai3
 // @homepageURL  https://github.com/huai3/JavdbFusion
@@ -64,7 +64,7 @@
   var tokens_default = '/* Cinema × Linear Hybrid Design Tokens — zero backdrop-filter, zero 3D tilt */\n:root,\nhtml.jf-dark {\n  --jf-bg: #0b0c0f;\n  --jf-surface: #13151b;\n  --jf-surface-2: #191c24;\n  --jf-surface-hover: #212530;\n  --jf-border: rgba(255, 255, 255, 0.085);\n  --jf-border-strong: rgba(255, 255, 255, 0.17);\n  --jf-fg: #f3f2ee;\n  --jf-fg-2: #9ba1ae;\n  --jf-fg-3: #6c7280;\n  --jf-accent: #f3f2ee;\n  --jf-accent-fg: #0b0c0f;\n  --jf-emby: #34d399;\n  --jf-emby-bg: rgba(52, 211, 153, 0.11);\n  --jf-emby-bd: rgba(52, 211, 153, 0.28);\n  --jf-jf: #a78bfa;\n  --jf-jf-bg: rgba(167, 139, 250, 0.13);\n  --jf-jf-bd: rgba(167, 139, 250, 0.30);\n  --jf-115: #38bdf8;\n  --jf-115-bg: rgba(56, 189, 248, 0.12);\n  --jf-115-bd: rgba(56, 189, 248, 0.30);\n  --jf-ltx: #fb7185;\n  --jf-ltx-bg: rgba(244, 63, 94, 0.13);\n  --jf-ltx-bd: rgba(244, 63, 94, 0.34);\n  --jf-gold: #e8be6a;\n  --jf-gold-bg: rgba(217, 164, 65, 0.12);\n  --jf-gold-bd: rgba(217, 164, 65, 0.34);\n  --jf-warn: #fbbf24;\n  --jf-err: #f87171;\n  --jf-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);\n  --jf-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;\n  --jf-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;\n}\n\nhtml.jf-light {\n  --jf-bg: #f7f6f2;\n  --jf-surface: #ffffff;\n  --jf-surface-2: #efede7;\n  --jf-surface-hover: #e6e3da;\n  --jf-border: rgba(24, 24, 22, 0.09);\n  --jf-border-strong: rgba(24, 24, 22, 0.18);\n  --jf-fg: #181816;\n  --jf-fg-2: #575650;\n  --jf-fg-3: #838179;\n  --jf-accent: #181816;\n  --jf-accent-fg: #f7f6f2;\n  --jf-emby: #15803d;\n  --jf-emby-bg: rgba(21, 128, 61, 0.08);\n  --jf-emby-bd: rgba(21, 128, 61, 0.25);\n  --jf-jf: #6d28d9;\n  --jf-jf-bg: rgba(109, 40, 217, 0.08);\n  --jf-jf-bd: rgba(109, 40, 217, 0.24);\n  --jf-115: #0369a1;\n  --jf-115-bg: rgba(2, 132, 199, 0.09);\n  --jf-115-bd: rgba(2, 132, 199, 0.26);\n  --jf-ltx: #be123c;\n  --jf-ltx-bg: rgba(225, 29, 72, 0.08);\n  --jf-ltx-bd: rgba(225, 29, 72, 0.25);\n  --jf-gold: #9a6708;\n  --jf-gold-bg: rgba(180, 125, 22, 0.09);\n  --jf-gold-bd: rgba(180, 125, 22, 0.28);\n  --jf-warn: #b45309;\n  --jf-err: #b91c1c;\n  --jf-shadow: 0 12px 28px rgba(24, 24, 22, 0.14);\n}\n\n.jf-ico {\n  display: block;\n  flex: 0 0 auto;\n}\n\n.jf-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 999px;\n  background: currentColor;\n  display: inline-block;\n  flex: 0 0 auto;\n}\n\n.jf-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  height: 26px;\n  padding: 0 9px;\n  border-radius: 6px;\n  font-size: 12px;\n  font-weight: 560;\n  line-height: 1;\n  font-family: var(--jf-font);\n  border: 1px solid var(--jf-border);\n  background: var(--jf-surface-2);\n  color: var(--jf-fg);\n  text-decoration: none;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;\n}\n\n.jf-pill:hover {\n  background: var(--jf-surface-hover);\n  border-color: var(--jf-border-strong);\n  color: var(--jf-fg);\n}\n\n.jf-pill:disabled {\n  opacity: 0.52;\n  cursor: not-allowed;\n}\n\n.jf-pill.is-primary {\n  background: var(--jf-accent);\n  color: var(--jf-accent-fg);\n  border-color: transparent;\n}\n\n.jf-pill.is-primary:hover {\n  opacity: 0.9;\n  color: var(--jf-accent-fg);\n}\n\n.jf-pill.is-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--jf-fg-2);\n}\n\n.jf-pill.is-ghost:hover {\n  background: var(--jf-surface-2);\n  border-color: var(--jf-border);\n  color: var(--jf-fg);\n}\n\n.jf-pill.is-outline {\n  background: transparent;\n  border-color: var(--jf-border);\n  color: var(--jf-fg-2);\n}\n\n.jf-pill.is-emby {\n  background: var(--jf-emby-bg);\n  border-color: var(--jf-emby-bd);\n  color: var(--jf-emby);\n}\n\n.jf-pill.is-jellyfin {\n  background: var(--jf-jf-bg);\n  border-color: var(--jf-jf-bd);\n  color: var(--jf-jf);\n}\n\n.jf-pill.is-115 {\n  background: var(--jf-115-bg);\n  border-color: var(--jf-115-bd);\n  color: var(--jf-115);\n}\n\n.jf-pill.is-115:hover {\n  background: #0284c7;\n  border-color: #0284c7;\n  color: #fff;\n}\n\n.jf-pill.is-ltx {\n  background: var(--jf-ltx-bg);\n  border-color: var(--jf-ltx-bd);\n  color: var(--jf-ltx);\n}\n\n.jf-pill.is-gold {\n  background: var(--jf-gold-bg);\n  border-color: var(--jf-gold-bd);\n  color: var(--jf-gold);\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .jf-pill,\n  .jf-toast,\n  .movie-list .item .box {\n    transition: none;\n  }\n}\n';
 
   // src/styles/javdb.css
-  var javdb_default = "/* Cinema × Linear Hybrid — JAVDB Theme Stylesheet */\nhtml,\nbody {\n  background: var(--jf-bg);\n  color: var(--jf-fg);\n  font-family: var(--jf-font);\n  margin: 0;\n}\n\nbody.jf-active {\n  padding-top: 52px;\n}\n\nbody.jf-active .navbar.is-fixed-top,\nbody.jf-active > nav.navbar,\nbody.jf-active .header,\nbody.jf-active .top-bar {\n  display: none;\n}\n\nbody.jf-active .section,\nbody.jf-active .container,\nbody.jf-active .hero,\nbody.jf-active .box,\nbody.jf-active .panel,\nbody.jf-active .message,\nbody.jf-active .message-body,\nbody.jf-active .tabs a {\n  background-color: transparent;\n  color: var(--jf-fg);\n}\n\nbody.jf-active .section {\n  padding-top: 20px;\n}\n\n/* ==================== Topbar ==================== */\n#jf-topbar {\n  position: fixed;\n  top: 0;\n  left: 0;\n  right: 0;\n  height: 52px;\n  z-index: 900;\n  background: var(--jf-bg);\n  border-bottom: 1px solid var(--jf-border);\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 0 18px;\n}\n\n.jf-brand {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--jf-fg);\n  font-weight: 700;\n  font-size: 14px;\n  letter-spacing: -0.02em;\n  text-decoration: none;\n  white-space: nowrap;\n  margin-right: 6px;\n}\n\n.jf-brand:hover {\n  color: var(--jf-fg);\n}\n\n.jf-brand-ver {\n  font-family: var(--jf-mono);\n  font-size: 11px;\n  font-weight: 600;\n  color: var(--jf-fg-3);\n  border: 1px solid var(--jf-border);\n  background: var(--jf-surface-2);\n  border-radius: 4px;\n  padding: 1px 5px;\n}\n\n.jf-top-nav {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.jf-more-wrap {\n  position: relative;\n}\n\n.jf-dropdown {\n  position: absolute;\n  top: calc(100% + 6px);\n  left: 0;\n  min-width: 152px;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border-strong);\n  border-radius: 8px;\n  padding: 4px;\n  box-shadow: var(--jf-shadow);\n  display: none;\n  flex-direction: column;\n  z-index: 950;\n}\n\n.jf-dropdown.is-open {\n  display: flex;\n}\n\n.jf-dropdown.is-right {\n  left: auto;\n  right: 0;\n}\n\n.jf-dropdown a,\n.jf-dropdown button {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 7px 10px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--jf-fg);\n  font-size: 12.5px;\n  text-align: left;\n  text-decoration: none;\n  cursor: pointer;\n}\n\n.jf-dropdown a:hover,\n.jf-dropdown button:hover {\n  background: var(--jf-surface-2);\n}\n\n.jf-top-right {\n  margin-left: auto;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.jf-search-form {\n  display: flex;\n  align-items: center;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 6px;\n  height: 30px;\n  padding: 0 8px;\n  gap: 6px;\n  width: 210px;\n}\n\n.jf-search-form:focus-within {\n  border-color: var(--jf-border-strong);\n}\n\n.jf-search-form input {\n  flex: 1;\n  min-width: 0;\n  background: transparent;\n  border: 0;\n  outline: none;\n  color: var(--jf-fg);\n  font-size: 12.5px;\n  font-family: var(--jf-font);\n}\n\n.jf-search-form input::placeholder {\n  color: var(--jf-fg-3);\n}\n\n.jf-kbd {\n  font-family: var(--jf-mono);\n  font-size: 10.5px;\n  color: var(--jf-fg-3);\n  border: 1px solid var(--jf-border);\n  border-radius: 4px;\n  padding: 0 4px;\n  line-height: 16px;\n}\n\n/* ==================== Movie Grid Cards ==================== */\nbody.jf-active .movie-list {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));\n  gap: 14px;\n  margin: 12px 0 24px;\n}\n\nbody.jf-active .movie-list .item {\n  width: auto;\n  padding: 0;\n  margin: 0;\n}\n\nbody.jf-active .movie-list .item a.box,\nbody.jf-active .movie-list .item .box {\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  padding: 0;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 10px;\n  overflow: hidden;\n  box-shadow: none;\n  transition: border-color 0.14s ease, transform 0.14s ease;\n}\n\nbody.jf-active .movie-list .item:hover .box {\n  border-color: var(--jf-border-strong);\n  transform: translateY(-1px);\n}\n\nbody.jf-active .movie-list .item.jf-ltx-hit .box {\n  border-color: var(--jf-ltx-bd);\n}\n\nbody.jf-active .movie-list.jf-ltx-only .item:not(.jf-ltx-hit) {\n  display: none;\n}\n\nbody.jf-active .movie-list .item .cover {\n  position: relative;\n  aspect-ratio: 16 / 10;\n  overflow: hidden;\n  background: var(--jf-surface-2);\n}\n\nbody.jf-active .movie-list .item .cover img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n\nbody.jf-active .movie-list .item .video-title {\n  padding: 10px 11px 4px;\n  color: var(--jf-fg);\n  font-size: 12.5px;\n  line-height: 1.45;\n  display: -webkit-box;\n  -webkit-line-clamp: 2;\n  -webkit-box-orient: vertical;\n  overflow: hidden;\n}\n\nbody.jf-active .movie-list .item .video-title strong {\n  font-family: var(--jf-mono);\n  font-size: 12px;\n  font-weight: 700;\n  color: var(--jf-fg);\n  margin-right: 4px;\n}\n\nbody.jf-active .movie-list .item .score,\nbody.jf-active .movie-list .item .meta {\n  padding: 0 11px 4px;\n  color: var(--jf-fg-2);\n  font-size: 11.5px;\n}\n\nbody.jf-active .movie-list .item .tags {\n  padding: 4px 11px 10px;\n  margin-top: auto;\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-items: center;\n}\n\n.jf-ltx-badge {\n  position: absolute;\n  top: 7px;\n  right: 7px;\n  z-index: 4;\n  font-family: var(--jf-mono);\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 6px;\n  border-radius: 5px;\n  background: rgba(190, 18, 60, 0.9);\n  color: #fff;\n  border: 1px solid rgba(255, 255, 255, 0.16);\n}\n\n.jf-card-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n  width: 100%;\n  padding-top: 7px;\n  margin-top: 4px;\n  border-top: 1px solid var(--jf-border);\n}\n\n/* ==================== E5 Hidden Funnel Filter ==================== */\n.jf-list-bar {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  margin: 0 0 8px;\n  position: relative;\n}\n\n.jf-funnel-btn {\n  position: relative;\n  width: 28px;\n  height: 28px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  border-radius: 6px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--jf-fg-3);\n  cursor: pointer;\n}\n\n.jf-funnel-btn:hover,\n.jf-funnel-btn.is-active {\n  background: var(--jf-surface-2);\n  border-color: var(--jf-border);\n  color: var(--jf-fg);\n}\n\n.jf-funnel-dot {\n  position: absolute;\n  top: 4px;\n  right: 4px;\n  width: 6px;\n  height: 6px;\n  border-radius: 999px;\n  background: var(--jf-115);\n}\n\n.jf-filter-pop {\n  position: absolute;\n  right: 0;\n  top: calc(100% + 6px);\n  z-index: 600;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border-strong);\n  border-radius: 10px;\n  padding: 12px;\n  min-width: 270px;\n  box-shadow: var(--jf-shadow);\n  display: none;\n  flex-direction: column;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.jf-filter-pop.is-open {\n  display: flex;\n}\n\n.jf-filter-row {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n\n.jf-filter-label {\n  font-size: 11.5px;\n  color: var(--jf-fg-3);\n  margin-bottom: 4px;\n}\n\n/* ==================== Detail Hero & Tabs ==================== */\n#jf-detail-hero {\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 12px;\n  padding: 18px;\n  margin-bottom: 16px;\n  display: grid;\n  grid-template-columns: minmax(260px, 42%) 1fr;\n  gap: 20px;\n  align-items: start;\n}\n\n@media (max-width: 820px) {\n  #jf-detail-hero {\n    grid-template-columns: 1fr;\n  }\n}\n\n.jf-hero-cover {\n  border-radius: 8px;\n  overflow: hidden;\n  border: 1px solid var(--jf-border);\n  background: var(--jf-surface-2);\n  aspect-ratio: 16 / 10;\n}\n\n.jf-hero-cover img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n\n.jf-hero-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.jf-hero-code {\n  font-family: var(--jf-mono);\n  font-size: 20px;\n  font-weight: 700;\n  color: var(--jf-fg);\n  letter-spacing: -0.02em;\n}\n\n.jf-hero-title {\n  font-size: 15px;\n  font-weight: 560;\n  line-height: 1.5;\n  color: var(--jf-fg);\n  margin: 0 0 4px;\n}\n\n.jf-hero-trans {\n  font-size: 12.5px;\n  color: var(--jf-fg-3);\n  margin: 0 0 12px;\n}\n\n.jf-hero-meta {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 6px 14px;\n  font-size: 12.5px;\n  color: var(--jf-fg-2);\n  margin-bottom: 12px;\n}\n\n.jf-hero-meta strong {\n  color: var(--jf-fg-3);\n  font-weight: 500;\n  margin-right: 4px;\n}\n\n.jf-hero-acts {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding-top: 12px;\n  border-top: 1px solid var(--jf-border);\n}\n\n.jf-detail-tabs {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  border-bottom: 1px solid var(--jf-border);\n  margin-bottom: 14px;\n  overflow-x: auto;\n}\n\n.jf-dtab {\n  border: 0;\n  border-bottom: 2px solid transparent;\n  background: transparent;\n  color: var(--jf-fg-2);\n  font-size: 13px;\n  font-weight: 600;\n  padding: 9px 12px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n.jf-dtab:hover {\n  color: var(--jf-fg);\n}\n\n.jf-dtab.is-active {\n  color: var(--jf-fg);\n  border-bottom-color: var(--jf-accent);\n}\n\n.jf-section-card {\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 10px;\n  padding: 14px;\n  margin-bottom: 12px;\n}\n\n/* ==================== LTX Dual-Source Hub ==================== */\n.jf-ltx-hub-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.jf-ltx-hub-list {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.jf-ltx-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 8px 10px;\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n  border-radius: 7px;\n  font-size: 12px;\n}\n\n.jf-ltx-row-name {\n  font-family: var(--jf-mono);\n  font-weight: 600;\n  color: var(--jf-fg);\n  word-break: break-all;\n}\n\n.jf-ltx-row-meta {\n  color: var(--jf-fg-3);\n  font-size: 11.5px;\n  margin-left: 6px;\n}\n\n.jf-ltx-warn {\n  margin-top: 8px;\n  padding: 7px 10px;\n  border-radius: 6px;\n  background: rgba(217, 119, 6, 0.12);\n  border: 1px solid rgba(217, 119, 6, 0.3);\n  color: var(--jf-warn);\n  font-size: 12px;\n}\n\n.jf-ltx-warn[hidden] {\n  display: none;\n}\n\n/* ==================== Native Magnet & Reviews Contrast ==================== */\nbody.jf-active #magnets-content .item {\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 8px;\n  padding: 10px 12px;\n  margin-bottom: 8px;\n  color: var(--jf-fg);\n}\n\nbody.jf-active #magnets-content .item.jf-is-ltx {\n  border-color: var(--jf-ltx-bd);\n}\n\nbody.jf-active #magnets-content .name,\nbody.jf-active #magnets-content .meta,\nbody.jf-active .review-item,\nbody.jf-active .review-item p,\nbody.jf-active .review-title {\n  color: var(--jf-fg);\n}\n\nbody.jf-active .movie-meta-info,\nbody.jf-active .panel-block {\n  color: var(--jf-fg);\n  border-color: var(--jf-border);\n}\n\nbody.jf-active .jf-hidden-pane {\n  display: none;\n}\n\n/* Compact subtitle strip */\n.jf-sub-bar {\n  padding: 10px 14px;\n}\n\n.jf-sub-toggle {\n  width: 100%;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  background: transparent;\n  border: 0;\n  color: var(--jf-fg-2);\n  font-size: 12.5px;\n  font-weight: 560;\n  cursor: pointer;\n  padding: 0;\n}\n\n.jf-sub-body {\n  margin-top: 10px;\n  padding-top: 10px;\n  border-top: 1px solid var(--jf-border);\n  display: flex;\n  flex-wrap: wrap;\n  gap: 8px;\n  align-items: center;\n}\n\n.jf-sub-body[hidden] {\n  display: none;\n}\n\n.jf-mag-tools {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  margin-left: 8px;\n  vertical-align: middle;\n}\n\n.jf-review-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.jf-review-card {\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n  border-radius: 8px;\n  padding: 11px 13px;\n  margin-bottom: 8px;\n  font-size: 13px;\n  color: var(--jf-fg);\n}\n\n.jf-review-meta {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 10px;\n  font-size: 11.5px;\n  color: var(--jf-fg-3);\n  margin-bottom: 6px;\n}\n\n.jf-review-body {\n  white-space: pre-wrap;\n  word-break: break-word;\n  line-height: 1.55;\n  color: var(--jf-fg);\n}\n\n.jf-review-acts {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.jf-scroll-status {\n  text-align: center;\n  font-size: 12px;\n  color: var(--jf-fg-3);\n  padding: 16px 0 28px;\n}\n\n@media (max-width: 720px) {\n  .jf-search-form {\n    width: 130px;\n  }\n  .jf-brand-ver {\n    display: none;\n  }\n}\n";
+  var javdb_default = '/* Cinema × Linear Hybrid — JAVDB Theme Stylesheet */\nhtml,\nbody {\n  background: var(--jf-bg);\n  color: var(--jf-fg);\n  font-family: var(--jf-font);\n  margin: 0;\n}\n\nbody.jf-active {\n  padding-top: 52px;\n}\n\nbody.jf-active .navbar.is-fixed-top,\nbody.jf-active > nav.navbar,\nbody.jf-active .header,\nbody.jf-active .top-bar {\n  display: none;\n}\n\nbody.jf-active .section,\nbody.jf-active .container,\nbody.jf-active .hero,\nbody.jf-active .box,\nbody.jf-active .panel,\nbody.jf-active .message,\nbody.jf-active .message-body,\nbody.jf-active .tabs a {\n  background-color: transparent;\n  color: var(--jf-fg);\n}\n\nbody.jf-active .section {\n  padding-top: 20px;\n}\n\n/* ==================== Topbar ==================== */\n#jf-topbar {\n  position: fixed;\n  top: 0;\n  left: 0;\n  right: 0;\n  height: 52px;\n  z-index: 900;\n  background: var(--jf-bg);\n  border-bottom: 1px solid var(--jf-border);\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 0 18px;\n}\n\n.jf-brand {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--jf-fg);\n  font-weight: 700;\n  font-size: 14px;\n  letter-spacing: -0.02em;\n  text-decoration: none;\n  white-space: nowrap;\n  margin-right: 6px;\n}\n\n.jf-brand:hover {\n  color: var(--jf-fg);\n}\n\n.jf-brand-ver {\n  font-family: var(--jf-mono);\n  font-size: 11px;\n  font-weight: 600;\n  color: var(--jf-fg-3);\n  border: 1px solid var(--jf-border);\n  background: var(--jf-surface-2);\n  border-radius: 4px;\n  padding: 1px 5px;\n}\n\n.jf-top-nav {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.jf-more-wrap {\n  position: relative;\n}\n\n.jf-dropdown {\n  position: absolute;\n  top: calc(100% + 6px);\n  left: 0;\n  min-width: 152px;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border-strong);\n  border-radius: 8px;\n  padding: 4px;\n  box-shadow: var(--jf-shadow);\n  display: none;\n  flex-direction: column;\n  z-index: 950;\n}\n\n.jf-dropdown.is-open {\n  display: flex;\n}\n\n.jf-dropdown.is-right {\n  left: auto;\n  right: 0;\n}\n\n.jf-dropdown a,\n.jf-dropdown button {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 7px 10px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--jf-fg);\n  font-size: 12.5px;\n  text-align: left;\n  text-decoration: none;\n  cursor: pointer;\n}\n\n.jf-dropdown a:hover,\n.jf-dropdown button:hover {\n  background: var(--jf-surface-2);\n}\n\n.jf-top-right {\n  margin-left: auto;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.jf-search-form {\n  display: flex;\n  align-items: center;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 6px;\n  height: 30px;\n  padding: 0 8px;\n  gap: 6px;\n  width: 210px;\n}\n\n.jf-search-form:focus-within {\n  border-color: var(--jf-border-strong);\n}\n\n.jf-search-form input {\n  flex: 1;\n  min-width: 0;\n  background: transparent;\n  border: 0;\n  outline: none;\n  color: var(--jf-fg);\n  font-size: 12.5px;\n  font-family: var(--jf-font);\n}\n\n.jf-search-form input::placeholder {\n  color: var(--jf-fg-3);\n}\n\n.jf-kbd {\n  font-family: var(--jf-mono);\n  font-size: 10.5px;\n  color: var(--jf-fg-3);\n  border: 1px solid var(--jf-border);\n  border-radius: 4px;\n  padding: 0 4px;\n  line-height: 16px;\n}\n\n/* ==================== Movie Grid Cards ==================== */\nbody.jf-active .movie-list {\n  display: grid !important;\n  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)) !important;\n  gap: 14px !important;\n  margin: 12px 0 24px !important;\n}\n\n/* 大封面 (.movie-list.h): 完整横向大卡（1440px 下约 4 列） */\nbody.jf-active .movie-list.h {\n  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)) !important;\n  gap: 16px !important;\n}\n\n/* 小封面 (.movie-list.v): 紧凑竖版海报墙（1440px 下约 7 列） */\nbody.jf-active .movie-list.v {\n  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)) !important;\n  gap: 10px !important;\n}\n\nbody.jf-active .movie-list .item {\n  width: auto !important;\n  padding: 0 !important;\n  margin: 0 !important;\n}\n\nbody.jf-active .movie-list .item a.box,\nbody.jf-active .movie-list .item .box {\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  padding: 0;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 10px;\n  overflow: hidden;\n  box-shadow: none;\n  transition: border-color 0.14s ease, transform 0.14s ease;\n}\n\nbody.jf-active .movie-list .item:hover .box {\n  border-color: var(--jf-border-strong);\n  transform: translateY(-1px);\n}\n\nbody.jf-active .movie-list .item.jf-ltx-hit .box {\n  border-color: var(--jf-ltx-bd);\n}\n\nbody.jf-active .movie-list.jf-ltx-only .item:not(.jf-ltx-hit) {\n  display: none;\n}\n\nbody.jf-active .movie-list .item .cover {\n  position: relative !important;\n  padding: 0 !important;\n  margin: 0 !important;\n  height: auto !important;\n  aspect-ratio: 3 / 2 !important;\n  overflow: hidden !important;\n  background: var(--jf-surface-2) !important;\n}\n\nbody.jf-active .movie-list.h .item .cover {\n  aspect-ratio: 3 / 2 !important;\n}\n\nbody.jf-active .movie-list.v .item .cover {\n  aspect-ratio: 5 / 7 !important;\n}\n\nbody.jf-active .movie-list .item .cover img {\n  position: static !important;\n  width: 100% !important;\n  height: 100% !important;\n  max-width: none !important;\n  object-fit: cover !important;\n  object-position: center !important;\n  display: block !important;\n}\n\nbody.jf-active .movie-list.v .item .cover img {\n  object-position: right center !important;\n}\n\nbody.jf-active .movie-list .item .video-title {\n  padding: 10px 11px 4px;\n  color: var(--jf-fg);\n  font-size: 12.5px;\n  line-height: 1.45;\n  display: -webkit-box;\n  -webkit-line-clamp: 2;\n  -webkit-box-orient: vertical;\n  overflow: hidden;\n}\n\nbody.jf-active .movie-list.v .item .video-title {\n  padding: 8px 9px 3px;\n  font-size: 12px;\n}\n\nbody.jf-active .movie-list .item .video-title strong {\n  font-family: var(--jf-mono);\n  font-size: 12px;\n  font-weight: 700;\n  color: var(--jf-fg);\n  margin-right: 4px;\n}\n\nbody.jf-active .movie-list .item .score,\nbody.jf-active .movie-list .item .meta {\n  padding: 0 11px 4px;\n  color: var(--jf-fg-2);\n  font-size: 11.5px;\n}\n\nbody.jf-active .movie-list.v .item .score,\nbody.jf-active .movie-list.v .item .meta {\n  padding: 0 9px 3px;\n  font-size: 11px;\n}\n\nbody.jf-active .movie-list .item .tags {\n  padding: 4px 11px 10px;\n  margin-top: auto;\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-items: center;\n}\n\nbody.jf-active .movie-list.v .item .tags {\n  padding: 3px 9px 8px;\n}\n\nbody.jf-active .movie-list.v .jf-card-actions .jf-pill {\n  height: 24px;\n  padding: 0 7px;\n  font-size: 11px;\n}\n\n.jf-ltx-badge {\n  position: absolute;\n  top: 7px;\n  right: 7px;\n  z-index: 4;\n  font-family: var(--jf-mono);\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 6px;\n  border-radius: 5px;\n  background: rgba(190, 18, 60, 0.9);\n  color: #fff;\n  border: 1px solid rgba(255, 255, 255, 0.16);\n}\n\n.jf-card-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n  width: 100%;\n  padding-top: 7px;\n  margin-top: 4px;\n  border-top: 1px solid var(--jf-border);\n}\n\n/* ==================== E5 Hidden Funnel Filter ==================== */\n.jf-list-bar {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  margin: 0 0 8px;\n  position: relative;\n}\n\n.jf-funnel-btn {\n  position: relative;\n  width: 28px;\n  height: 28px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  border-radius: 6px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--jf-fg-3);\n  cursor: pointer;\n}\n\n.jf-funnel-btn:hover,\n.jf-funnel-btn.is-active {\n  background: var(--jf-surface-2);\n  border-color: var(--jf-border);\n  color: var(--jf-fg);\n}\n\n.jf-funnel-dot {\n  position: absolute;\n  top: 4px;\n  right: 4px;\n  width: 6px;\n  height: 6px;\n  border-radius: 999px;\n  background: var(--jf-115);\n}\n\n.jf-filter-pop {\n  position: absolute;\n  right: 0;\n  top: calc(100% + 6px);\n  z-index: 600;\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border-strong);\n  border-radius: 10px;\n  padding: 12px;\n  min-width: 270px;\n  box-shadow: var(--jf-shadow);\n  display: none;\n  flex-direction: column;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.jf-filter-pop.is-open {\n  display: flex;\n}\n\n.jf-filter-row {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n\n.jf-filter-label {\n  font-size: 11.5px;\n  color: var(--jf-fg-3);\n  margin-bottom: 4px;\n}\n\n/* ==================== Detail Hero & Tabs ==================== */\n#jf-detail-hero {\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 12px;\n  padding: 18px;\n  margin-bottom: 16px;\n  display: grid;\n  grid-template-columns: minmax(260px, 42%) 1fr;\n  gap: 20px;\n  align-items: start;\n}\n\n@media (max-width: 820px) {\n  #jf-detail-hero {\n    grid-template-columns: 1fr;\n  }\n}\n\n.jf-hero-cover {\n  border-radius: 8px;\n  overflow: hidden;\n  border: 1px solid var(--jf-border);\n  background: var(--jf-surface-2);\n  aspect-ratio: 3 / 2;\n}\n\n.jf-hero-cover img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n\n.jf-hero-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.jf-hero-code {\n  font-family: var(--jf-mono);\n  font-size: 20px;\n  font-weight: 700;\n  color: var(--jf-fg);\n  letter-spacing: -0.02em;\n}\n\n.jf-hero-title {\n  font-size: 15px;\n  font-weight: 560;\n  line-height: 1.5;\n  color: var(--jf-fg);\n  margin: 0 0 4px;\n}\n\n.jf-hero-trans {\n  font-size: 12.5px;\n  color: var(--jf-fg-3);\n  margin: 0 0 12px;\n}\n\n.jf-hero-meta {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 7px 14px;\n  font-size: 12.5px;\n  color: var(--jf-fg-2);\n  margin-bottom: 10px;\n}\n\n.jf-hero-meta-full {\n  grid-column: 1 / -1;\n}\n\n.jf-hero-meta strong {\n  color: var(--jf-fg-3);\n  font-weight: 500;\n  margin-right: 4px;\n}\n\n.jf-meta-links {\n  display: inline-flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  vertical-align: middle;\n}\n\n.jf-meta-link {\n  display: inline-flex;\n  align-items: center;\n  padding: 1px 7px;\n  border-radius: 5px;\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n  color: var(--jf-fg);\n  font-size: 11.5px;\n  line-height: 1.5;\n  text-decoration: none;\n  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;\n}\n\n.jf-meta-link:hover {\n  background: var(--jf-surface-hover);\n  border-color: var(--jf-border-strong);\n  color: var(--jf-fg);\n}\n\n.jf-meta-link.is-male {\n  color: var(--jf-fg-3);\n}\n\n.jf-meta-link.is-tag {\n  background: transparent;\n  color: var(--jf-fg-2);\n  font-size: 11px;\n}\n\n.jf-hero-tags {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  margin-bottom: 12px;\n}\n\n.jf-hero-acts {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding-top: 12px;\n  border-top: 1px solid var(--jf-border);\n}\n\n.jf-acts-spacer {\n  flex: 1 1 auto;\n}\n\n.jf-detail-tabs {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  border-bottom: 1px solid var(--jf-border);\n  margin-bottom: 14px;\n  overflow-x: auto;\n}\n\n.jf-dtab {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  border: 0;\n  border-bottom: 2px solid transparent;\n  background: transparent;\n  color: var(--jf-fg-2);\n  font-size: 13px;\n  font-weight: 600;\n  padding: 9px 12px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n.jf-dtab:hover {\n  color: var(--jf-fg);\n}\n\n.jf-dtab.is-active {\n  color: var(--jf-fg);\n  border-bottom-color: var(--jf-accent);\n}\n\n.jf-dtab-cnt {\n  font-family: var(--jf-mono);\n  font-size: 11px;\n  font-weight: 500;\n  color: var(--jf-fg-3);\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n  border-radius: 999px;\n  padding: 0 6px;\n  line-height: 17px;\n}\n\n.jf-dtab.is-active .jf-dtab-cnt {\n  color: var(--jf-fg);\n  border-color: var(--jf-border-strong);\n}\n\n.jf-section-card {\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 10px;\n  padding: 14px;\n  margin-bottom: 12px;\n}\n\n/* ==================== LTX Dual-Source Hub ==================== */\n.jf-ltx-hub-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.jf-ltx-hub-list {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.jf-ltx-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 8px 10px;\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n  border-radius: 7px;\n  font-size: 12px;\n}\n\n.jf-ltx-row-name {\n  font-family: var(--jf-mono);\n  font-weight: 600;\n  color: var(--jf-fg);\n  word-break: break-all;\n}\n\n.jf-ltx-row-meta {\n  color: var(--jf-fg-3);\n  font-size: 11.5px;\n  margin-left: 6px;\n}\n\n.jf-ltx-warn {\n  margin-top: 8px;\n  padding: 7px 10px;\n  border-radius: 6px;\n  background: rgba(217, 119, 6, 0.12);\n  border: 1px solid rgba(217, 119, 6, 0.3);\n  color: var(--jf-warn);\n  font-size: 12px;\n}\n\n.jf-ltx-warn[hidden] {\n  display: none;\n}\n\n/* ==================== Native Detail Hiding & Managed Panes ==================== */\nbody.jf-active .jf-hide-native {\n  display: none !important;\n}\n\nbody.jf-active .jf-hide-soft {\n  position: absolute !important;\n  left: 0 !important;\n  top: 0 !important;\n  width: 0 !important;\n  height: 0 !important;\n  overflow: visible !important;\n  opacity: 0 !important;\n  pointer-events: none !important;\n  z-index: 2147483000 !important;\n}\n\nbody.jf-active .jf-hide-soft .dropdown-menu,\nbody.jf-active .jf-hide-soft .modal,\nbody.jf-active .jf-hide-soft .modal-background,\nbody.jf-active .jf-hide-soft .modal-card {\n  pointer-events: auto !important;\n}\n\nbody.jf-active .jf-hide-soft:has(.is-active) {\n  opacity: 1 !important;\n  pointer-events: auto !important;\n}\n\nbody.jf-active #jf-detail-shell .columns[data-controller="movie-tab"] {\n  margin: 0 !important;\n  padding: 0 !important;\n}\n\nbody.jf-active #jf-detail-shell .columns[data-controller="movie-tab"] > .column {\n  padding: 0 !important;\n}\n\nbody.jf-active #jf-detail-shell .columns[data-controller="movie-tab"] .tabs {\n  display: none !important;\n}\n\n/* ==================== Preview Tab Grid (removes native white border) ==================== */\n.jf-preview-card .tile-images.preview-images {\n  display: grid !important;\n  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));\n  gap: 10px;\n  margin: 0 !important;\n  padding: 0 !important;\n}\n\n.jf-preview-card .tile-images.preview-images .tile-item,\n.jf-preview-card .tile-images.preview-images .preview-video-container {\n  display: block !important;\n  position: relative !important;\n  aspect-ratio: 16 / 10;\n  width: 100% !important;\n  height: auto !important;\n  padding: 0 !important;\n  margin: 0 !important;\n  background: var(--jf-surface-2) !important;\n  border: 1px solid var(--jf-border) !important;\n  border-radius: 8px !important;\n  overflow: hidden !important;\n  box-shadow: none !important;\n  cursor: zoom-in;\n}\n\n.jf-preview-card .tile-images.preview-images .preview-video-container {\n  cursor: pointer;\n}\n\n.jf-preview-card .tile-images.preview-images .tile-item img,\n.jf-preview-card .tile-images.preview-images .preview-video-container img,\n.jf-preview-card .tile-images.preview-images .preview-video-container .video-cover {\n  width: 100% !important;\n  height: 100% !important;\n  max-width: none !important;\n  object-fit: cover !important;\n  display: block !important;\n  transition: transform 0.18s ease;\n}\n\n.jf-preview-card .tile-images.preview-images .tile-item:hover img,\n.jf-preview-card .tile-images.preview-images .preview-video-container:hover img {\n  transform: scale(1.03);\n}\n\n.jf-preview-card .tile-images.preview-images .preview-video-container > span:not(.jf-pv-badge),\n.jf-preview-card .tile-images.preview-images .preview-video-container .play-button {\n  display: none !important;\n}\n\n.jf-pv-badge {\n  position: absolute;\n  left: 50%;\n  top: 50%;\n  transform: translate(-50%, -50%);\n  padding: 6px 13px;\n  border-radius: 999px;\n  background: rgba(11, 12, 15, 0.86);\n  border: 1px solid rgba(255, 255, 255, 0.24);\n  color: #f3f2ee;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  pointer-events: none;\n  z-index: 3;\n}\n\n/* ==================== Native Magnet, Lists & Recommendations Contrast ==================== */\nbody.jf-active #magnets-content .item {\n  background: var(--jf-surface);\n  border: 1px solid var(--jf-border);\n  border-radius: 8px;\n  padding: 10px 12px;\n  margin-bottom: 8px;\n  color: var(--jf-fg);\n}\n\nbody.jf-active #magnets-content .item.jf-is-ltx {\n  border-color: var(--jf-ltx-bd);\n}\n\nbody.jf-active #magnets-content .name,\nbody.jf-active #magnets-content .meta,\nbody.jf-active .review-item,\nbody.jf-active .review-item p,\nbody.jf-active .review-title {\n  color: var(--jf-fg);\n}\n\nbody.jf-active #jf-pane-list [data-movie-tab-target="lists"],\nbody.jf-active #jf-pane-list .list-item,\nbody.jf-active #jf-pane-list .movie-list-item,\nbody.jf-active #jf-pane-list .box {\n  background: var(--jf-surface);\n  border-color: var(--jf-border);\n  color: var(--jf-fg);\n}\n\nbody.jf-active #jf-pane-list .list-item,\nbody.jf-active #jf-pane-list .movie-list-item,\nbody.jf-active #jf-pane-list .box {\n  border: 1px solid var(--jf-border);\n  border-radius: 8px;\n  padding: 10px 12px;\n  margin-bottom: 8px;\n}\n\nbody.jf-active #jf-pane-list .media,\nbody.jf-active #jf-pane-list .title,\nbody.jf-active #jf-pane-list a {\n  color: var(--jf-fg);\n}\n\nbody.jf-active #jf-pane-list a:hover {\n  color: var(--jf-115);\n}\n\nbody.jf-active .section h3.title,\nbody.jf-active .section h4.title {\n  color: var(--jf-fg);\n}\n\nbody.jf-active .app-desktop-banner,\nbody.jf-active .app-mobile-banner,\nbody.jf-active .moj-content,\nbody.jf-active .sda-content,\nbody.jf-active [class*="moj-"],\nbody.jf-active [class*="sda-"] {\n  display: none !important;\n}\n\nbody.jf-active .movie-meta-info,\nbody.jf-active .panel-block {\n  color: var(--jf-fg);\n  border-color: var(--jf-border);\n}\n\nbody.jf-active .jf-hidden-pane {\n  display: none;\n}\n\n/* Compact subtitle strip */\n.jf-sub-bar {\n  padding: 10px 14px;\n}\n\n.jf-sub-toggle {\n  width: 100%;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  background: transparent;\n  border: 0;\n  color: var(--jf-fg-2);\n  font-size: 12.5px;\n  font-weight: 560;\n  cursor: pointer;\n  padding: 0;\n}\n\n.jf-sub-body {\n  margin-top: 10px;\n  padding-top: 10px;\n  border-top: 1px solid var(--jf-border);\n  display: flex;\n  flex-wrap: wrap;\n  gap: 8px;\n  align-items: center;\n}\n\n.jf-sub-body[hidden] {\n  display: none;\n}\n\n.jf-mag-tools {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  margin-left: 8px;\n  vertical-align: middle;\n}\n\n.jf-review-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.jf-review-card {\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n  border-radius: 8px;\n  padding: 11px 13px;\n  margin-bottom: 8px;\n  font-size: 13px;\n  color: var(--jf-fg);\n}\n\n.jf-review-meta {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 10px;\n  font-size: 11.5px;\n  color: var(--jf-fg-3);\n  margin-bottom: 6px;\n}\n\n.jf-review-body {\n  white-space: pre-wrap;\n  word-break: break-word;\n  line-height: 1.55;\n  color: var(--jf-fg);\n}\n\n.jf-review-acts {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.jf-scroll-status {\n  text-align: center;\n  font-size: 12px;\n  color: var(--jf-fg-3);\n  padding: 16px 0 28px;\n}\n\n@media (max-width: 720px) {\n  .jf-search-form {\n    width: 130px;\n  }\n  .jf-brand-ver {\n    display: none;\n  }\n}\n';
 
   // src/styles/overlays.css
   var overlays_default = "/* Shared Overlays: Trailer Player, 115 Cinema Player, Unified Settings Modal, Toast */\n.jf-toast {\n  position: fixed;\n  left: 50%;\n  bottom: 24px;\n  transform: translate(-50%, 10px);\n  z-index: 2147483500;\n  padding: 9px 15px;\n  border-radius: 8px;\n  background: var(--jf-surface);\n  color: var(--jf-fg);\n  border: 1px solid var(--jf-border-strong);\n  box-shadow: var(--jf-shadow);\n  font-size: 12.5px;\n  font-weight: 560;\n  font-family: var(--jf-font);\n  opacity: 0;\n  pointer-events: none;\n  transition: opacity 0.16s ease, transform 0.16s ease;\n  max-width: min(92vw, 520px);\n  text-align: center;\n}\n\n.jf-toast.is-show {\n  opacity: 1;\n  transform: translate(-50%, 0);\n}\n\n.jf-toast.is-err {\n  border-color: var(--jf-err);\n  color: var(--jf-err);\n}\n\n.jf-mask {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483100;\n  background: rgba(6, 7, 10, 0.72);\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 16px;\n}\n\n.jf-dialog {\n  width: min(760px, 100%);\n  max-height: 90vh;\n  display: flex;\n  flex-direction: column;\n  background: var(--jf-surface);\n  color: var(--jf-fg);\n  border: 1px solid var(--jf-border-strong);\n  border-radius: 12px;\n  box-shadow: var(--jf-shadow);\n  overflow: hidden;\n  font-family: var(--jf-font);\n}\n\n.jf-dialog.is-wide {\n  width: min(960px, 100%);\n}\n\n.jf-dialog-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 13px 16px;\n  border-bottom: 1px solid var(--jf-border);\n}\n\n.jf-dialog-title {\n  font-size: 14px;\n  font-weight: 650;\n  color: var(--jf-fg);\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.jf-dialog-tabs {\n  display: flex;\n  gap: 4px;\n  padding: 8px 16px 0;\n  border-bottom: 1px solid var(--jf-border);\n  overflow-x: auto;\n}\n\n.jf-dialog-body {\n  padding: 16px;\n  overflow-y: auto;\n  flex: 1;\n  display: flex;\n  flex-direction: column;\n  gap: 14px;\n}\n\n.jf-dialog-foot {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  padding: 11px 16px;\n  border-top: 1px solid var(--jf-border);\n  flex-wrap: wrap;\n}\n\n.jf-field {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n\n.jf-field label {\n  font-size: 12px;\n  font-weight: 600;\n  color: var(--jf-fg-2);\n}\n\n.jf-inp,\n.jf-sel,\n.jf-ta {\n  background: var(--jf-bg);\n  color: var(--jf-fg);\n  border: 1px solid var(--jf-border-strong);\n  border-radius: 6px;\n  padding: 7px 10px;\n  font-size: 12.5px;\n  font-family: var(--jf-font);\n  outline: none;\n}\n\n.jf-inp:focus,\n.jf-sel:focus,\n.jf-ta:focus {\n  border-color: var(--jf-115);\n}\n\n.jf-ta {\n  min-height: 70px;\n  resize: vertical;\n  font-family: var(--jf-mono);\n  font-size: 12px;\n}\n\n.jf-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.jf-row-between {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.jf-grid-2 {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 12px;\n}\n\n@media (max-width: 640px) {\n  .jf-grid-2 {\n    grid-template-columns: 1fr;\n  }\n}\n\n.jf-video-stage {\n  background: #000;\n  border-radius: 8px;\n  overflow: hidden;\n  border: 1px solid var(--jf-border);\n  aspect-ratio: 16 / 9;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  position: relative;\n}\n\n.jf-video-stage video {\n  width: 100%;\n  height: 100%;\n  display: block;\n  background: #000;\n}\n\n.jf-video-msg {\n  color: #d4d4d8;\n  font-size: 13px;\n  padding: 20px;\n  text-align: center;\n  line-height: 1.6;\n}\n\n.jf-src-list {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.jf-kv {\n  font-size: 12px;\n  color: var(--jf-fg-2);\n  padding: 8px 10px;\n  border-radius: 6px;\n  background: var(--jf-surface-2);\n  border: 1px solid var(--jf-border);\n}\n\n.jf-switch {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  font-size: 12.5px;\n  color: var(--jf-fg);\n  cursor: pointer;\n}\n\n.jf-switch input {\n  accent-color: #0284c7;\n}\n";
@@ -2713,6 +2713,96 @@
     useJavspyl: "jf_tr_javspyl",
     ltxAutoIina: "jf_ltxlib_auto_iina"
   };
+  var DMM_QUALITY_OPTIONS = [
+    { suffix: "4ks", text: "4K60", quality: 2160, rank: 120 },
+    { suffix: "4k", text: "4K", quality: 2160, rank: 110 },
+    { suffix: "hhbs", text: "1080p60", quality: 1080, rank: 100 },
+    { suffix: "hhb", text: "1080p", quality: 1080, rank: 90 },
+    { suffix: "hmb", text: "720p", quality: 720, rank: 80 },
+    { suffix: "mhb_w", text: "720p 宽", quality: 720, rank: 70 },
+    { suffix: "mhb", text: "576p", quality: 576, rank: 55 },
+    { suffix: "dmb_w", text: "480p 宽", quality: 480, rank: 45 },
+    { suffix: "dm_w", text: "480p 宽", quality: 480, rank: 42 },
+    { suffix: "dmb_s", text: "480p", quality: 480, rank: 40 },
+    { suffix: "mmb", text: "432p", quality: 432, rank: 30 },
+    { suffix: "sm_w", text: "360p 宽", quality: 360, rank: 25 },
+    { suffix: "dm_s", text: "360p", quality: 360, rank: 20 },
+    { suffix: "sm_s", text: "240p", quality: 240, rank: 10 }
+  ];
+  var DMM_SUFFIX_RE = /(4ks|4k|hhbs|hhb|hmb|mhb_w|mhb|dmb_w|dmb_s|dm_w|dm_s|mmb|sm_w|sm_s)\.(?:mp4|m3u8)(?:[?#].*)?$/i;
+  var DMM_SUFFIX_MAP = new Map(DMM_QUALITY_OPTIONS.map((o) => [o.suffix, o]));
+  function parseDmmBitrateEntry(item) {
+    const raw = String(item?.src || "").trim();
+    if (!raw) return null;
+    let url = raw.startsWith("//") ? `https:${raw}` : raw.replace(/^http:/i, "https:");
+    if (!/^https:\/\//i.test(url)) return null;
+    let text = "";
+    let quality = 0;
+    let rank = 0;
+    const sm = url.match(DMM_SUFFIX_RE);
+    if (sm) {
+      const spec = DMM_SUFFIX_MAP.get(sm[1].toLowerCase());
+      if (spec) {
+        text = spec.text;
+        quality = spec.quality;
+        rank = spec.rank;
+      }
+    }
+    if (!text) {
+      const br = parseInt(String(item.bitrate ?? "").replace(/[^\d]/g, ""), 10) || 0;
+      if (br >= 6e3) {
+        text = "4K";
+        quality = 2160;
+        rank = 110;
+      } else if (br >= 2500) {
+        text = "1080p";
+        quality = 1080;
+        rank = 90;
+      } else if (br >= 1400) {
+        text = "720p";
+        quality = 720;
+        rank = 80;
+      } else if (br >= 800) {
+        text = "480p";
+        quality = 480;
+        rank = 40;
+      } else if (br >= 400) {
+        text = "360p";
+        quality = 360;
+        rank = 20;
+      } else if (br > 0) {
+        text = "240p";
+        quality = 240;
+        rank = 10;
+      } else {
+        text = "HD";
+        quality = 720;
+        rank = 60;
+      }
+    }
+    return {
+      url,
+      label: `DMM ${text}`,
+      quality,
+      rank,
+      source: "dmm",
+      hls: isHlsUrl(url),
+      referer: "https://www.dmm.co.jp/"
+    };
+  }
+  function sortTrailerSources(list) {
+    const sorted = [...list].sort((a, b) => (b.rank ?? b.quality) - (a.rank ?? a.quality));
+    const seenUrl = /* @__PURE__ */ new Set();
+    const seenLabel = /* @__PURE__ */ new Set();
+    return sorted.filter((s) => {
+      if (!s.url || seenUrl.has(s.url)) return false;
+      const labelKey = `${s.source}|${s.label}`;
+      if (seenLabel.has(labelKey)) return false;
+      seenUrl.add(s.url);
+      seenLabel.add(labelKey);
+      return true;
+    });
+  }
   var sourceCache = /* @__PURE__ */ new Map();
   var resolveInFlight = /* @__PURE__ */ new Map();
   var CACHE_TTL3 = 10 * 6e4;
@@ -2776,6 +2866,7 @@
     const num = m[2];
     const pad5 = num.padStart(5, "0");
     const map = {
+      START: "1start",
       STARS: "1stars",
       SDDE: "1sdde",
       SDJS: "1sdjs",
@@ -2800,79 +2891,90 @@
     out.add(maker + pad5);
     out.add(`1${maker}${num.padStart(3, "0")}`);
     out.add(`1${maker}${pad5}`);
-    return Array.from(out).slice(0, 4);
+    out.add(maker + num);
+    out.add(maker + num.padStart(6, "0"));
+    return Array.from(out).slice(0, 6);
+  }
+  async function fetchDmmPlayerSources(cid) {
+    try {
+      const htmlUrl = `https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=${encodeURIComponent(cid)}/mtype=AhRVShI_/service=digital/floor=videoa/mode=/`;
+      const resp = await gmReq({
+        url: htmlUrl,
+        timeout: 8e3,
+        bucket: "dmm",
+        priority: NET_PRIORITY.HIGH,
+        headers: {
+          Referer: "https://www.dmm.co.jp/",
+          "accept-language": "ja-JP,ja;q=0.9",
+          Cookie: "age_check_done=1"
+        }
+      });
+      if (resp.status === 403 || resp.status === 429) {
+        dmmTrippedUntil = Date.now() + DMM_TRIP_MS;
+        return [];
+      }
+      const txt = resp.responseText || "";
+      if (txt.includes("このサービスはお住まいの地域からは")) {
+        dmmTrippedUntil = Date.now() + DMM_TRIP_MS;
+        return [];
+      }
+      const match = txt.match(/const\s+args\s*=\s*(\{[\s\S]*?\});/);
+      if (!match) return [];
+      const args = JSON.parse(match[1]);
+      const out = [];
+      if (Array.isArray(args.bitrates) && args.bitrates.length) {
+        for (const b of args.bitrates) {
+          const parsed = parseDmmBitrateEntry(b);
+          if (parsed) out.push(parsed);
+        }
+      } else if (args.src) {
+        const parsed = parseDmmBitrateEntry({ src: args.src });
+        if (parsed) out.push(parsed);
+      }
+      return out;
+    } catch {
+      return [];
+    }
   }
   async function resolveDmmSources(code) {
     if (Date.now() < dmmTrippedUntil) return [];
     const cids = buildDmmCandidates(code);
     const found = [];
-    const suffixes = [
-      ["_mhb_w", "1080p", 1080],
-      ["_dmb_w", "720p", 720],
-      ["_dm_w", "480p", 480],
-      ["_sm_w", "360p", 360]
-    ];
-    await Promise.all(
-      cids.map(async (cid) => {
-        try {
-          const htmlUrl = `https://www.dmm.co.jp/service/digitalapi/-/html5_player/=/cid=${encodeURIComponent(cid)}/mtype=AhRVShI_/service=digital/floor=videoa/mode=/`;
-          const resp = await gmReq({
-            url: htmlUrl,
-            timeout: 8e3,
-            bucket: "dmm",
-            priority: NET_PRIORITY.HIGH,
-            headers: { Referer: "https://www.dmm.co.jp/" }
-          });
-          if (resp.status === 403 || resp.status === 429) {
-            dmmTrippedUntil = Date.now() + DMM_TRIP_MS;
-            return;
-          }
-          const txt = resp.responseText || "";
-          const match = txt.match(/const\s+args\s*=\s*(\{[\s\S]*?\});/);
-          if (!match) return;
-          const args = JSON.parse(match[1]);
-          if (Array.isArray(args.bitrates) && args.bitrates.length) {
-            for (const b of args.bitrates) {
-              if (!b.src) continue;
-              const url = b.src.startsWith("//") ? `https:${b.src}` : b.src;
-              const br = Number(b.bitrate || 0);
-              const q = br >= 2500 ? 1080 : br >= 1200 ? 720 : br >= 600 ? 480 : 360;
-              found.push({ url, label: `DMM ${q}p`, quality: q, source: "dmm", hls: isHlsUrl(url), referer: "https://www.dmm.co.jp/" });
-            }
-          } else if (args.src) {
-            const url = args.src.startsWith("//") ? `https:${args.src}` : args.src;
-            const suf = suffixes.find(([k]) => url.includes(k));
-            found.push({
-              url,
-              label: `DMM ${suf ? suf[1] : "HD"}`,
-              quality: suf ? suf[2] : 720,
-              source: "dmm",
-              hls: isHlsUrl(url),
-              referer: "https://www.dmm.co.jp/"
-            });
-          }
-        } catch {
-        }
-      })
-    );
-    const seen = /* @__PURE__ */ new Set();
-    return found.filter((s) => {
-      if (seen.has(s.url)) return false;
-      seen.add(s.url);
-      return true;
-    }).sort((a, b) => b.quality - a.quality);
+    for (let i = 0; i < cids.length; i += 3) {
+      if (Date.now() < dmmTrippedUntil) break;
+      const batch = cids.slice(i, i + 3);
+      const batchRes = await Promise.all(batch.map((cid) => fetchDmmPlayerSources(cid)));
+      for (const arr of batchRes) found.push(...arr);
+      if (found.length) break;
+    }
+    return sortTrailerSources(found);
   }
-  async function resolveJavdbOfficialPreview() {
+  function currentDetailPageCode() {
+    const blocks = document.querySelectorAll(".movie-panel-info .panel-block, .video-meta-panel .panel-block");
+    for (const b of Array.from(blocks)) {
+      const lbl = b.querySelector("strong")?.textContent?.trim() || "";
+      if (/番號|番号|ID/i.test(lbl)) {
+        const val = b.querySelector(".value")?.textContent?.replace(/\s+/g, " ").trim() || "";
+        if (val) return normalizeCode(val);
+      }
+    }
+    const h2 = document.querySelector(".video-detail h2.title")?.textContent || "";
+    const m = h2.match(/\b([A-Z0-9]{2,10}-\d{2,6})\b/i);
+    return m ? normalizeCode(m[1]) : "";
+  }
+  async function resolveJavdbOfficialPreview(code) {
     if (isLtxLibHost()) return [];
     const slugMatch = location.pathname.match(/^\/v\/([^/?#]+)/);
     if (!slugMatch) return [];
+    const pageCode = currentDetailPageCode();
+    if (pageCode && normalizeCode(code) && pageCode !== normalizeCode(code)) return [];
     const slug = slugMatch[1];
     const out = [];
     document.querySelectorAll("#preview-video source, .preview-video-container video source").forEach((el) => {
       const src = el.getAttribute("src") || "";
       if (src) {
         const abs = src.startsWith("//") ? `https:${src}` : src;
-        out.push({ url: abs, label: "官方预览", quality: 720, source: "official", hls: isHlsUrl(abs) });
+        out.push({ url: abs, label: "官方预览", quality: 720, rank: 75, source: "official", hls: isHlsUrl(abs) });
       }
     });
     try {
@@ -2887,7 +2989,7 @@
         const j = JSON.parse(resp.responseText || "{}");
         const u = j.url || j.preview_url || "";
         if (/^https?:\/\//i.test(u)) {
-          out.push({ url: u, label: "官方动态 HLS", quality: 720, source: "official", hls: isHlsUrl(u), referer: `${location.origin}/` });
+          out.push({ url: u, label: "官方动态 HLS", quality: 720, rank: 76, source: "official", hls: isHlsUrl(u), referer: `${location.origin}/` });
         }
       }
     } catch {
@@ -2925,7 +3027,7 @@
     const p = (async () => {
       const results = [];
       const [official, dmm] = await Promise.all([
-        resolveJavdbOfficialPreview(),
+        resolveJavdbOfficialPreview(norm),
         useDmm ? resolveDmmSources(norm) : Promise.resolve([])
       ]);
       results.push(...dmm, ...official);
@@ -2933,12 +3035,7 @@
       if (!results.length && useJavspyl) {
         results.push(...await resolveJavspyl(norm));
       }
-      const seen = /* @__PURE__ */ new Set();
-      const dedup = results.filter((s) => {
-        if (!s.url || seen.has(s.url)) return false;
-        seen.add(s.url);
-        return true;
-      });
+      const dedup = sortTrailerSources(results);
       memCacheSetCapped(sourceCache, norm, { ts: Date.now(), sources: dedup }, 200);
       return dedup;
     })().finally(() => resolveInFlight.delete(norm));
@@ -2992,14 +3089,17 @@
       }
     };
   }
-  function pickPreferredSource(sources) {
-    const smooth = gmGet(TRAILER_KEYS.preferSmooth, false) === true;
+  function pickPreferredSource(sources, preferSmooth) {
+    const smooth = typeof preferSmooth === "boolean" ? preferSmooth : gmGet(TRAILER_KEYS.preferSmooth, false) === true;
+    const sorted = [...sources].sort((a, b) => (b.rank ?? b.quality) - (a.rank ?? a.quality));
     if (smooth) {
-      const le720 = sources.filter((s) => s.quality <= 720 && !s.hls);
+      const le720 = sorted.filter((s) => s.quality <= 720 && !s.hls);
       if (le720.length) return le720[0];
+      const anyLe720 = sorted.filter((s) => s.quality <= 720);
+      if (anyLe720.length) return anyLe720[0];
     }
-    const mp4 = sources.find((s) => !s.hls);
-    return mp4 || sources[0];
+    const mp4 = sorted.find((s) => !s.hls);
+    return mp4 || sorted[0];
   }
   async function openTrailerPlayer(code) {
     if (activeClose) activeClose();
@@ -3064,8 +3164,11 @@
     mask.querySelector("#jfTrOnTop")?.addEventListener("change", (e) => {
       CompanionClient.setConf(CompanionClient.KEYS.playerOnTop, e.target.checked);
     });
+    let switchSourceBySmooth = null;
     mask.querySelector("#jfTrSmooth")?.addEventListener("change", (e) => {
-      gmSet(TRAILER_KEYS.preferSmooth, e.target.checked);
+      const checked = e.target.checked;
+      gmSet(TRAILER_KEYS.preferSmooth, checked);
+      switchSourceBySmooth?.(checked);
     });
     const statEl = mask.querySelector("#jfTrStat");
     const viaEl = mask.querySelector("#jfTrVia");
@@ -3188,23 +3291,33 @@
         });
       });
     };
+    const syncSourceButtons = (activeUrl) => {
+      srcListEl.querySelectorAll(".jf-pill").forEach((p) => {
+        const isAct = p.dataset.srcUrl === activeUrl;
+        p.classList.toggle("is-primary", isAct);
+        p.classList.toggle("is-outline", !isAct);
+      });
+    };
     srcListEl.innerHTML = "";
     for (const s of sources) {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.dataset.srcUrl = s.url;
       btn.className = `jf-pill ${s.url === current.url ? "is-primary" : "is-outline"}`;
       btn.textContent = s.label;
       btn.onclick = () => {
-        srcListEl.querySelectorAll(".jf-pill").forEach((p) => {
-          p.classList.remove("is-primary");
-          p.classList.add("is-outline");
-        });
-        btn.classList.remove("is-outline");
-        btn.classList.add("is-primary");
+        syncSourceButtons(s.url);
         playSource(s);
       };
       srcListEl.appendChild(btn);
     }
+    switchSourceBySmooth = (checked) => {
+      const next = pickPreferredSource(sources, checked);
+      if (next && next.url !== current.url) {
+        syncSourceButtons(next.url);
+        playSource(next);
+      }
+    };
     await playSource(current);
   }
 
@@ -3621,10 +3734,10 @@
   }
 
   // src/javdb/detail-view.ts
-  function parseAwards() {
+  function parseAwards(root = document) {
     const out = [];
     const seen = /* @__PURE__ */ new Set();
-    const nodes = document.querySelectorAll(
+    const nodes = root.querySelectorAll(
       '.ranking-tags a, a.tags.has-addons, .panel-block a[href*="/rankings/"]'
     );
     nodes.forEach((a) => {
@@ -3645,40 +3758,147 @@
     });
     return out;
   }
-  function extractMetaField(labelRe) {
-    const blocks = document.querySelectorAll(".movie-panel-info .panel-block, .video-meta-panel .panel-block");
+  function findPanelBlock(root, labelRe) {
+    const blocks = root.querySelectorAll(".movie-panel-info .panel-block, .video-meta-panel .panel-block");
     for (const b of Array.from(blocks)) {
-      const lbl = b.querySelector("strong")?.textContent?.trim() || "";
-      if (labelRe.test(lbl)) {
-        const val = b.querySelector(".value")?.textContent?.replace(/\s+/g, " ").trim() || "";
-        if (val) return val;
-      }
+      const lbl = (b.querySelector("strong")?.textContent || "").replace(/[:：\s]/g, "");
+      if (labelRe.test(lbl)) return b;
     }
-    return "";
+    return null;
   }
-  function extractDetailCode() {
-    const codeBlock = extractMetaField(/番號|番号|ID/i);
+  function extractMetaField(root, labelRe) {
+    const b = findPanelBlock(root, labelRe);
+    if (!b) return "";
+    return b.querySelector(".value")?.textContent?.replace(/\s+/g, " ").trim() || "";
+  }
+  function extractMetaLink(root, labelRe) {
+    const b = findPanelBlock(root, labelRe);
+    if (!b) return null;
+    const a = b.querySelector(".value a[href]");
+    if (a) {
+      const text2 = a.textContent?.trim() || "";
+      const href = a.getAttribute("href") || "";
+      if (text2) return { text: text2, href };
+    }
+    const text = b.querySelector(".value")?.textContent?.replace(/\s+/g, " ").trim() || "";
+    return text ? { text, href: "" } : null;
+  }
+  function extractActors(root) {
+    const b = findPanelBlock(root, /演員|演员/);
+    if (!b) return [];
+    const out = [];
+    b.querySelectorAll('a[href^="/actors/"]').forEach((a) => {
+      const text = a.textContent?.trim() || "";
+      const href = a.getAttribute("href") || "";
+      if (!text) return;
+      const sym = a.nextElementSibling;
+      const isMale = Boolean(sym && (sym.classList.contains("male") || /♂/.test(sym.textContent || "")));
+      out.push({ text, href, isMale });
+    });
+    return out;
+  }
+  function extractCategories(root) {
+    const b = findPanelBlock(root, /類別|类别|標籤|标签/);
+    if (!b) return [];
+    const out = [];
+    const scope = b.querySelector(".value") || b;
+    scope.querySelectorAll("a[href]").forEach((a) => {
+      const text = a.textContent?.trim() || "";
+      const href = a.getAttribute("href") || "";
+      if (text) out.push({ text, href });
+    });
+    return out.slice(0, 10);
+  }
+  function extractDetailCode(root) {
+    const codeBlock = extractMetaField(root, /番號|番号|ID/i);
     const fromBlock = normalizeCode(extractCodeFromText(codeBlock) || codeBlock);
     if (fromBlock) return fromBlock;
-    const h2 = document.querySelector(".video-detail h2.title")?.textContent || "";
+    const h2 = root.querySelector("h2.title")?.textContent || "";
     return normalizeCode(extractCodeFromText(h2));
+  }
+  function parseTabCount(link) {
+    if (!link) return "";
+    const m = (link.textContent || "").match(/[（(]\s*(\d+)\s*[)）]/);
+    return m ? m[1] : "";
+  }
+  function renderLinkOrText(item) {
+    if (!item) return "-";
+    if (item.href) {
+      return `<a class="jf-meta-link" href="${escapeHtml(safeHref(item.href, "#"))}">${escapeHtml(item.text)}</a>`;
+    }
+    return escapeHtml(item.text);
+  }
+  function buildNativeActionProxies(detailRoot) {
+    const candidates = [
+      {
+        key: "wishlist",
+        label: "想看",
+        findEl: () => Array.from(detailRoot.querySelectorAll(".review-buttons a, .review-buttons button, .panel-block .buttons a, .panel-block .buttons button")).find(
+          (el) => /想看|取消想看/.test(el.textContent || "")
+        ) || null
+      },
+      {
+        key: "watched",
+        label: "看过",
+        findEl: () => Array.from(detailRoot.querySelectorAll(".review-buttons a, .review-buttons button, .panel-block .buttons a, .panel-block .buttons button")).find(
+          (el) => /看過|看过|已看/.test(el.textContent || "")
+        ) || null
+      },
+      {
+        key: "list",
+        label: "存入清单",
+        findEl: () => detailRoot.querySelector('.button-collect, .button-uncollect, [data-target="#modal-save-list"], a[href*="/lists/"]') || Array.from(detailRoot.querySelectorAll(".review-buttons a, .review-buttons button, .panel-block .buttons a, .panel-block .buttons button")).find(
+          (el) => /存入清單|存入清单|收藏清單|清單|清单/.test(el.textContent || "")
+        ) || null
+      }
+    ];
+    return candidates.filter((c) => c.findEl() !== null);
+  }
+  function teardownHiddenVideos(container) {
+    container.querySelectorAll("video").forEach((v) => {
+      try {
+        v.pause();
+        v.removeAttribute("src");
+        v.querySelectorAll("source").forEach((s) => s.remove());
+        v.load();
+      } catch {
+      }
+    });
   }
   function initDetailView() {
     const detailRoot = document.querySelector(".video-detail");
-    if (!detailRoot || document.getElementById("jf-detail-hero")) return;
+    if (!detailRoot || document.getElementById("jf-detail-shell")) return;
     applyBlockJavdbTranslate();
-    const code = extractDetailCode();
+    const code = extractDetailCode(detailRoot);
     const slug = location.pathname.match(/^\/v\/([^/?#]+)/)?.[1] || "";
-    const origTitle = extractOriginalTitle() || document.querySelector("h2.title")?.textContent?.trim() || code;
-    const coverImg = document.querySelector(".column-video-cover img, .video-cover")?.src || "";
-    const actor = extractMetaField(/演員|演员/i);
-    const maker = extractMetaField(/片商|製作|制作/i);
-    const date = extractMetaField(/日期/i);
-    const score = extractMetaField(/評分|评分/i);
-    const awards = parseAwards();
+    const origTitle = extractOriginalTitle() || detailRoot.querySelector("h2.title")?.textContent?.trim() || code;
+    const coverImg = detailRoot.querySelector(".column-video-cover img, .video-cover")?.src || "";
+    const actors = extractActors(detailRoot);
+    const actorText = actors.map((a) => a.text).join(", ") || extractMetaField(detailRoot, /演員|演员/i);
+    const makerLink = extractMetaLink(detailRoot, /片商|製作|制作/i);
+    const makerText = makerLink?.text || "";
+    const directorLink = extractMetaLink(detailRoot, /導演|导演/i);
+    const seriesLink = extractMetaLink(detailRoot, /系列/i);
+    const categories = extractCategories(detailRoot);
+    const date = extractMetaField(detailRoot, /日期/i);
+    const duration = extractMetaField(detailRoot, /時長|时长/i);
+    const score = extractMetaField(detailRoot, /評分|评分/i);
+    const awards = parseAwards(detailRoot);
     const dmmUrl = `https://www.dmm.co.jp/search/=/searchstr=${encodeURIComponent(code)}/`;
+    const nativeActions = buildNativeActionProxies(detailRoot);
+    const nativePreview = detailRoot.querySelector(".tile-images.preview-images") || document.querySelector(".tile-images.preview-images");
+    const nativeMovieTab = detailRoot.querySelector('.columns[data-controller="movie-tab"]');
+    const previewCount = nativePreview ? nativePreview.querySelectorAll(".tile-item, .preview-video-container").length : 0;
+    const reviewCount = parseTabCount(nativeMovieTab?.querySelector("a.review-tab"));
+    const listCount = parseTabCount(nativeMovieTab?.querySelector("a.list-tab"));
+    const shell = document.createElement("div");
+    shell.id = "jf-detail-shell";
     const hero = document.createElement("section");
     hero.id = "jf-detail-hero";
+    const actorsHtml = actors.length ? actors.slice(0, 14).map(
+      (a) => `<a class="jf-meta-link${a.isMale ? " is-male" : ""}" href="${escapeHtml(safeHref(a.href, "#"))}">${escapeHtml(a.text)}</a>`
+    ).join("") : escapeHtml(actorText || "-");
+    const tagsHtml = categories.length ? `<div class="jf-hero-tags">${categories.map((c) => `<a class="jf-meta-link is-tag" href="${escapeHtml(safeHref(c.href, "#"))}">${escapeHtml(c.text)}</a>`).join("")}</div>` : "";
     hero.innerHTML = `
     <div class="jf-hero-cover">
       ${coverImg ? `<img src="${escapeHtml(coverImg)}" referrerpolicy="no-referrer" alt="${escapeHtml(code)}">` : ""}
@@ -3696,16 +3916,82 @@
       <h1 class="jf-hero-title">${escapeHtml(origTitle)}</h1>
       <p class="jf-hero-trans" id="jfHeroTrans" hidden></p>
       <div class="jf-hero-meta">
-        <div><strong>演员：</strong>${escapeHtml(actor || "-")}</div>
-        <div><strong>片商：</strong>${escapeHtml(maker || "-")}</div>
+        <div class="jf-hero-meta-full"><strong>演员：</strong><span class="jf-meta-links">${actorsHtml}</span></div>
+        <div><strong>片商：</strong>${renderLinkOrText(makerLink)}</div>
+        <div><strong>导演：</strong>${renderLinkOrText(directorLink)}</div>
+        ${seriesLink ? `<div><strong>系列：</strong>${renderLinkOrText(seriesLink)}</div>` : ""}
         <div><strong>发行：</strong>${escapeHtml(date || "-")}</div>
+        ${duration ? `<div><strong>时长：</strong>${escapeHtml(duration)}</div>` : ""}
         <div><strong>评分：</strong>${escapeHtml(score || "-")}</div>
       </div>
+      ${tagsHtml}
       <div class="jf-hero-acts" id="jfHeroActs">
         <button type="button" class="jf-pill is-primary" id="jfHeroTrailer">${ICONS.play}<span>播放预告片</span></button>
       </div>
     </div>`;
-    detailRoot.parentElement?.insertBefore(hero, detailRoot);
+    shell.appendChild(hero);
+    const tabsBar = document.createElement("div");
+    tabsBar.className = "jf-detail-tabs";
+    const tabBadge = (cnt) => cnt !== "" && cnt !== 0 ? `<span class="jf-dtab-cnt">${escapeHtml(String(cnt))}</span>` : "";
+    tabsBar.innerHTML = `
+    <button type="button" class="jf-dtab is-active" data-dtab="overview">概览</button>
+    <button type="button" class="jf-dtab" data-dtab="magnet">磁力链接</button>
+    <button type="button" class="jf-dtab" data-dtab="review">短评 · 真最新${tabBadge(reviewCount)}</button>
+    <button type="button" class="jf-dtab" data-dtab="list">相关清单${tabBadge(listCount)}</button>
+    ${previewCount > 0 ? `<button type="button" class="jf-dtab" data-dtab="preview">预览图${tabBadge(previewCount)}</button>` : ""}`;
+    shell.appendChild(tabsBar);
+    const overviewPane = document.createElement("div");
+    overviewPane.id = "jf-pane-overview";
+    const magnetPane = document.createElement("div");
+    magnetPane.id = "jf-pane-magnet";
+    magnetPane.hidden = true;
+    const reviewPane = document.createElement("div");
+    reviewPane.id = "jf-pane-review";
+    reviewPane.hidden = true;
+    const listPane = document.createElement("div");
+    listPane.id = "jf-pane-list";
+    listPane.hidden = true;
+    const previewPane = document.createElement("div");
+    previewPane.id = "jf-pane-preview";
+    previewPane.hidden = true;
+    shell.append(overviewPane, magnetPane, reviewPane, listPane, previewPane);
+    if (nativePreview && previewCount > 0) {
+      const pvCard = document.createElement("div");
+      pvCard.className = "jf-section-card jf-preview-card";
+      pvCard.appendChild(nativePreview);
+      previewPane.appendChild(pvCard);
+      nativePreview.querySelectorAll(".preview-video-container").forEach((pvBox) => {
+        if (!pvBox.querySelector(".jf-pv-badge")) {
+          const badge = document.createElement("span");
+          badge.className = "jf-pv-badge";
+          badge.textContent = "▶ 预告片";
+          pvBox.appendChild(badge);
+        }
+        pvBox.addEventListener(
+          "click",
+          (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openTrailerPlayer(code);
+          },
+          true
+        );
+      });
+    }
+    if (nativeMovieTab) {
+      magnetPane.appendChild(nativeMovieTab);
+    }
+    Array.from(detailRoot.children).forEach((ch) => {
+      if (ch === nativeMovieTab || ch.matches?.('.columns[data-controller="movie-tab"]')) return;
+      if (ch.classList.contains("modal")) return;
+      if (ch.querySelector(".panel-block .buttons, .review-buttons")) {
+        ch.classList.add("jf-hide-soft");
+      } else {
+        ch.classList.add("jf-hide-native");
+      }
+      teardownHiddenVideos(ch);
+    });
+    detailRoot.parentElement?.insertBefore(shell, detailRoot);
     translateToZhCN(origTitle).then((zh) => {
       if (!zh || zh === origTitle) return;
       const el = hero.querySelector("#jfHeroTrans");
@@ -3733,6 +4019,23 @@
       }
       acts.appendChild(a);
     }
+    if (nativeActions.length) {
+      const sep = document.createElement("span");
+      sep.className = "jf-acts-spacer";
+      acts.appendChild(sep);
+      for (const act of nativeActions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "jf-pill is-outline";
+        btn.textContent = act.label;
+        btn.onclick = () => {
+          const real = act.findEl();
+          if (real) real.click();
+          else showToast(`未找到原站「${act.label}」按钮`, false);
+        };
+        acts.appendChild(btn);
+      }
+    }
     if (code) {
       Pan115.findVideosByCode(code, { detailFallback: true }).then((videos) => {
         if (!videos.length || !acts.isConnected) return;
@@ -3743,35 +4046,23 @@
         b115.className = "jf-pill is-115";
         b115.innerHTML = `<span class="jf-dot"></span>${ICONS.cloudPlay}<span>115 播放${escapeHtml(sz)}</span>`;
         b115.onclick = () => Pan115.openWebPlayer(code, videos);
-        acts.appendChild(b115);
+        const trailerBtn = acts.querySelector("#jfHeroTrailer");
+        if (trailerBtn && trailerBtn.nextSibling) {
+          acts.insertBefore(b115, trailerBtn.nextSibling);
+        } else {
+          acts.appendChild(b115);
+        }
         const bIina = document.createElement("button");
         bIina.type = "button";
         bIina.className = "jf-pill is-outline";
         bIina.textContent = "IINA 直播";
         bIina.onclick = () => Pan115.launchExternalPlayer("iina", v0.pickcode, code);
-        acts.appendChild(bIina);
+        b115.insertAdjacentElement("afterend", bIina);
       }).catch(() => {
       });
     }
-    enhanceNativeMagnetRows(code, { title: origTitle, actor, maker });
-    const tabsBar = document.createElement("div");
-    tabsBar.className = "jf-detail-tabs";
-    tabsBar.innerHTML = `
-    <button type="button" class="jf-dtab is-active" data-dtab="overview">概览</button>
-    <button type="button" class="jf-dtab" data-dtab="magnet">磁力链接</button>
-    <button type="button" class="jf-dtab" data-dtab="review">短评 · 真最新</button>
-    <button type="button" class="jf-dtab" data-dtab="list">相关清单</button>`;
-    hero.insertAdjacentElement("afterend", tabsBar);
-    const overviewPane = document.createElement("div");
-    overviewPane.id = "jf-pane-overview";
-    tabsBar.insertAdjacentElement("afterend", overviewPane);
-    const reviewPane = document.createElement("div");
-    reviewPane.id = "jf-pane-review";
-    reviewPane.hidden = true;
-    overviewPane.insertAdjacentElement("afterend", reviewPane);
-    const magnetSection = document.querySelector("#magnets-content")?.closest(".message, .panel, section, div") || document.querySelector("#magnets-content");
-    const nativeReviewTab = document.querySelector("a.review-tab");
-    const nativeListTab = document.querySelector("a.list-tab");
+    const metaObj = { title: origTitle, actor: actorText, maker: makerText };
+    enhanceNativeMagnetRows(code, metaObj);
     let reviewLoaded = false;
     let reviewSort = "newest";
     let reviewOnlyMag = false;
@@ -3836,7 +4127,7 @@
             bPush.type = "button";
             bPush.className = "jf-pill is-115";
             bPush.innerHTML = '<span class="jf-dot"></span>推 115';
-            bPush.onclick = () => Pan115.pushLink(l, { code, title: origTitle, actor, maker });
+            bPush.onclick = () => Pan115.pushLink(l, { code, ...metaObj });
             actEl.append(bCopy, bPush);
           }
         }
@@ -3848,10 +4139,36 @@
         b.classList.toggle("is-active", b.dataset.dtab === tab);
       });
       overviewPane.hidden = tab !== "overview";
+      magnetPane.hidden = tab !== "magnet";
       reviewPane.hidden = tab !== "review";
-      if (magnetSection) magnetSection.classList.toggle("jf-hidden-pane", tab !== "magnet");
-      if (tab === "review") {
-        nativeReviewTab?.click();
+      listPane.hidden = tab !== "list";
+      previewPane.hidden = tab !== "preview";
+      if (tab === "magnet") {
+        if (nativeMovieTab) {
+          if (nativeMovieTab.parentNode !== magnetPane) magnetPane.appendChild(nativeMovieTab);
+          const firstTab = nativeMovieTab.querySelector(".tabs li:first-child a");
+          const firstLi = firstTab?.closest("li");
+          if (firstTab && !firstLi?.classList.contains("is-active")) {
+            try {
+              firstTab.click();
+            } catch {
+            }
+          }
+        }
+        enhanceNativeMagnetRows(code, metaObj);
+        setTimeout(() => enhanceNativeMagnetRows(code, metaObj), 300);
+      } else if (tab === "list") {
+        if (nativeMovieTab) {
+          if (nativeMovieTab.parentNode !== listPane) listPane.appendChild(nativeMovieTab);
+          const listTabLink = nativeMovieTab.querySelector("a.list-tab");
+          if (listTabLink) {
+            try {
+              listTabLink.click();
+            } catch {
+            }
+          }
+        }
+      } else if (tab === "review") {
         if (!reviewLoaded && slug) {
           reviewLoaded = true;
           reviewPane.innerHTML = '<div class="jf-section-card" style="font-size:12.5px;color:var(--jf-fg-3)">正在并发抓取短评并按真时间倒序整理…</div>';
@@ -3862,14 +4179,12 @@
             reviewPane.innerHTML = '<div class="jf-section-card" style="font-size:12.5px;color:var(--jf-err)">短评抓取失败，请稍后重试。</div>';
           });
         }
-      } else if (tab === "list") {
-        nativeListTab?.click();
       }
     };
     tabsBar.querySelectorAll(".jf-dtab").forEach((b) => {
       b.addEventListener("click", () => switchTab(b.dataset.dtab));
     });
-    const hub = buildLtxHubCard(code, slug, { title: origTitle, actor, maker }, () => switchTab("review"));
+    const hub = buildLtxHubCard(code, slug, metaObj, () => switchTab("review"));
     overviewPane.appendChild(hub);
     const subCard = document.createElement("div");
     subCard.className = "jf-section-card jf-sub-bar";
@@ -3904,7 +4219,7 @@
         <div class="jf-dialog-title">
           ${ICONS.settings}
           <span>JavdbFusion 设置</span>
-          <span class="jf-brand-ver">v${escapeHtml("8.0.0")}</span>
+          <span class="jf-brand-ver">v${escapeHtml("8.0.1")}</span>
         </div>
         <button type="button" class="jf-pill is-ghost" id="jfSetClose">${ICONS.close}</button>
       </div>
@@ -4218,7 +4533,7 @@
     bar.innerHTML = `
     <a href="/" class="jf-brand">
       <span>JAVDB</span>
-      <span class="jf-brand-ver">v${escapeHtml("8.0.0")}</span>
+      <span class="jf-brand-ver">v${escapeHtml("8.0.1")}</span>
     </a>
     <nav class="jf-top-nav" aria-label="主导航">
       <a href="/rankings/movies?p=daily&t=censored" class="jf-pill is-primary">每日排行</a>
@@ -4293,6 +4608,47 @@
   }
 
   // src/javdb/list-view.ts
+  function upgradeCoverUrl(src) {
+    const s = String(src || "").trim();
+    if (!s || /^data:/i.test(s) || /\/covers\//i.test(s)) return null;
+    if (!/\/(?:thumbs|small_covers)\//i.test(s)) return null;
+    return {
+      hd: s.replace(/\/(?:thumbs|small_covers)\//i, "/covers/"),
+      fallback: s.replace(/\/small_covers\//i, "/thumbs/")
+    };
+  }
+  function upgradeCardCover(item) {
+    const img = item.querySelector(".cover img");
+    if (!img || img.dataset.jfHdFailed === "1") return;
+    const rawDataSrc = img.getAttribute("data-src") || "";
+    const rawSrc = img.getAttribute("src") || "";
+    const target = upgradeCoverUrl(rawDataSrc) || upgradeCoverUrl(rawSrc);
+    if (!target) return;
+    img.dataset.jfFallbackSrc = target.fallback;
+    if (img.dataset.jfHdBound !== "1") {
+      img.dataset.jfHdBound = "1";
+      img.addEventListener("error", () => {
+        if (img.dataset.jfHdFailed === "1") return;
+        img.dataset.jfHdFailed = "1";
+        const fb = img.dataset.jfFallbackSrc;
+        if (fb && img.src !== fb) img.src = fb;
+      });
+    }
+    img.referrerPolicy = "no-referrer";
+    img.setAttribute("referrerpolicy", "no-referrer");
+    if (rawDataSrc) {
+      const upData = upgradeCoverUrl(rawDataSrc);
+      if (upData) img.setAttribute("data-src", upData.hd);
+    }
+    if (rawSrc) {
+      const upSrc = upgradeCoverUrl(rawSrc);
+      if (upSrc && img.getAttribute("src") !== upSrc.hd) {
+        img.src = upSrc.hd;
+      }
+    } else {
+      img.src = target.hd;
+    }
+  }
   var originalOrder = /* @__PURE__ */ new WeakMap();
   var currentSort = "native";
   var currentMinScore = 0;
@@ -4473,6 +4829,7 @@
     const obs = ensureMediaObserver();
     for (const item of items) {
       if (!(item instanceof HTMLElement)) continue;
+      upgradeCardCover(item);
       const { slug, code } = cardIdentity(item);
       if (!code) continue;
       item.dataset.jfCode = code;
@@ -4632,6 +4989,12 @@
       buildHiddenFunnelBar(list);
       decorateListItems(Array.from(list.querySelectorAll(".item")));
       setupInfiniteScroll(list);
+      if (list.dataset.jfModeObs !== "1" && typeof MutationObserver === "function") {
+        list.dataset.jfModeObs = "1";
+        new MutationObserver(() => {
+          list.querySelectorAll(".item").forEach((it) => upgradeCardCover(it));
+        }).observe(list, { attributes: true, attributeFilter: ["class"] });
+      }
     }
   }
 
@@ -5103,7 +5466,7 @@
   (function main() {
     if (window.__jfBooted) return;
     window.__jfBooted = true;
-    window.__jfVersion = "8.0.0";
+    window.__jfVersion = "8.0.1";
     const onLtxLib = isLtxLibHost();
     if (!onLtxLib && !isAllowedJavdbHost()) return;
     migrateLegacyStorage();

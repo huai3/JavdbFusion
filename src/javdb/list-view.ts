@@ -17,6 +17,52 @@ import { getBoolPref, STORE_KEYS } from '../shared/storage';
 
 export type SortMode = 'native' | 'heat' | 'score' | 'reviews';
 
+export function upgradeCoverUrl(src: string): { hd: string; fallback: string } | null {
+  const s = String(src || '').trim();
+  if (!s || /^data:/i.test(s) || /\/covers\//i.test(s)) return null;
+  if (!/\/(?:thumbs|small_covers)\//i.test(s)) return null;
+  return {
+    hd: s.replace(/\/(?:thumbs|small_covers)\//i, '/covers/'),
+    fallback: s.replace(/\/small_covers\//i, '/thumbs/'),
+  };
+}
+
+function upgradeCardCover(item: Element): void {
+  const img = item.querySelector<HTMLImageElement>('.cover img');
+  if (!img || img.dataset.jfHdFailed === '1') return;
+
+  const rawDataSrc = img.getAttribute('data-src') || '';
+  const rawSrc = img.getAttribute('src') || '';
+  const target = upgradeCoverUrl(rawDataSrc) || upgradeCoverUrl(rawSrc);
+  if (!target) return;
+
+  img.dataset.jfFallbackSrc = target.fallback;
+  if (img.dataset.jfHdBound !== '1') {
+    img.dataset.jfHdBound = '1';
+    img.addEventListener('error', () => {
+      if (img.dataset.jfHdFailed === '1') return;
+      img.dataset.jfHdFailed = '1';
+      const fb = img.dataset.jfFallbackSrc;
+      if (fb && img.src !== fb) img.src = fb;
+    });
+  }
+
+  img.referrerPolicy = 'no-referrer';
+  img.setAttribute('referrerpolicy', 'no-referrer');
+  if (rawDataSrc) {
+    const upData = upgradeCoverUrl(rawDataSrc);
+    if (upData) img.setAttribute('data-src', upData.hd);
+  }
+  if (rawSrc) {
+    const upSrc = upgradeCoverUrl(rawSrc);
+    if (upSrc && img.getAttribute('src') !== upSrc.hd) {
+      img.src = upSrc.hd;
+    }
+  } else {
+    img.src = target.hd;
+  }
+}
+
 const originalOrder = new WeakMap<Element, number>();
 let currentSort: SortMode = 'native';
 let currentMinScore = 0;
@@ -228,6 +274,7 @@ export function decorateListItems(items: Element[]): void {
 
   for (const item of items) {
     if (!(item instanceof HTMLElement)) continue;
+    upgradeCardCover(item);
     const { slug, code } = cardIdentity(item);
     if (!code) continue;
     item.dataset.jfCode = code;
@@ -408,5 +455,11 @@ export function initListView(): void {
     buildHiddenFunnelBar(list);
     decorateListItems(Array.from(list.querySelectorAll('.item')));
     setupInfiniteScroll(list);
+    if (list.dataset.jfModeObs !== '1' && typeof MutationObserver === 'function') {
+      list.dataset.jfModeObs = '1';
+      new MutationObserver(() => {
+        list.querySelectorAll('.item').forEach((it) => upgradeCardCover(it));
+      }).observe(list, { attributes: true, attributeFilter: ['class'] });
+    }
   }
 }
