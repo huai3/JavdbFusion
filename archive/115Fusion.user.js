@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         115Fusion - Apple TV+ 海报墙 · 悬停多图剧照 · 智能番号归档
 // @namespace    com.local.javdbemby.115fusion
-// @version      1.2.0-appletv-pro
-// @description  专为 115 网盘打造的 Apple TV+ 影院级伴侣脚本（与 JavdbFusion 双端联动）：无限容量 IndexedDB 缓存 + DMM 确定性直链零搜索预测 + 视口懒加载防风控海报墙（千部大目录永不失效）、光标滑动预览多张剧照与高清灯箱、iina://open 自动透传签名 UA/Referer 免改 mpv.conf 原画直连、4 路并发防卡死三源女优识别与纯番号智能归档。
+// @version      1.2.1-appletv-pro
+// @description  专为 115 网盘打造的 Apple TV+ 影院级伴侣脚本（与 JavdbFusion 双端联动）：无限容量 IndexedDB 缓存 + DMM 确定性直链零搜索预测 + 视口懒加载防风控海报墙（千部大目录永不失效）、光标滑动预览多张剧照与高清灯箱、iina://open 自动透传签名 UA/Referer 免改 mpv.conf 原画直连、4 路并发防卡死三源女优识别、一级番号子文件夹展开归档与空壳清理、FC2/一本道独立分类目录。
 // @author       hy3 + fusion
 // @homepageURL  https://github.com/huai3/JavdbFusion
 // @supportURL   https://github.com/huai3/JavdbFusion/issues
@@ -51,6 +51,7 @@
     fileTpl: 'f115_file_tpl',
     noActorPolicy: 'f115_no_actor_policy',
     cleanJunk: 'f115_clean_junk',
+    scanSubDirs: 'f115_scan_subdirs',
     theme: 'f115_theme',
     enrichDetail: 'f115_enrich_detail',
     useBrowserUA: 'f115_use_browser_ua',
@@ -77,6 +78,7 @@
       fileTpl: GM_getValue(CONF_KEYS.fileTpl, '${code}') || '${code}',
       noActorPolicy: GM_getValue(CONF_KEYS.noActorPolicy, 'maker_or_skip') || 'maker_or_skip',
       cleanJunk: GM_getValue(CONF_KEYS.cleanJunk, true) !== false,
+      scanSubDirs: GM_getValue(CONF_KEYS.scanSubDirs, true) !== false,
       theme: GM_getValue(CONF_KEYS.theme, 'dark') || 'dark',
       enrichDetail: GM_getValue(CONF_KEYS.enrichDetail, true) !== false,
       useBrowserUA: GM_getValue(CONF_KEYS.useBrowserUA, false) === true,
@@ -170,20 +172,24 @@
    * ======================================================================= */
   function extractCode(rawName) {
     let s = String(rawName || '').trim();
-    // 剥离常见资源站前缀域名（如 489155.com@SSIS-858-LTX.mp4 / hhd800.com@300MIUM-1024.mp4）
-    s = s.replace(/^[a-z0-9.-]+\.(?:com|net|org|me|cc|tv|xyz|info|vip|la|pw|top|club|site)@/i, '');
+    // 剥离常见资源站前缀域名（如 489155.com@SSIS-858-LTX.mp4 / 18p2p@300MIUM-1024.mp4）
+    s = s.replace(/^[a-z0-9._-]{2,35}@/i, '');
+    // 剥离开头方括号/中文括号/圆括号标签
+    s = s.replace(/^(?:\[[^\]]*\]|【[^】]*】|\([^)]*\))\s*/g, '');
     s = s.replace(/\.[a-z0-9]{2,5}$/i, '');
+    // 剥离粘连或分隔的 LTX 资源站前缀（仅当紧跟有效番号形态时剥离，如 LTXDLDSS-493_restored_wm -> DLDSS-493）
+    s = s.replace(/^LTX[-_\s]*(?=(?:FC2|HEYZO|1PONDO|1PON|一本道|CARIB|[0-9]{2,4}[A-Za-z]{2,6}[-_]?\d{2,6}|[A-Za-z]{2,8}[-_]\d{2,6}|\d{6}[-_]\d{2,3}))/i, '');
     const fc2 = s.match(/FC2[-_ ]?(?:PPV[-_ ]?)?(\d{5,8})/i);
     if (fc2) return 'FC2-' + fc2[1];
     const heyzo = s.match(/HEYZO[-_ ]?(\d{3,5})/i);
     if (heyzo) return 'HEYZO-' + heyzo[1];
     const carib = s.match(/(?:CARIB(?:BEAN)?(?:COM)?)[-_ ]?(\d{5,6})[-_](\d{3})/i);
     if (carib) return 'CARIB-' + carib[1] + '-' + carib[2];
-    const pondo = s.match(/(?:1PONDO)[-_ ]?(\d{5,6})[-_](\d{3})/i);
+    const pondo = s.match(/(?:1PONDO|1PON|一本道)[-_.\s]*(\d{5,6})[-_](\d{2,3})/i);
     if (pondo) return '1PONDO-' + pondo[1] + '_' + pondo[2];
     // 全局扫描：支持 2~4 位数字前缀素人番号（300MIUM / 200GANA / 259LUXU / 300MAAN / 261ARA / 390JAC / 420HOI / 1000GIRI）、
-    // 常规字母前缀番号及 T28-555 等形态；命中黑名单噪点词（如 CD-01 / FHD-1080）时跳过继续向后匹配
-    const ignorePrefix = /^(?:MP4|MKV|AVI|WMV|FHD|UHD|HEVC|X264|X265|H264|H265|AAC|CHS|CHT|PART|CD|DISC|10BIT|1080P|720P|4K)$/i;
+    // 常规字母前缀番号及 T28-555 等形态；命中黑名单噪点词（如 CD-01 / FHD-1080 / LTX-1080）时跳过继续向后匹配
+    const ignorePrefix = /^(?:MP4|MKV|AVI|WMV|FHD|UHD|HEVC|X264|X265|H264|H265|AAC|CHS|CHT|PART|CD|DISC|10BIT|1080P|720P|4K|LTX)$/i;
     const stdRe = /(?<![A-Za-z0-9])([0-9]{2,4}[A-Za-z]{2,6}|[A-Za-z]{2,10}|[A-Za-z]\d{2}(?=[-_]))[-_]?(\d{2,6})(?=[^0-9]|$)/g;
     let m;
     while ((m = stdRe.exec(s)) !== null) {
@@ -1399,23 +1405,49 @@
     return m ? ('-' + m[1].replace(/\s+/g, '').toUpperCase()) : '';
   }
 
+  function detectSpecialCategory(code, fileObj, meta) {
+    const c = String(code || (fileObj && fileObj.code) || '').trim();
+    const fname = String((fileObj && fileObj.name) || '');
+    const dname = String((fileObj && fileObj.sourceDirName) || '');
+    const maker = String((meta && meta.maker) || '');
+    const combinedNames = fname + ' ' + dname;
+    if (/^FC2-/i.test(c) || /\bFC2[-_ ]?(?:PPV)?[-_ ]?\d{5,8}/i.test(combinedNames)) {
+      return 'FC2';
+    }
+    if (/^1PONDO-/i.test(c) ||
+      /(?:1PONDO|(?<![A-Za-z0-9])1PON(?![A-Za-z0-9])|一本道)/i.test(combinedNames) ||
+      /一本道|1pondo/i.test(maker)) {
+      return '一本道';
+    }
+    return '';
+  }
+
   function buildArchivePlanForItem(fileObj, meta, conf) {
     const code = fileObj.code || (meta && meta.code) || extractCode(fileObj.name);
     const rawBase = String(fileObj.name || '')
-      .replace(/^[a-z0-9.-]+\.(?:com|net|org|me|cc|tv|xyz|info|vip|la|pw|top|club|site)@/i, '')
+      .replace(/^[a-z0-9._-]{2,35}@/i, '')
       .replace(/\.[a-z0-9]{2,5}$/i, '');
-    const hasCnsub = /(?:[-_.]c|[-_.]ch|ch|cnsub|中字|中文字幕)(?:[-_.]|$)/i.test(rawBase);
+    const dirBase = String(fileObj.sourceDirName || '');
+    const hasCnsub = /(?:[-_.]c|[-_.]ch|ch|cnsub|中字|中文字幕)(?:[-_.]|$)/i.test(rawBase) ||
+      /(?:[-_.]c|[-_.]ch|cnsub|中字|中文字幕)(?:[-_.]|$)/i.test(dirBase);
     const realActor = (meta && meta.actors && meta.actors[0]) ? meta.actors[0] : '';
     const maker = (meta && meta.maker) ? meta.maker : '';
     const policy = (conf && conf.noActorPolicy) || 'maker_or_skip';
+    const specialCat = detectSpecialCategory(code, fileObj, meta);
 
-    // 彻底告别乱建「佚名」目录：按策略优雅处理极少数全网均无女优署名的素人作品
+    // 彻底告别乱建「佚名」目录：FC2 / 一本道优先归入独立分类目录，其余按策略处理无女优作品
     let actorFolderToken = realActor;
     let skipMove = false;
     let actorStatus = realActor ? ('👩 ' + realActor) : '';
     const tplUsesActor = /\$\{actors?\}/.test((conf.dirTpl || '') + '/' + (conf.folderTpl || ''));
 
-    if (!realActor && tplUsesActor) {
+    if (specialCat) {
+      skipMove = false;
+      actorStatus = '🏷️ ' + specialCat + ' 专属目录';
+      if (tplUsesActor) {
+        actorFolderToken = specialCat;
+      }
+    } else if (!realActor && tplUsesActor) {
       if (policy === 'maker_or_skip') {
         if (maker) {
           actorFolderToken = maker;
@@ -1454,7 +1486,7 @@
       raw_name: rawBase,
       cnsub: hasCnsub ? '-C' : '',
       suffix: extractSuffix(fileObj.name),
-      crack: /破解|无码|uncensored|[-_]u(?:c|w)?\b/i.test(rawBase) ? '无码' : '',
+      crack: /破解|无码|uncensored|[-_]u(?:c|w)?\b/i.test(rawBase + ' ' + dirBase) ? '无码' : '',
       res: /4k|2160/i.test(rawBase) ? '4K' : (/1080|fhd/i.test(rawBase) ? '1080P' : '')
     };
 
@@ -1471,12 +1503,22 @@
     const newFileName = ext ? (baseName + subLang + '.' + ext) : baseName;
     const dirPart = fillTemplate(conf.dirTpl, vars).replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
     const folderPart = fillTemplate(conf.folderTpl, vars).replace(/^\/+|\/+$/g, '');
-    const targetRelPath = skipMove ? '' : [dirPart, folderPart].filter(Boolean).join('/');
+    let targetRelPath = skipMove ? '' : [dirPart, folderPart].filter(Boolean).join('/');
+    if (!skipMove && specialCat && !tplUsesActor) {
+      const dirSegs = dirPart ? dirPart.split('/').filter(Boolean) : [];
+      const folderSegs = folderPart ? folderPart.split('/').filter(Boolean) : [];
+      const hasCat = (dirSegs.length && dirSegs[dirSegs.length - 1].toUpperCase() === specialCat.toUpperCase()) ||
+        (folderSegs.length && folderSegs[0].toUpperCase() === specialCat.toUpperCase());
+      if (!hasCat) {
+        targetRelPath = [dirPart, specialCat, folderPart].filter(Boolean).join('/');
+      }
+    }
 
     return {
       code: code,
       actor: realActor,
       actorStatus: actorStatus,
+      specialCat: specialCat,
       skipMove: skipMove,
       newFileName: newFileName,
       targetRelPath: targetRelPath
@@ -1498,20 +1540,21 @@
   // 留原目录改名时同时避让源目录内既有未变更文件名，且字幕语言后缀 .zh.srt 完整保留）
   function disambiguateBatchPlans(rows, allSourceItems) {
     const usedByScope = new Map();
-    const curScope = '__cur__';
-    const curUsed = new Set();
     const batchFids = new Set();
     (rows || []).forEach(function (r) { if (r && r.file && r.file.fid) batchFids.add(r.file.fid); });
     (allSourceItems || []).forEach(function (it) {
       if (it && it.isFile && !batchFids.has(it.fid) && it.name) {
-        curUsed.add(String(it.name).toLowerCase());
+        const curScope = '__cur__::' + String(it.parentCid || '0');
+        if (!usedByScope.has(curScope)) usedByScope.set(curScope, new Set());
+        usedByScope.get(curScope).add(String(it.name).toLowerCase());
       }
     });
-    usedByScope.set(curScope, curUsed);
 
     (rows || []).forEach(function (r) {
       if (!r || !r.plan || !r.plan.newFileName) return;
-      const scope = (r.plan.targetRelPath || curScope).toLowerCase();
+      const scope = r.plan.targetRelPath
+        ? String(r.plan.targetRelPath).toLowerCase()
+        : ('__cur__::' + String((r.file && r.file.parentCid) || '0'));
       if (!usedByScope.has(scope)) usedByScope.set(scope, new Set());
       const scopeSet = usedByScope.get(scope);
       let candidate = r.plan.newFileName;
@@ -2120,6 +2163,7 @@
           '</div>' +
           '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">' +
             '<label style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" data-chk-junk ' + (conf.cleanJunk ? 'checked' : '') + '> 顺带清理 <50MB 广告/垃圾</label>' +
+            '<label style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" data-chk-subdirs ' + (conf.scanSubDirs ? 'checked' : '') + '> 展开番号子文件夹（归档后清垃圾与空目录）</label>' +
             '<label style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;"><span>无女优片处理：</span>' +
               '<select class="f115-inp" data-no-actor style="padding:4px 8px;font-size:12px;">' +
                 '<option value="maker_or_skip"' + (conf.noActorPolicy === 'maker_or_skip' ? ' selected' : '') + '>片商名兜底，无片商则跳过（绝不建佚名）</option>' +
@@ -2150,7 +2194,10 @@
     const tableWrap = mask.querySelector('[data-arc-table-wrap]');
     const btnStop = mask.querySelector('[data-btn-stop]');
     const btnEnrich = mask.querySelector('[data-btn-enrich]');
-    let items = preloadedItems && preloadedItems.length ? preloadedItems.slice() : [];
+    const chkSubDirs = mask.querySelector('[data-chk-subdirs]');
+    let rootItems = preloadedItems && preloadedItems.length ? preloadedItems.slice() : [];
+    const subScanCache = new Map();
+    let items = [];
     let rows = [];
     let lastTableCurConf = null;
 
@@ -2167,11 +2214,18 @@
       });
     });
     mask.querySelector('[data-no-actor]').addEventListener('change', function () { buildPreview(false); });
+    chkSubDirs.addEventListener('change', function () {
+      if (enriching) {
+        chkSubDirs.checked = !chkSubDirs.checked;
+        return;
+      }
+      buildPreview(true);
+    });
 
-    if (!items.length) {
+    if (!rootItems.length) {
       try {
-        const res = await Api115.listDirAll(targetCid, 1000);
-        items = res.items;
+        const res = await Api115.listDirAll(targetCid, 2000);
+        rootItems = res.items;
       } catch (e) {
         logEl.textContent = '❌ 读取目录失败：' + e.message;
         return;
@@ -2184,14 +2238,101 @@
         folderTpl: mask.querySelector('[data-tpl-folder]').value.trim(),
         fileTpl: mask.querySelector('[data-tpl-file]').value.trim() || '${code}',
         noActorPolicy: mask.querySelector('[data-no-actor]').value,
-        cleanJunk: mask.querySelector('[data-chk-junk]').checked
+        cleanJunk: mask.querySelector('[data-chk-junk]').checked,
+        scanSubDirs: chkSubDirs.checked
       };
       setConf(CONF_KEYS.dirTpl, curConf.dirTpl);
       setConf(CONF_KEYS.folderTpl, curConf.folderTpl);
       setConf(CONF_KEYS.fileTpl, curConf.fileTpl);
       setConf(CONF_KEYS.noActorPolicy, curConf.noActorPolicy);
       setConf(CONF_KEYS.cleanJunk, curConf.cleanJunk);
+      setConf(CONF_KEYS.scanSubDirs, curConf.scanSubDirs);
       return curConf;
+    }
+
+    function rebuildEffectiveItems(scanSubDirs) {
+      const out = [];
+      rootItems.forEach(function (x) {
+        if (x && x.isFile) {
+          out.push(Object.assign({}, x, { parentCid: x.parentCid || targetCid }));
+        }
+      });
+      if (scanSubDirs) {
+        rootItems.forEach(function (d) {
+          if (!d || !d.dir || !d.cid || !d.code) return;
+          const cached = subScanCache.get(d.cid);
+          if (!cached || !Array.isArray(cached.items)) return;
+          cached.items.forEach(function (f) {
+            if (!f || !f.isFile) return;
+            const cloned = Object.assign({}, f, {
+              parentCid: d.cid,
+              sourceDirCid: d.cid,
+              sourceDirName: d.name
+            });
+            if (!cloned.code && (cloned.isVideo || cloned.isSub) && !isJunkFile(cloned)) {
+              cloned.code = d.code;
+            }
+            out.push(cloned);
+          });
+        });
+      }
+      items = out;
+    }
+
+    async function expandCodeSubDirsIfNeeded() {
+      const candidates = rootItems.filter(function (d) {
+        return d && d.dir && d.cid && d.code && !subScanCache.has(d.cid);
+      });
+      if (!candidates.length) return { scanned: 0, errors: 0 };
+
+      stopEnrich = false;
+      enriching = true;
+      btnEnrich.disabled = true;
+      chkSubDirs.disabled = true;
+      btnStop.disabled = false;
+      btnStop.textContent = '⏹ 停止查询';
+      btnStop.style.display = 'inline-flex';
+
+      const SUBDIR_SCAN_CONCURRENCY = 3;
+      let cursor = 0;
+      let done = 0;
+      let errCount = 0;
+
+      logEl.textContent = '📂 正在展开番号子文件夹 (0/' + candidates.length + ')…';
+
+      async function scanWorker() {
+        while (!closed && !stopEnrich) {
+          const idx = cursor++;
+          if (idx >= candidates.length) break;
+          const d = candidates[idx];
+          try {
+            const res = await Api115.listDirAll(d.cid, 200);
+            subScanCache.set(d.cid, { dir: d, items: res.items || [], error: '' });
+          } catch (e) {
+            errCount++;
+            subScanCache.set(d.cid, { dir: d, items: [], error: (e && e.message) || '读取失败' });
+          }
+          done++;
+          if (!closed) {
+            logEl.textContent = '📂 正在展开番号子文件夹 (' + done + '/' + candidates.length + ')：' + d.name +
+              (errCount ? (' · 跳过异常 ' + errCount + ' 个') : '') + '…';
+          }
+          await sleep(120);
+        }
+      }
+
+      const workers = [];
+      const count = Math.min(SUBDIR_SCAN_CONCURRENCY, candidates.length);
+      for (let w = 0; w < count; w++) workers.push(scanWorker());
+      await Promise.all(workers);
+
+      enriching = false;
+      btnEnrich.disabled = false;
+      chkSubDirs.disabled = false;
+      btnStop.style.display = 'none';
+      btnStop.disabled = false;
+      btnStop.textContent = '⏹ 停止查询';
+      return { scanned: done, errors: errCount };
     }
 
     function formatCooldownBadge() {
@@ -2221,7 +2362,10 @@
                   '<div style="font-weight:700;color:#64b5ff;">' + escHtml(r.plan.code) + '</div>' +
                   '<div data-row-actor="' + idx + '" style="font-size:11px;opacity:.75;">' + escHtml(r.plan.actorStatus || '—') + '</div>' +
                 '</td>' +
-                '<td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escAttr(r.file.name) + '">' + escHtml(r.file.name) + '</td>' +
+                '<td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escAttr((r.file.sourceDirName ? (r.file.sourceDirName + '/') : '') + r.file.name) + '">' +
+                  (r.file.sourceDirName ? ('<div style="font-size:10.5px;opacity:.58;overflow:hidden;text-overflow:ellipsis;">📂 ' + escHtml(r.file.sourceDirName) + '/</div>') : '') +
+                  escHtml(r.file.name) +
+                '</td>' +
                 '<td><input class="f115-inp" data-edit-name="' + idx + '" value="' + escAttr(r.plan.newFileName) + '" style="width:100%;padding:4px 8px;font-size:12px;color:#86efac;"></td>' +
                 '<td><input class="f115-inp" data-edit-path="' + idx + '" value="' + escAttr(r.plan.targetRelPath) + '" placeholder="留空=仅改名不移动" style="width:100%;padding:4px 8px;font-size:12px;color:#fcd34d;"></td>' +
               '</tr>';
@@ -2307,18 +2451,31 @@
 
     async function enrichMissingCodes(forceRefresh) {
       const codes = [];
+      const sampleFileByCode = new Map();
       items.forEach(function (f) {
-        if (f.isFile && !isJunkFile(f) && (f.isVideo || f.isSub) && f.code && codes.indexOf(f.code) < 0) {
-          codes.push(f.code);
+        if (f.isFile && !isJunkFile(f) && (f.isVideo || f.isSub) && f.code) {
+          if (codes.indexOf(f.code) < 0) {
+            codes.push(f.code);
+            sampleFileByCode.set(f.code, f);
+          }
         }
       });
       if (!codes.length) return;
 
+      const curConf = lastTableCurConf || readCurConf();
+      const tplNeedsExtraMeta = /\$\{(?:title|year|date|series|maker)\}/.test((curConf.dirTpl || '') + ' ' + (curConf.folderTpl || '') + ' ' + (curConf.fileTpl || '')) ||
+        /\$\{actors?\}/.test(curConf.fileTpl || '');
+
       if (forceRefresh) ArtworkEngine.resetCooldowns();
       const pendingCodes = [];
       let cachedCount = 0;
+      let specialSkipCount = 0;
       for (let i = 0; i < codes.length; i++) {
         const c = codes[i];
+        if (!forceRefresh && !tplNeedsExtraMeta && detectSpecialCategory(c, sampleFileByCode.get(c), null)) {
+          specialSkipCount++;
+          continue;
+        }
         const cached = forceRefresh ? null : await MetaDB.get(c);
         if (cached && ArtworkEngine.isCacheUsableForActors(cached)) {
           cachedCount++;
@@ -2333,6 +2490,7 @@
       stopEnrich = false;
       enriching = true;
       btnEnrich.disabled = true;
+      chkSubDirs.disabled = true;
       btnStop.disabled = false;
       btnStop.textContent = '⏹ 停止查询';
       btnStop.style.display = 'inline-flex';
@@ -2366,6 +2524,7 @@
           (lastCode ? (' · ' + lastCode) : '') +
           ' · 命中女优 ' + hitCount +
           ' · 缓存跳过 ' + cachedCount +
+          (specialSkipCount ? (' · 专属分类跳过 ' + specialSkipCount) : '') +
           ' · 熔断/未中 ' + missCount +
           formatCooldownBadge();
       }
@@ -2411,6 +2570,7 @@
 
       enriching = false;
       btnEnrich.disabled = false;
+      chkSubDirs.disabled = false;
       btnStop.style.display = 'none';
       btnStop.disabled = false;
       btnStop.textContent = '⏹ 停止查询';
@@ -2432,8 +2592,18 @@
       const junkList = items.filter(isJunkFile);
       const readyCount = rows.filter(function (r) { return r.checked; }).length;
       const skippedCount = rows.length - readyCount;
+      const subDirSet = new Set();
+      let subFileCount = 0;
+      rows.forEach(function (r) {
+        if (r.file.sourceDirCid) {
+          subDirSet.add(r.file.sourceDirCid);
+          subFileCount++;
+        }
+      });
       logEl.textContent = (prefix ? (prefix + ' · ') : '') +
-        '共扫描带番号视频/字幕 ' + rows.length + ' 项：已就绪 ' + readyCount + ' 项' +
+        '共扫描带番号视频/字幕 ' + rows.length + ' 项' +
+        (subDirSet.size ? ('（含 ' + subDirSet.size + ' 个子文件夹内 ' + subFileCount + ' 项）') : '') +
+        '：已就绪 ' + readyCount + ' 项' +
         (skippedCount ? (' · 未识别女优自动暂缓 ' + skippedCount + ' 项（可在下方表格直接手填目标目录后勾选）') : '') +
         (curConf.cleanJunk ? (' · 待清垃圾 ' + junkList.length + ' 项') : '') +
         formatCooldownBadge();
@@ -2441,6 +2611,11 @@
 
     async function buildPreview(autoFetchMissing) {
       const curConf = readCurConf();
+      if (curConf.scanSubDirs) {
+        await expandCodeSubDirsIfNeeded();
+        if (closed) return;
+      }
+      rebuildEffectiveItems(curConf.scanSubDirs);
       // 先立即基于本地缓存渲染预览表格，绝不白屏干等网络查询！
       await rebuildRowsFromCache(curConf);
       if (closed) return;
@@ -2463,6 +2638,11 @@
     btnEnrich.addEventListener('click', async function () {
       if (enriching) return;
       const curConf = readCurConf();
+      if (curConf.scanSubDirs) {
+        await expandCodeSubDirsIfNeeded();
+        if (closed) return;
+      }
+      rebuildEffectiveItems(curConf.scanSubDirs);
       await rebuildRowsFromCache(curConf);
       renderTableRows(curConf);
       await enrichMissingCodes(true);
@@ -2473,19 +2653,35 @@
     mask.querySelector('[data-btn-exec]').addEventListener('click', async function () {
       const execBtn = mask.querySelector('[data-btn-exec]');
       execBtn.disabled = true;
-      const doClean = mask.querySelector('[data-chk-junk]').checked;
-      const junkList = items.filter(isJunkFile);
+      const execConf = readCurConf();
+      const doClean = execConf.cleanJunk;
       const selected = rows.filter(function (r) { return r.checked; });
+      const activeSourceDirCids = new Set();
+      selected.forEach(function (r) { if (r.file.sourceDirCid) activeSourceDirCids.add(r.file.sourceDirCid); });
+      const scopedJunk = items.filter(function (x) {
+        if (!isJunkFile(x)) return false;
+        const p = x.parentCid || targetCid;
+        return p === targetCid || activeSourceDirCids.has(p);
+      });
       const dirCache = new Map();
-      let cleaned = 0, renamed = 0, moved = 0, failed = 0;
+      const movedFromSubDirCids = new Set();
+      let cleaned = 0, cleanedDirs = 0, renamed = 0, moved = 0, failed = 0;
       let lastErr = '';
 
       try {
-        if (doClean && junkList.length) {
-          logEl.textContent = '🧹 正在清理 ' + junkList.length + ' 个垃圾广告文件…';
-          await Api115.removeJunk(junkList.map(function (x) { return x.fid; }), targetCid);
-          cleaned = junkList.length;
-          await sleep(280);
+        if (doClean && scopedJunk.length) {
+          logEl.textContent = '🧹 正在清理 ' + scopedJunk.length + ' 个垃圾广告文件…';
+          const junkByPid = new Map();
+          scopedJunk.forEach(function (x) {
+            const p = x.parentCid || targetCid;
+            if (!junkByPid.has(p)) junkByPid.set(p, []);
+            junkByPid.get(p).push(x.fid);
+          });
+          for (const jEntry of junkByPid.entries()) {
+            await Api115.removeJunk(jEntry[1], jEntry[0]);
+            cleaned += jEntry[1].length;
+            await sleep(220);
+          }
         }
 
         // 先按目标目录分组移动到目标目录，再在目标目录内执行改名：
@@ -2506,19 +2702,25 @@
         for (const entry of moveGroups.entries()) {
           const relPath = entry[0];
           const groupRows = entry[1];
-          const fids = groupRows.map(function (r) { return r.file.fid; });
-          logEl.textContent = '📂 正在定位目标目录并移入：' + relPath + ' (' + fids.length + ' 项)…';
+          logEl.textContent = '📂 正在定位目标目录并移入：' + relPath + ' (' + groupRows.length + ' 项)…';
           const rootBase = (relPath.indexOf('/') >= 0 || relPath.indexOf('云下载') === 0) ? '0' : targetCid;
           try {
             const destCid = await Api115.ensureDirPath(rootBase, relPath, dirCache);
-            if (destCid && destCid !== '0' && destCid !== targetCid) {
+            const toMove = groupRows.filter(function (r) {
+              return destCid && destCid !== '0' && destCid !== (r.file.parentCid || targetCid);
+            });
+            if (toMove.length) {
               await sleep(240);
-              await Api115.move(fids, destCid);
-              moved += fids.length;
-              groupRows.forEach(function (r) { readyToRename.push(r); });
-            } else {
-              groupRows.forEach(function (r) { readyToRename.push(r); });
+              await Api115.move(toMove.map(function (r) { return r.file.fid; }), destCid);
+              moved += toMove.length;
+              toMove.forEach(function (r) {
+                if (r.file.sourceDirCid && r.file.sourceDirCid !== destCid && r.file.sourceDirCid !== targetCid) {
+                  movedFromSubDirCids.add(r.file.sourceDirCid);
+                }
+                r.file.parentCid = destCid;
+              });
             }
+            groupRows.forEach(function (r) { readyToRename.push(r); });
           } catch (e) {
             failed += groupRows.length;
             lastErr = e.message;
@@ -2555,7 +2757,37 @@
           if (!ok) failed++;
         }
 
-        logEl.textContent = '✅ 批量归档完成！清理垃圾 ' + cleaned + ' 项 · 规范改名 ' + renamed + ' 项 · 成功移入目标目录 ' + moved + ' 项' +
+        // 安全清理已彻底搬空的旧番号子文件夹（二次查询确认 verify.items.length === 0 才移入回收站）
+        if (execConf.scanSubDirs && movedFromSubDirCids.size > 0) {
+          const emptyDirCids = [];
+          const checkList = Array.from(movedFromSubDirCids);
+          for (let i = 0; i < checkList.length; i++) {
+            const subCid = checkList[i];
+            if (!subCid || subCid === '0' || subCid === targetCid) continue;
+            logEl.textContent = '🗂️ 正在核验空壳旧目录 (' + (i + 1) + '/' + checkList.length + ')…';
+            try {
+              await sleep(160);
+              const verify = await Api115.listDirAll(subCid, 20);
+              if (verify && Array.isArray(verify.items) && verify.items.length === 0) {
+                emptyDirCids.push(subCid);
+              }
+            } catch (e) {}
+          }
+          if (emptyDirCids.length) {
+            try {
+              logEl.textContent = '🗑️ 正在移入回收站：' + emptyDirCids.length + ' 个空壳旧文件夹…';
+              await Api115.removeJunk(emptyDirCids, targetCid);
+              cleanedDirs = emptyDirCids.length;
+            } catch (e) {
+              lastErr = (e && e.message) || '清理空目录失败';
+            }
+          }
+        }
+
+        subScanCache.clear();
+        logEl.textContent = '✅ 批量归档完成！清理垃圾 ' + cleaned + ' 项' +
+          (cleanedDirs ? (' · 清理空文件夹 ' + cleanedDirs + ' 个') : '') +
+          ' · 规范改名 ' + renamed + ' 项 · 成功移入目标目录 ' + moved + ' 项' +
           (failed ? (' · 失败 ' + failed + ' 项 (' + lastErr + ')') : '');
         toast('✨ 115 批量归档完成！', failed === 0);
         PosterWall.reload();
