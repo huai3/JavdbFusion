@@ -1,7 +1,7 @@
 {
   "name": "javdb-fusion",
   "private": true,
-  "version": "8.0.1",
+  "version": "8.0.2",
   "type": "module",
   "description": "Modular Cinema × Linear Hybrid userscript for JAVDB and ltxlib.dpdns.org with Go Companion v2.0 integration",
   "scripts": {

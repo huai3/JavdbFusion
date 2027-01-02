@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavdbFusion (Cinema × Linear Hybrid · 115 · Emby/Jellyfin · Trailer · LTX)
 // @namespace    com.local.javdbemby
-// @version      8.0.1
+// @version      8.0.2
 // @description  重构版 JavdbFusion v8.0：极简 Cinema × Linear Hybrid 深浅双模界面、115 + Go 伴侣 v2.0 极速索引与多端播放、Emby/Jellyfin 媒体库联动、多源预告片 (hls.js + 秒拖缓存 + IINA 置顶)、LTX 双源雷达、短评真时间排序与 ltxlib.dpdns.org 零污染独立适配。
 // @author       huai3
 // @homepageURL  https://github.com/huai3/JavdbFusion
@@ -1599,6 +1599,7 @@
     if (/caribbeancom\.com/i.test(s)) return "https://www.caribbeancom.com/";
     if (/heyzo\.com/i.test(s)) return "https://www.heyzo.com/";
     if (/tokyo-hot\.com/i.test(s)) return "https://my.cdn.tokyo-hot.com/";
+    if (/(?:^|\.)(?:115\.com|115vod\.com|115cdn\.(?:net|com))/i.test(s)) return "https://115vod.com/";
     return "";
   }
   function onIndexVersionChange(fn) {
@@ -1890,6 +1891,7 @@
   var videoHitInFlight = /* @__PURE__ */ new Map();
   var detailFallbackTried = /* @__PURE__ */ new Map();
   var streamCache = /* @__PURE__ */ new Map();
+  var gmUaOverrideSupported = null;
   var hitCodeSet = null;
   var signMem = null;
   var signInFlight = null;
@@ -2322,13 +2324,49 @@
       }
     }
     if (!bestUrl) throw new Error("未能从 M3U8 清单提取有效地址");
-    const info = { directUrl: bestUrl, proxyUrl: "", userAgent: ua, via: "direct" };
+    let effectiveUa = ua;
+    if (ua === "libmpv" && /se=[^&]*ua/i.test(bestUrl)) {
+      if (gmUaOverrideSupported === null) {
+        try {
+          const probe = await gmReq({
+            url: bestUrl,
+            timeout: 5e3,
+            anonymous: true,
+            bypassCache: true,
+            bucket: "pan115",
+            priority: NET_PRIORITY.CRITICAL,
+            pauseWhenHidden: false,
+            headers: { "User-Agent": "JfUaDiffProbe/1.0", Referer: "https://115vod.com/" }
+          });
+          if (probe.status === 200) gmUaOverrideSupported = false;
+          else if (probe.status === 401 || probe.status === 403) gmUaOverrideSupported = true;
+        } catch {
+        }
+      }
+      if (gmUaOverrideSupported === false) {
+        effectiveUa = typeof navigator !== "undefined" ? navigator.userAgent : ua;
+      }
+    }
+    const info = { directUrl: bestUrl, proxyUrl: "", userAgent: effectiveUa, via: "direct" };
     memCacheSetCapped(streamCache, key, { ts: Date.now(), info }, 200);
     return info;
   }
-  function buildExternalPlayerHref(player, streamUrl) {
+  function buildExternalPlayerHref(player, streamUrl, opts = {}) {
     const p = String(player || "iina").toLowerCase();
-    if (p === "iina") return `iina://weblink?url=${encodeURIComponent(streamUrl)}`;
+    if (p === "iina") {
+      const qs = [
+        `url=${encodeURIComponent(streamUrl)}`,
+        "mpv_cache=yes",
+        "mpv_demuxer-max-bytes=150MiB"
+      ];
+      if (opts.onTop) qs.push("mpv_ontop=yes");
+      if (!CompanionClient.isLocalLoopbackUrl(streamUrl)) {
+        if (opts.referer) qs.push(`mpv_referrer=${encodeURIComponent(opts.referer)}`);
+        if (opts.userAgent) qs.push(`mpv_user-agent=${encodeURIComponent(opts.userAgent)}`);
+      }
+      if (opts.title) qs.push(`mpv_force-media-title=${encodeURIComponent(opts.title)}`);
+      return `iina://open?${qs.join("&")}`;
+    }
     if (p === "mpv") return `mpv://${streamUrl}`;
     if (p === "vlc") return `vlc://${streamUrl}`;
     if (p === "potplayer") return `potplayer://${streamUrl}`;
@@ -2340,18 +2378,24 @@
       const mode = player === "copy" || player === "copy-proxy" ? getPan115Conf().defaultPlayer : player;
       showToast(`正在获取 ${mode.toUpperCase()} 原画串流…`, true);
       const info = await resolveStreamInfo(pickcode, mode);
-      const url = player === "copy-proxy" ? info.proxyUrl || info.directUrl : info.directUrl || info.proxyUrl;
       if (player === "copy" || player === "copy-proxy") {
-        copyText(url);
+        const copyUrl = player === "copy-proxy" ? info.proxyUrl || info.directUrl : info.directUrl || info.proxyUrl;
+        copyText(copyUrl);
         showToast(player === "copy-proxy" && info.proxyUrl ? "已复制伴侣 HLS 代理流" : "已复制 115 M3U8 直链", true);
         return;
       }
-      if ((player === "iina" || player === "mpv") && CompanionClient.isActive() && CompanionClient.isLocalLoopbackUrl()) {
+      const playUrl = info.proxyUrl || info.directUrl;
+      const onTop = CompanionClient.conf().playerOnTop;
+      const referer = "https://115vod.com/";
+      const title = label || pickcode;
+      if ((player === "iina" || player === "mpv") && CompanionClient.isActive()) {
         const or = await CompanionClient.openPlayer({
-          url: info.directUrl || url,
+          url: playUrl,
           player,
-          title: label || pickcode,
-          userAgent: info.userAgent
+          title,
+          userAgent: info.userAgent,
+          referer,
+          onTop
         });
         if (or.ok) {
           showToast(`已通过伴侣唤起 ${player.toUpperCase()}`, true);
@@ -2359,7 +2403,15 @@
         }
       }
       const a = document.createElement("a");
-      a.href = safeHref(buildExternalPlayerHref(player, url), "#");
+      a.href = safeHref(
+        buildExternalPlayerHref(player, playUrl, {
+          userAgent: info.userAgent,
+          referer,
+          title,
+          onTop
+        }),
+        "#"
+      );
       a.style.display = "none";
       document.body.appendChild(a);
       a.click();
@@ -2452,7 +2504,22 @@
       btnCopy.onclick = () => launchExternalPlayer("copy-proxy", vid.pickcode, code || vid.name);
       const vodUrl = `https://115vod.com/?pickcode=${encodeURIComponent(vid.pickcode)}&share_id=0`;
       if (isCspSite) {
-        stageEl.innerHTML = `<div class="jf-video-msg">当前站点受 CSP 限制禁播页内视频。<br>请点击右上角 <strong>IINA / Infuse / 复制代理流</strong>，或 <a class="jf-pill is-115" href="${escapeHtml(vodUrl)}" target="_blank" rel="noopener">打开 115 云播 ↗</a></div>`;
+        stageEl.innerHTML = `
+        <div class="jf-video-msg">
+          <div style="margin-bottom:10px">当前站点受 CSP 限制禁播页内视频，请选择外部方式原画播放：</div>
+          <div class="jf-row" style="justify-content:center;flex-wrap:wrap;gap:8px">
+            <button type="button" class="jf-pill is-115" id="jfP115CspIina">▶ IINA 原画播放</button>
+            <button type="button" class="jf-pill is-outline" id="jfP115CspInfuse">Infuse</button>
+            <button type="button" class="jf-pill is-outline" id="jfP115CspCopy">复制代理/直链</button>
+            <a class="jf-pill is-outline" href="${escapeHtml(vodUrl)}" target="_blank" rel="noopener">打开 115 云播 ↗</a>
+          </div>
+        </div>`;
+        stageEl.querySelector("#jfP115CspIina")?.addEventListener("click", () => launchExternalPlayer("iina", vid.pickcode, code || vid.name));
+        stageEl.querySelector("#jfP115CspInfuse")?.addEventListener("click", () => launchExternalPlayer("infuse", vid.pickcode, code || vid.name));
+        stageEl.querySelector("#jfP115CspCopy")?.addEventListener("click", () => launchExternalPlayer("copy-proxy", vid.pickcode, code || vid.name));
+        if (CompanionClient.conf().defaultIina) {
+          launchExternalPlayer("iina", vid.pickcode, code || vid.name);
+        }
         return;
       }
       msgEl.textContent = "正在解析 115 原画 HLS 流…";
@@ -4219,7 +4286,7 @@
         <div class="jf-dialog-title">
           ${ICONS.settings}
           <span>JavdbFusion 设置</span>
-          <span class="jf-brand-ver">v${escapeHtml("8.0.1")}</span>
+          <span class="jf-brand-ver">v${escapeHtml("8.0.2")}</span>
         </div>
         <button type="button" class="jf-pill is-ghost" id="jfSetClose">${ICONS.close}</button>
       </div>
@@ -4533,7 +4600,7 @@
     bar.innerHTML = `
     <a href="/" class="jf-brand">
       <span>JAVDB</span>
-      <span class="jf-brand-ver">v${escapeHtml("8.0.1")}</span>
+      <span class="jf-brand-ver">v${escapeHtml("8.0.2")}</span>
     </a>
     <nav class="jf-top-nav" aria-label="主导航">
       <a href="/rankings/movies?p=daily&t=censored" class="jf-pill is-primary">每日排行</a>
@@ -5466,7 +5533,7 @@
   (function main() {
     if (window.__jfBooted) return;
     window.__jfBooted = true;
-    window.__jfVersion = "8.0.1";
+    window.__jfVersion = "8.0.2";
     const onLtxLib = isLtxLibHost();
     if (!onLtxLib && !isAllowedJavdbHost()) return;
     migrateLegacyStorage();

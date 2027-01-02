@@ -15,7 +15,8 @@ import { coreMd5 } from '../src/core/vip-bypass.ts';
 import { escapeHtml, formatBytes, safeCssUrl, safeHref } from '../src/shared/dom.ts';
 import { isExcludedFromMemo, isPoisonedResponse } from '../src/shared/net.ts';
 import { extractLinksFromText, isLtxText, sortReviews } from '../src/services/reviews.ts';
-import { extract115CookieFromInput } from '../src/services/companion.ts';
+import { CompanionClient, extract115CookieFromInput } from '../src/services/companion.ts';
+import { buildExternalPlayerHref } from '../src/services/pan115.ts';
 import {
   parseDmmBitrateEntry,
   pickPreferredSource,
@@ -164,9 +165,40 @@ test('upgradeCoverUrl upgrades thumbs and small_covers to covers with safe fallb
   assert.equal(upgradeCoverUrl(''), null);
 });
 
-test('built JavdbFusion.user.js meets v8.0.1 architectural guarantees', () => {
+test('115 external player href and referer handle direct and loopback proxy URLs', () => {
+  assert.equal(CompanionClient.guessReferer('https://cpats01.115.com/abc/test.m3u8'), 'https://115vod.com/');
+  assert.equal(CompanionClient.guessReferer('https://cdn.115cdn.net/seg/1.ts'), 'https://115vod.com/');
+
+  const directHref = buildExternalPlayerHref('iina', 'https://cpats01.115.com/a.m3u8', {
+    userAgent: 'Mozilla/5.0 Test',
+    referer: 'https://115vod.com/',
+    title: 'BDA-082',
+    onTop: true,
+  });
+  assert.ok(directHref.startsWith('iina://open?'));
+  const directParams = new URLSearchParams(directHref.slice('iina://open?'.length));
+  assert.equal(directParams.get('url'), 'https://cpats01.115.com/a.m3u8');
+  assert.equal(directParams.get('mpv_user-agent'), 'Mozilla/5.0 Test');
+  assert.equal(directParams.get('mpv_referrer'), 'https://115vod.com/');
+  assert.equal(directParams.get('mpv_force-media-title'), 'BDA-082');
+  assert.equal(directParams.get('mpv_ontop'), 'yes');
+  assert.equal(directParams.get('mpv_cache'), 'yes');
+  assert.equal(directParams.get('mpv_demuxer-max-bytes'), '150MiB');
+
+  const localHref = buildExternalPlayerHref('iina', 'http://127.0.0.1:18755/media/115/master.m3u8?pc=x', {
+    userAgent: 'libmpv',
+    referer: 'https://115vod.com/',
+    title: 'BDA-082',
+  });
+  const localParams = new URLSearchParams(localHref.slice('iina://open?'.length));
+  assert.equal(localParams.get('mpv_user-agent'), null);
+  assert.equal(localParams.get('mpv_referrer'), null);
+  assert.equal(localParams.get('mpv_force-media-title'), 'BDA-082');
+});
+
+test('built JavdbFusion.user.js meets v8.0.2 architectural guarantees', () => {
   const bundle = fs.readFileSync(path.join(repoRoot, 'JavdbFusion.user.js'), 'utf8');
-  assert.ok(bundle.includes('@version      8.0.1'));
+  assert.ok(bundle.includes('@version      8.0.2'));
   assert.ok(bundle.includes('https://www.dmm.co.jp/search/=/searchstr='));
   assert.ok(bundle.includes('indexVersion'));
   assert.ok(bundle.includes('detailFallback'));

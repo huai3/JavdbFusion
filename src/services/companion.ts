@@ -125,6 +125,7 @@ export function guessReferer(u: string): string {
   if (/caribbeancom\.com/i.test(s)) return 'https://www.caribbeancom.com/';
   if (/heyzo\.com/i.test(s)) return 'https://www.heyzo.com/';
   if (/tokyo-hot\.com/i.test(s)) return 'https://my.cdn.tokyo-hot.com/';
+  if (/(?:^|\.)(?:115\.com|115vod\.com|115cdn\.(?:net|com))/i.test(s)) return 'https://115vod.com/';
   return '';
 }
 
